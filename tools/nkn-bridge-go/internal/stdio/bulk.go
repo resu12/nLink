@@ -89,6 +89,8 @@ type bulkQueue struct {
 	bytes            int
 	inFlight         int
 	inFlightBytes    int
+	inFlightMax      int // Window observations, not activity that triggers a retirement flush.
+	inFlightBytesMax int
 	stop             chan struct{}
 	workers          sync.WaitGroup
 }
@@ -120,9 +122,17 @@ func (q *bulkQueue) retirementSnapshot(cleared int) record {
 	return r
 }
 
+func (q *bulkQueue) observeInFlight() {
+	q.inFlightMax = max(q.inFlightMax, q.inFlight)
+	q.inFlightBytesMax = max(q.inFlightBytesMax, q.inFlightBytes)
+}
+
 // Consume an accounting window under publication, or after retirement
 // has joined the queue's sampler and workers.
 func (q *bulkQueue) takeSendSummary() record {
+	q.observeInFlight()
+	peak, peakBytes := q.inFlightMax, q.inFlightBytesMax
+	q.inFlightMax, q.inFlightBytesMax = 0, 0
 	w := q.counts
 	q.counts = bulkSendCounts{}
 	mode := "fanout"
@@ -134,6 +144,7 @@ func (q *bulkQueue) takeSendSummary() record {
 	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
 		"queue_depth": len(q.waiting), "queued_bytes": q.bytes, "oldest_queued_age_ms": q.oldestQueuedAgeMs(),
 		"in_flight": q.inFlight, "in_flight_bytes": q.inFlightBytes,
+		"in_flight_max": peak, "in_flight_bytes_max": peakBytes,
 		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
@@ -198,6 +209,7 @@ func (q *bulkQueue) beginSend() bulkItem {
 	q.bytes -= len(item.payload)
 	q.inFlight++
 	q.inFlightBytes += len(item.payload)
+	q.observeInFlight()
 	return item
 }
 
@@ -449,6 +461,7 @@ func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
 	}
 	q.inFlight--
 	q.inFlightBytes -= len(item.payload)
+	q.observeInFlight()
 	if b.emitLocked(q.snapshot(0)) == nil {
 		_ = b.fillBulkSlotsLocked(s)
 	}

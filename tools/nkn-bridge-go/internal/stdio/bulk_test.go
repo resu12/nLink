@@ -236,6 +236,41 @@ func newOverlapBulkTest(t *testing.T, output io.Writer, diag *bytes.Buffer) (*br
 	return b, lane
 }
 
+func TestBulkWindowPeaksFollowHeldSendsAcrossTicks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var windows, diag bytes.Buffer
+		b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"event":"bridge_bulk_send_summary"`)) {
+				return windows.Write(p)
+			}
+			return len(p), nil
+		}), &diag)
+		defer b.closeSession()
+		nextWindow := func(current, currentBytes, peak, peakBytes float64) {
+			t.Helper()
+			synctest.Wait()
+			time.Sleep(bulkSampleWindow)
+			synctest.Wait()
+			var w record
+			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
+			windows.Reset()
+			if w["in_flight"] != current || w["in_flight_bytes"] != currentBytes ||
+				w["in_flight_max"] != peak || w["in_flight_bytes_max"] != peakBytes {
+				t.Fatalf("unexpected occupancy or peaks: %v", w)
+			}
+		}
+		requireOK(t, b.enqueueBulk(b.current, "success", []byte{1, 2, 3}))
+		requireOK(t, b.enqueueBulk(b.current, "retry", []byte{4, 5, 6, 7, 8}))
+		nextWindow(2, 8, 2, 8)
+		nextWindow(2, 8, 2, 8) // No transitions; Node samples current occupancy at the tick.
+		lane.results["success"] <- nil
+		synctest.Wait()
+		lane.results["retry"] <- nil
+		nextWindow(0, 0, 1, 5) // First observed transition in this window left the five-byte send held.
+		nextWindow(0, 0, 0, 0)
+	})
+}
+
 func TestConfiguredBulkQueueReportsQuietTicksButNotEmptyRetirement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var out, diag bytes.Buffer
