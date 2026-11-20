@@ -665,9 +665,14 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(0, child.CountEvent("error"));
     }
 
+    public static IEnumerable<object[]> RoundRobinPolicySwitchCases() =>
+        from child in TranscriptChildren()
+        from slots in new[] { 5, 6, 7, 8 }
+        select new object[] { child[0], slots };
+
     [Theory]
-    [MemberData(nameof(TranscriptChildren))]
-    public async Task BulkPolicy_SingleToSixSlotRoundRobinAndBackWithoutReconnect(string implementation)
+    [MemberData(nameof(RoundRobinPolicySwitchCases))]
+    public async Task BulkPolicy_SingleToRoundRobinAndBackWithoutReconnect(string implementation, int promotedSlots)
     {
         var info = TranscriptStart(implementation, receiveFixture: true);
         info.Environment["NLINK_NKN_BULK_SEND_MODE"] = "single";
@@ -693,8 +698,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
 
         await SendPhase(0, 2, "single", 2);
-        await SetBulkModeAsync(child, "round_robin", 6, "promote");
-        await SendPhase(2, 7, "round_robin", 6);
+        await SetBulkModeAsync(child, "round_robin", promotedSlots, "promote");
+        await SendPhase(2, 7, "round_robin", promotedSlots);
         await SetBulkModeAsync(child, "single", 2, "restore");
         await SendPhase(9, 2, "single", 2);
         await child.ShutdownAsync();
