@@ -219,6 +219,10 @@ With `NLINK_NKN_CONTROL_SEND_TIMEOUT_MS=1000`, the second binary frame still wai
 
 **Control-send accounting (offline):** On both bridges the first two-second `bridge_control_send_summary` reported one frame sent, two payload bytes (the follower), and one failure. Releasing the original send in the next window left all three counters at zero. Go samples once per process window: reconnect neither emits an extra summary nor discards an already-counted send. These counters describe FIFO outcomes, not peer delivery; control latency metrics are not covered here.
 
+On reconnect at 999 ms with one SDK send held and two control frames waiting, both bridges acknowledged the replacement without an extra control summary. Neither follower entered the SDK. The next scheduled summary reported `queue_clears: 2` (only the waiting frames), and the following idle summary reported zero.
+
+Go counts those frames when retirement starts. With the old lane’s `Close` held across the two-second tick, the summary still reported two clears **before** the replacement ACK. Releasing `Close` allowed the ACK; the next idle tick reported zero.
+
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 
 Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms to enter in order; reconnect gives an already-admitted entry the same grace to finish inline. Neither is a delivery timeout. If entry still blocks, reconnect closes the old control lane and joins its worker before acknowledging the replacement. Close-only fake lanes exercised a blocked head, a blocked follower, and a head blocked during publication. In each case, the trailing frame made zero old SDK calls and the replacement sent once.

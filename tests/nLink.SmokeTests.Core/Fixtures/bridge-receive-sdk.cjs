@@ -20,6 +20,8 @@ registerHooks({
 // Each connection's control lane releases its own independent media and bulk gates.
 let nextLane = 0;
 let nextGates;
+// Opt-in SDK-entry witness, shared across the old and replacement fixture clients.
+const controlEntries = process.env.NLINK_FIXTURE_TRACE_CONTROL_SENDS === '1' ? [] : null;
 const rejectAllSubclients = new Set(['rr-reject-all.fixture', 'rr-fanout-refused.fixture', 'rr-fanout-not-ready-once.fixture']);
 exports.MultiClient = class extends EventEmitter {
   constructor({ identifier }) {
@@ -75,7 +77,12 @@ exports.MultiClient = class extends EventEmitter {
     if (reject) throw new Error('Fixture publish refused.');
   }
   send(destination, data, ...options) {
+    if (controlEntries && !this.lane) controlEntries.push(destination);
     if (this.closed) throw new Error('fixture lane closed');
+    if (controlEntries && this.lane === 'media' && destination === 'read-control-entries.fixture') {
+      this.receive({ src: destination, data: Buffer.from(JSON.stringify(controlEntries)) });
+      return;
+    }
     if (this.readyClientIDs && (rejectAllSubclients.has(destination) || destination === 'rr-reject-original.fixture')) {
       const observed = this.receive({
         src: 'bulk-fanout-call.fixture',

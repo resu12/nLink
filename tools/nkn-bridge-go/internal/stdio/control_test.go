@@ -223,6 +223,100 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 	})
 }
 
+func TestControlReconnectCountsOnlyWaitingFramesOnNextSummary(t *testing.T) {
+	testControlReconnectQueueClears(t, false)
+}
+
+func TestControlReconnectCountsClearsWhileLaneCloseIsBlocked(t *testing.T) {
+	testControlReconnectQueueClears(t, true)
+}
+
+func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
+	t.Helper()
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "1000")
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		old := &closeOnlyControlLane{headDone: make(chan struct{})}
+		old.onClose = func() { close(old.headDone) }
+		replacement := &recordingLane{}
+		b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+			switch id {
+			case "old":
+				return old
+			case "new":
+				return replacement
+			default:
+				return &recordingLane{}
+			}
+		})
+		stop := b.startControlSummaryMonitor()
+		defer stop()
+		defer b.closeSession()
+		requireOK(t, b.connect(command{Cmd: "connect", Identifier: "old"}))
+		out.Reset()
+		send := func(dst string, p byte) {
+			frame := sendFrameTo(dst, []byte{p})
+			frame[3] = 0
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
+		}
+		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		send("head", 1)
+		send("waiting-a", 2)
+		send("waiting-b", 3)
+		tick(999 * time.Millisecond)
+		if len(b.current.control.waiting) != 2 || !slices.Equal(old.destinations, []string{"head"}) {
+			t.Fatal("fixture did not reach one SDK send with two frames waiting")
+		}
+		closing, allowClose := make(chan struct{}), make(chan struct{})
+		old.onClose = func() { close(closing); <-allowClose; close(old.headDone) }
+		connected := make(chan error, 1)
+		go func() {
+			connected <- b.connect(command{Cmd: "connect", ID: json.RawMessage(`"replacement"`), Identifier: "new"})
+		}()
+		finishReconnect := sync.OnceFunc(func() { close(allowClose); requireOK(t, <-connected) })
+		defer finishReconnect() // Also unblock Close and join the command on assertion failure.
+		<-closing
+		checkAck := func() {
+			t.Helper()
+			finishReconnect()
+			synctest.Wait()
+			if out.String() != "{\"cmd\":\"connect\",\"event\":\"ok\",\"id\":\"replacement\"}\n" || old.closed != 1 || b.current.lanes[0] != replacement {
+				t.Fatalf("want only the replacement ACK and an installed replacement; old closes=%d output=%q", old.closed, &out)
+			}
+			out.Reset()
+		}
+		if !holdCloseAcrossTick {
+			checkAck()
+		}
+		tick(time.Second)
+		if out.Len() != 0 {
+			t.Fatalf("summary before the process tick: %q", &out)
+		}
+		check := func(want int) {
+			t.Helper()
+			var r record
+			requireOK(t, json.Unmarshal(out.Bytes(), &r)) // Exactly one JSON record.
+			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) || r["queue_clears"] != float64(want) {
+				t.Fatalf("want %d control clears in the two-second window, got %v", want, r)
+			}
+			out.Reset()
+		}
+		tick(time.Millisecond)
+		check(2)
+		if holdCloseAcrossTick {
+			if b.current.lanes[0] != old {
+				t.Fatal("replacement acquired the control lane before old Close returned")
+			}
+			checkAck()
+		}
+		tick(2 * time.Second)
+		check(0)
+		if !slices.Equal(old.destinations, []string{"head"}) || len(replacement.destinations) != 0 || diag.Len() != 0 {
+			t.Fatalf("old SDK calls %v, replacement SDK calls %v, diagnostics %q", old.destinations, replacement.destinations, &diag)
+		}
+	})
+}
+
 func (l *closeOnlyControlLane) BeginSend(dst string, p []byte) (func() error, error) {
 	l.recordingLane.BeginSend(dst, p)
 	switch dst {

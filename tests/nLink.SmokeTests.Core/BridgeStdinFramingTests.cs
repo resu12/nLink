@@ -73,15 +73,6 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         var summaries = WithTextField(child.Output, "event", "bridge_control_send_summary");
         Task Send(string dst, byte[] data, NknBridgeChannel lane) =>
             child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, data, lane));
-        async Task Tick(ushort ms)
-        {
-            byte[] data = new byte[2];
-            BinaryPrimitives.WriteUInt16LittleEndian(data, ms);
-            int offset = child.Transcript.Count;
-            await Send("tick-control-clock.fixture", data, NknBridgeChannel.Media);
-            await child.WaitAsync(() => child.Transcript.Skip(offset).Any(e => e.Frame is { Channel: NknBridgeChannel.Media,
-                PrimaryText: "tick-control-clock.fixture" } f && f.Payload.SequenceEqual(data)));
-        }
 
         byte[] first = [0, 13, 255], follower = [10, 128];
         await Send("hold-control.fixture", first, NknBridgeChannel.Control);
@@ -89,19 +80,19 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await Send("loopback.fixture", follower, NknBridgeChannel.Control);
         await child.WriteAsync(Ping("queued"));
         await child.WaitAsync(() => child.HasPong("queued"));
-        await Tick(999);
+        await child.TickControlClockAsync(999);
         Assert.Equal("entered-control.fixture", Assert.Single(control).PrimaryText);
         Assert.Empty(child.Errors);
-        await Tick(1);
+        await child.TickControlClockAsync(1);
         await child.WaitAsync(() => control.Any(f => f.PrimaryText == "loopback.fixture") && !child.Errors.IsEmpty);
         Assert.Equal(new[] { "entered-control.fixture", "loopback.fixture" }, control.Select(f => f.PrimaryText));
         Assert.Contains("Control queue send failed: send_timeout_after_1000ms", Assert.Single(child.Errors));
 
-        await Tick(1000);
+        await child.TickControlClockAsync(1000);
         await child.WaitAsync(() => summaries.Any());
         await Send("release-control.fixture", [1], NknBridgeChannel.Media);
         await child.WaitAsync(() => control.Any(f => f.PrimaryText == "hold-control.fixture"));
-        await Tick(2000);
+        await child.TickControlClockAsync(2000);
         await child.WaitAsync(() => summaries.Count() >= 2);
         await child.ShutdownAsync();
         Assert.Equal(new[] { "entered-control.fixture", "loopback.fixture", "hold-control.fixture" }, control.Select(f => f.PrimaryText));
@@ -113,6 +104,45 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
              s.GetProperty("send_failures").GetInt32(), s.GetProperty("sample_window_ms").GetInt32())));
         Assert.Single(child.Errors);
         Assert.Equal(1, child.CountEvent("ready"));
+    }
+
+    [Fact]
+    public async Task NodeControlReconnect_CountsOnlyWaitingFramesOnNextSummary()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_NKN_CONTROL_SEND_TIMEOUT_MS"] = "1000";
+        info.Environment["NLINK_FIXTURE_TRACE_CONTROL_SENDS"] = "1";
+        await using var child = await FramingChild.StartAsync(info);
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        var summaries = WithTextField(child.Output, "event", "bridge_control_send_summary");
+        Task Send(string dst, byte[] data) => child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, data, NknBridgeChannel.Control));
+        await Send("hold-control.fixture", [1]);
+        await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "entered-control.fixture"));
+        await Send("loopback.fixture", [2]);
+        await Send("loopback.fixture", [3]);
+        await child.WriteAsync(Ping("queued"));
+        await child.WaitAsync(() => child.HasPong("queued"));
+        await child.TickControlClockAsync(999);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"replacement\",\"identifier\":\"replacement-fixture\"}\n"));
+        var acks = WithTextField(WithTextField(WithTextField(child.Output, "event", "ok"), "cmd", "connect"), "id", "replacement");
+        await child.WaitAsync(() => acks.Any() && child.CountEvent("ready") == 2);
+        Assert.Empty(summaries);
+        await child.TickControlClockAsync(1000);
+        Assert.Empty(summaries); // 1,999 ms from process start, not from reconnect.
+        await child.TickControlClockAsync(1);
+        await child.WaitAsync(() => summaries.Any());
+        Assert.Equal(2, Assert.Single(summaries).GetProperty("queue_clears").GetInt32());
+        await child.TickControlClockAsync(2000);
+        await child.WaitAsync(() => summaries.Count() >= 2);
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("read-control-entries.fixture", [1], NknBridgeChannel.Media));
+        await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "read-control-entries.fixture"));
+        await child.ShutdownAsync();
+        Assert.Single(acks);
+        var trace = Assert.Single(frames, f => f.PrimaryText == "read-control-entries.fixture");
+        Assert.Equal(new[] { "hold-control.fixture" }, JsonSerializer.Deserialize<string[]>(trace.Payload));
+        Assert.Equal(new[] { 2, 0 }, summaries.Select(s => s.GetProperty("queue_clears").GetInt32()));
+        Assert.DoesNotContain(child.Errors, line => line.Contains("send_timeout_after_", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -3090,6 +3120,16 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         {
             await process.StandardInput.BaseStream.WriteAsync(bytes).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
             await process.StandardInput.BaseStream.FlushAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        public async Task TickControlClockAsync(ushort ms)
+        {
+            byte[] data = new byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(data, ms);
+            int offset = Transcript.Count;
+            await WriteAsync(BridgeBinaryProtocol.BuildSendFrame("tick-control-clock.fixture", data, NknBridgeChannel.Media));
+            await WaitAsync(() => Transcript.Skip(offset).Any(e => e.Frame is { Channel: NknBridgeChannel.Media,
+                PrimaryText: "tick-control-clock.fixture" } f && f.Payload.SequenceEqual(data)));
         }
 
         public async Task AdvanceSummaryClockAsync(int ms)

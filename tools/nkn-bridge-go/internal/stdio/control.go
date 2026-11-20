@@ -20,8 +20,8 @@ const controlSampleWindow = 2 * time.Second
 
 // Node samples control sends per bridge process, not per connection.
 type controlSendWindow struct {
-	mu                      sync.Mutex
-	frames, bytes, failures int64
+	mu                              sync.Mutex
+	frames, bytes, failures, clears int64
 }
 
 func (w *controlSendWindow) observe(payloadBytes int, failed bool) {
@@ -39,8 +39,8 @@ func (w *controlSendWindow) take() record {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	r := record{"event": "bridge_control_send_summary", "sample_window_ms": controlSampleWindow.Milliseconds(),
-		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures}
-	w.frames, w.bytes, w.failures = 0, 0, 0
+		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears}
+	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
 	return r
 }
 
@@ -113,11 +113,19 @@ type controlQueue struct {
 	interrupting atomic.Bool  // Suppress callbacks from a forced old-lane Close.
 }
 
-func (q *controlQueue) retireAdmissions() bool {
+func (q *controlQueue) retireAdmissions(window *controlSendWindow) bool {
 	if q.admission == nil {
 		return true // No control send has started.
 	}
+	// Retire, count and detach the waiting FIFO as one step relative to dequeue
+	// and the summary tick. A send already removed from the FIFO is not a clear.
+	q.mu.Lock()
+	window.mu.Lock()
 	q.retiring.Store(true)
+	window.clears += int64(len(q.waiting))
+	q.waiting = nil
+	window.mu.Unlock()
+	q.mu.Unlock()
 	select {
 	case q.admission <- struct{}{}:
 		<-q.admission

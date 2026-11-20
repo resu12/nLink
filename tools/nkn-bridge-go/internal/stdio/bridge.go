@@ -281,7 +281,7 @@ func (b *bridge) finishLosses() {
 
 func (b *bridge) closeSession() error {
 	s := b.current
-	if s != nil && (!s.control.retireAdmissions() || s.control.completing.Load() != 0) {
+	if s != nil && (!s.control.retireAdmissions(&b.controlWindow) || s.control.completing.Load() != 0) {
 		// A stuck entry or its returned wait can own publication until Close.
 		// Interrupt outside publication; do not grant the replacement ownership yet.
 		s.control.interrupting.Store(true)
@@ -316,7 +316,6 @@ func (b *bridge) closeSession() error {
 			}
 		}
 		s.control.worker.Wait()
-		s.control.waiting = nil // Retired: the command loop and the joined worker can no longer enqueue.
 		s.media.worker.Wait()
 		if s.bulk != nil {
 			s.bulk.workers.Wait()
