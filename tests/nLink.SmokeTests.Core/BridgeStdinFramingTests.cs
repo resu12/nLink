@@ -81,11 +81,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Empty(summaries);
         foreach (var (window, expected) in new[] { (1, 3), (2, 0) })
         {
-            string id = $"health-tick-{window}";
-            var cmd = new { cmd = "subscribe", id, topic = "tick-health-window.fixture" };
-            await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(cmd) + "\n"));
-            await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", id).Any());
-            var w = Assert.Single(summaries.Skip(window - 1));
+            var w = await child.TickTransportHealthAsync(window);
             Assert.Equal((2000, expected), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32()));
         }
         await child.ShutdownAsync();
@@ -95,6 +91,33 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             frames.Select(f => f.PrimaryText));
         Assert.Equal((NknBridgeChannel.Media, (byte)99), (frames.Last().Channel, Assert.Single(frames.Last().Payload)));
         Assert.Contains("ScreenShare queue send failed:", Assert.Single(child.Errors));
+    }
+
+    [Fact]
+    public async Task NodeTransportHealth_CountsInjectedReceivesWithoutSending()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_FIXTURE_INJECT_HEALTH_RECEIVES"] = "1";
+        await using var child = await FramingChild.StartAsync(info);
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        await child.WaitAsync(() => frames.Count() >= 6);
+        Assert.Empty(WithTextField(child.Output, "event", "bridge_transport_health_summary"));
+        for (int window = 1; window <= 2; window++)
+        {
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal((2000, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32()));
+            foreach (var (lane, messages, bytes) in new[] { ("control", 1, 2), ("media", 2, 3), ("bulk", 3, 5), ("total", 6, 10) })
+                Assert.Equal(window == 1 ? (messages, bytes) : (0, 0),
+                    (w.GetProperty($"{lane}_messages_received_since_last").GetInt32(), w.GetProperty($"{lane}_bytes_received_since_last").GetInt32()));
+        }
+        await child.ShutdownAsync();
+        Assert.Equal(6, frames.Count());
+        Assert.All(frames, f => Assert.Equal("health-receive.fixture", f.PrimaryText));
+        foreach (var (lane, payloads) in new[] { (NknBridgeChannel.Control, new[] { "00FF" }),
+            (NknBridgeChannel.Media, new[] { "01", "0203" }), (NknBridgeChannel.Bulk, new[] { "04", "05", "060708" }) })
+            Assert.Equal(payloads, frames.Where(f => f.Channel == lane).Select(f => Convert.ToHexString(f.Payload)));
+        Assert.Empty(child.Errors);
     }
 
     private static void AssertMediaSendDuration(JsonElement w, int avgMedian, int p95Max) =>
@@ -3617,6 +3640,15 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             await WriteAsync(BridgeBinaryProtocol.BuildSendFrame("tick-control-clock.fixture", data, NknBridgeChannel.Media));
             await WaitAsync(() => Transcript.Skip(offset).Any(e => e.Frame is { Channel: NknBridgeChannel.Media,
                 PrimaryText: "tick-control-clock.fixture" } f && f.Payload.SequenceEqual(data)));
+        }
+
+        public async Task<JsonElement> TickTransportHealthAsync(int window)
+        {
+            string id = $"health-tick-{window}";
+            var cmd = new { cmd = "subscribe", id, topic = "tick-health-window.fixture" };
+            await WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(cmd) + "\n"));
+            await WaitAsync(() => WithTextField(WithTextField(Output, "event", "ok"), "id", id).Any());
+            return Assert.Single(WithTextField(Output, "event", "bridge_transport_health_summary").Skip(window - 1));
         }
 
         public async Task AdvanceSummaryClockAsync(int ms)

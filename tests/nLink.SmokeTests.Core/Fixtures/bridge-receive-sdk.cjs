@@ -56,7 +56,16 @@ exports.MultiClient = class extends EventEmitter {
     }
   }
   onConnect(handler) { setImmediate(() => { if (!this.closed) handler(); }); }
-  onMessage(handler) { this.receive = handler; }
+  onMessage(handler) {
+    this.receive = handler;
+    if (process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === '1') {
+      const payloads = { control: [[0, 255]], media: [[1], [2, 3]], bulk: [[4], [5], [6, 7, 8]] };
+      setImmediate(() => {
+        if (!this.closed) for (const bytes of payloads[this.lane ?? 'control'])
+          handler({ src: 'health-receive.fixture', data: Buffer.from(bytes) });
+      });
+    }
+  }
   subscribe(topic) {
     if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
       retryClock.tick(2000); // Advance sampling without an SDK send or a receive callback.

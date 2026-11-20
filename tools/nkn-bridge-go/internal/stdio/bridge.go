@@ -78,12 +78,14 @@ type bridge struct {
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
 	controlWindow        controlSendWindow
 	mediaWindow          mediaSendWindow
-	transportFramesSent  *atomic.Int64 // Only the opt-in fixture emits a partial transport-health summary.
+	transportHealth      *transportHealthWindow // Only the opt-in fixture emits a partial transport-health summary.
 }
 
 func (b *bridge) recordTransportFrameSent() {
-	if b.transportFramesSent != nil {
-		b.transportFramesSent.Add(1)
+	if w := b.transportHealth; w != nil {
+		w.mu.Lock()
+		w.framesSent++
+		w.mu.Unlock()
 	}
 }
 
@@ -449,6 +451,9 @@ func (b *bridge) connect(c command) error {
 				return false, nil
 			}
 			defer b.unlockPublication()
+			if w := b.transportHealth; w != nil {
+				w.receive(i, len(data))
+			}
 			err := writeMessage(&b.out, byte(i), source, topic, data, observed)
 			return err == nil, err
 		}, func(closed bool) error {
@@ -638,12 +643,8 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 	stopMediaSummaries := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
 	var stopTransportHealth func()
 	if os.Getenv("NLINK_FIXTURE_TRANSPORT_HEALTH") == "1" {
-		const window = 2 * time.Second
-		b.transportFramesSent = new(atomic.Int64)
-		stopTransportHealth = b.startSummaryMonitor(window, func() record {
-			return record{"event": "bridge_transport_health_summary", "sample_window_ms": window.Milliseconds(),
-				"frames_sent_since_last": b.transportFramesSent.Swap(0)}
-		})
+		b.transportHealth = new(transportHealthWindow)
+		stopTransportHealth = b.startSummaryMonitor(transportHealthInterval, b.transportHealth.take)
 	}
 	defer b.input.join()
 	defer func() {
