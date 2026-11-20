@@ -100,6 +100,7 @@ type bulkQueue struct {
 	lastEnqueueMs    int64
 	enqueueGapsMs    []int64
 	queueWaitMs      []int64
+	sendDurationMs   []int64
 	stop             chan struct{}
 	workers          sync.WaitGroup
 }
@@ -143,6 +144,21 @@ func (q *bulkQueue) observeInFlight() {
 	}
 }
 
+func bulkDurationStats(samples []int64) (avg, median, p95, maximum int64) {
+	n := len(samples)
+	if n == 0 {
+		return -1, -1, -1, -1
+	}
+	slices.Sort(samples)
+	var sum int64
+	for _, ms := range samples {
+		sum += ms
+	}
+	avg = (sum + int64(n)/2) / int64(n)
+	median = (samples[(n-1)/2] + samples[n/2] + 1) / 2 // Round half up, as in Node.
+	return avg, median, samples[n-1-n/20], samples[n-1]
+}
+
 // Consume an accounting window under publication, or after retirement
 // has joined the queue's sampler and workers.
 func (q *bulkQueue) takeSendSummary() record {
@@ -163,19 +179,10 @@ func (q *bulkQueue) takeSendSummary() record {
 		gapMax = q.enqueueGapsMs[n-1]
 	}
 	q.enqueueGapsMs = nil
-	waitAvg, waitMedian, waitP95, waitMax := int64(-1), int64(-1), int64(-1), int64(-1)
-	if waits := q.queueWaitMs; len(waits) > 0 {
-		slices.Sort(waits)
-		n := len(waits)
-		var sum int64
-		for _, ms := range waits {
-			sum += ms
-		}
-		waitAvg = (sum + int64(n)/2) / int64(n)
-		waitMedian = (waits[(n-1)/2] + waits[n/2] + 1) / 2 // Round half up, as in Node.
-		waitP95, waitMax = waits[n-1-n/20], waits[n-1]
-	}
+	waitAvg, waitMedian, waitP95, waitMax := bulkDurationStats(q.queueWaitMs)
 	q.queueWaitMs = nil
+	sendAvg, sendMedian, sendP95, sendMax := bulkDurationStats(q.sendDurationMs)
+	q.sendDurationMs = nil
 	mode := "fanout"
 	if q.selection != nil {
 		mode = q.selection.mode
@@ -191,6 +198,9 @@ func (q *bulkQueue) takeSendSummary() record {
 		"inter_enqueue_gap_p95_ms": gapP95, "inter_enqueue_gap_max_ms": gapMax,
 		"queue_enqueue_to_queue_dequeue_avg_ms": waitAvg, "queue_enqueue_to_queue_dequeue_median_ms": waitMedian,
 		"queue_enqueue_to_queue_dequeue_p95_ms": waitP95, "queue_enqueue_to_queue_dequeue_max_ms": waitMax,
+		"bulk_send_started_to_bulk_send_resolved_avg_ms": sendAvg, "bulk_send_started_to_bulk_send_resolved_median_ms": sendMedian,
+		"bulk_send_started_to_bulk_send_resolved_p95_ms": sendP95, "bulk_send_started_to_bulk_send_resolved_max_ms": sendMax,
+		"send_p95_ms": sendP95, "send_max_ms": sendMax,
 		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
@@ -329,19 +339,20 @@ func (b *bridge) startBulkInOrder(s *session) {
 			}
 			var wait func() error
 			var err error
+			startedMs := time.Now().UnixMilli()
 			if start.selection != nil {
 				wait, err = b.beginSelectedBulkSend(s, &start)
 			} else {
 				wait, err = s.lanes[2].BeginSend(start.item.destination, start.item.payload)
 			}
 			if wait == nil || err != nil {
-				b.finishBulk(s, start, err) // An inline completion no longer owns a slot.
+				b.finishBulk(s, start, startedMs, err) // An inline completion no longer owns a slot.
 			} else {
 				q.workers.Add(1)
 				go func() {
 					defer q.workers.Done()
 					err := wait()
-					b.finishBulk(s, start, err)
+					b.finishBulk(s, start, startedMs, err)
 				}()
 			}
 			close(start.entered)
@@ -462,7 +473,8 @@ func (b *bridge) wakeBulkRetry(s *session, deadline time.Time) {
 	}
 }
 
-func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
+func (b *bridge) finishBulk(s *session, start bulkStart, startedMs int64, sendErr error) {
+	durationMs := max(0, time.Now().UnixMilli()-startedMs) // Exclude time waiting for publication.
 	q := s.bulk
 	item := start.item
 	b.lockPublication()
@@ -470,6 +482,7 @@ func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
 	if b.out.failure() != nil {
 		return
 	}
+	q.sendDurationMs = append(q.sendDurationMs, durationMs) // One sample per attempt, including rejections.
 	if sendErr == nil {
 		// Reconnect joins this worker before flushing its queue's final counts.
 		q.counts.payloadBytesSent += int64(len(item.payload))

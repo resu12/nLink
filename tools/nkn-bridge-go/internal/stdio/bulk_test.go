@@ -281,7 +281,7 @@ func TestBulkInterEnqueueGapsAreLocalToEachWindow(t *testing.T) {
 	})
 }
 
-func TestBulkQueueWaitEndsAtDequeue(t *testing.T) {
+func TestBulkQueueWaitAndSendDurationAreSeparate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var windows, diag bytes.Buffer
 		b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
@@ -308,7 +308,10 @@ func TestBulkQueueWaitEndsAtDequeue(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 		lane.results["follower"] <- nil
 		synctest.Wait()
-		check := func(frames, avg, median, p95, maxWait float64) {
+		if !slices.Equal(b.current.bulk.sendDurationMs, []int64{100, 250}) {
+			t.Fatalf("expected one send duration per completion: %v", b.current.bulk.sendDurationMs)
+		}
+		check := func(frames, avg, median, p95, maxWait, sendAvgMedian, sendP95Max float64) {
 			t.Helper()
 			synctest.Wait()
 			var w record
@@ -316,14 +319,17 @@ func TestBulkQueueWaitEndsAtDequeue(t *testing.T) {
 			windows.Reset()
 			if w["frames_enqueued"] != frames || w["frames_sent"] != frames ||
 				w["queue_enqueue_to_queue_dequeue_avg_ms"] != avg || w["queue_enqueue_to_queue_dequeue_median_ms"] != median ||
-				w["queue_enqueue_to_queue_dequeue_p95_ms"] != p95 || w["queue_enqueue_to_queue_dequeue_max_ms"] != maxWait {
-				t.Fatalf("unexpected queue wait summary: %v", w)
+				w["queue_enqueue_to_queue_dequeue_p95_ms"] != p95 || w["queue_enqueue_to_queue_dequeue_max_ms"] != maxWait ||
+				w["bulk_send_started_to_bulk_send_resolved_avg_ms"] != sendAvgMedian || w["bulk_send_started_to_bulk_send_resolved_median_ms"] != sendAvgMedian ||
+				w["bulk_send_started_to_bulk_send_resolved_p95_ms"] != sendP95Max || w["bulk_send_started_to_bulk_send_resolved_max_ms"] != sendP95Max ||
+				w["send_p95_ms"] != sendP95Max || w["send_max_ms"] != sendP95Max {
+				t.Fatalf("unexpected bulk timing summary: %v", w)
 			}
 		}
 		time.Sleep(bulkSampleWindow - 350*time.Millisecond)
-		check(2, 50, 50, 100, 100)
+		check(2, 50, 50, 100, 100, 175, 250)
 		time.Sleep(bulkSampleWindow)
-		check(0, -1, -1, -1, -1)
+		check(0, -1, -1, -1, -1, -1, -1)
 	})
 }
 
@@ -577,6 +583,9 @@ func TestBulkOverlappingSuccessAdmitsRetryBeforeFollowerAndOldTimerDoesNotResend
 		}
 		finish("retry", nil)
 		finish("follower", nil)
+		if !slices.Equal(s.bulk.sendDurationMs, []int64{0, 0, 100, 100}) {
+			t.Fatalf("expected a separate duration for the rejected attempt and its retry: %v", s.bulk.sendDurationMs)
+		}
 		var wantEchoes bytes.Buffer
 		requireOK(t, writeMessage(&wantEchoes, 2, "success", "", success, 0))
 		requireOK(t, writeMessage(&wantEchoes, 2, "retry", "", retry, 0))

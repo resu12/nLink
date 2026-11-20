@@ -911,7 +911,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
-    public async Task NodeBulkSummary_QueueWaitEndsAtDequeue()
+    public async Task NodeBulkSummary_QueueWaitAndSendDurationAreSeparate()
     {
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
@@ -936,7 +936,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "hold-bulk-2.fixture") &&
             states.Last().GetProperty("inFlight").GetInt32() == 0);
 
-        static void Check(JsonElement w, int frames, int avg, int median, int p95, int max)
+        static void Check(JsonElement w, int frames, int avg, int median, int p95, int max, int sendAvgMedian, int sendP95Max)
         {
             Assert.Equal(frames, w.GetProperty("frames_enqueued").GetInt32());
             Assert.Equal(frames, w.GetProperty("frames_sent").GetInt32());
@@ -944,11 +944,17 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(median, w.GetProperty("queue_enqueue_to_queue_dequeue_median_ms").GetInt32());
             Assert.Equal(p95, w.GetProperty("queue_enqueue_to_queue_dequeue_p95_ms").GetInt32());
             Assert.Equal(max, w.GetProperty("queue_enqueue_to_queue_dequeue_max_ms").GetInt32());
+            Assert.Equal(sendAvgMedian, w.GetProperty("bulk_send_started_to_bulk_send_resolved_avg_ms").GetInt32());
+            Assert.Equal(sendAvgMedian, w.GetProperty("bulk_send_started_to_bulk_send_resolved_median_ms").GetInt32());
+            Assert.Equal(sendP95Max, w.GetProperty("bulk_send_started_to_bulk_send_resolved_p95_ms").GetInt32());
+            Assert.Equal(sendP95Max, w.GetProperty("bulk_send_started_to_bulk_send_resolved_max_ms").GetInt32());
+            Assert.Equal(sendP95Max, w.GetProperty("send_p95_ms").GetInt32());
+            Assert.Equal(sendP95Max, w.GetProperty("send_max_ms").GetInt32());
         }
         await child.AdvanceSummaryClockAsync(2000 - 350);
-        Check(Assert.Single(summaries), 2, 50, 50, 100, 100);
+        Check(Assert.Single(summaries), 2, 50, 50, 100, 100, 175, 250);
         await child.AdvanceSummaryClockAsync(2000);
-        Check(Assert.Single(summaries.Skip(1)), 0, -1, -1, -1, -1);
+        Check(Assert.Single(summaries.Skip(1)), 0, -1, -1, -1, -1, -1, -1);
         await child.ShutdownAsync();
         Assert.Equal(new[] { "entered-bulk-1.fixture", "hold-bulk-1.fixture", "entered-bulk-2.fixture", "hold-bulk-2.fixture" },
             Frames().Select(f => f.PrimaryText));
