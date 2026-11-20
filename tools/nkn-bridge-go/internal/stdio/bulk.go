@@ -99,6 +99,7 @@ type bulkQueue struct {
 	drainWakes       int // Diagnostic only; does not trigger a retirement flush.
 	lastEnqueueMs    int64
 	enqueueGapsMs    []int64
+	queueWaitMs      []int64
 	stop             chan struct{}
 	workers          sync.WaitGroup
 }
@@ -162,6 +163,19 @@ func (q *bulkQueue) takeSendSummary() record {
 		gapMax = q.enqueueGapsMs[n-1]
 	}
 	q.enqueueGapsMs = nil
+	waitAvg, waitMedian, waitP95, waitMax := int64(-1), int64(-1), int64(-1), int64(-1)
+	if waits := q.queueWaitMs; len(waits) > 0 {
+		slices.Sort(waits)
+		n := len(waits)
+		var sum int64
+		for _, ms := range waits {
+			sum += ms
+		}
+		waitAvg = (sum + int64(n)/2) / int64(n)
+		waitMedian = (waits[(n-1)/2] + waits[n/2] + 1) / 2 // Round half up, as in Node.
+		waitP95, waitMax = waits[n-1-n/20], waits[n-1]
+	}
+	q.queueWaitMs = nil
 	mode := "fanout"
 	if q.selection != nil {
 		mode = q.selection.mode
@@ -175,6 +189,8 @@ func (q *bulkQueue) takeSendSummary() record {
 		"worker_utilization_percent": utilization, "worker_idle_slot_samples": o.idleSlotSamples, "worker_saturation_percent": saturation,
 		"drain_wake_count":         drainWakes,
 		"inter_enqueue_gap_p95_ms": gapP95, "inter_enqueue_gap_max_ms": gapMax,
+		"queue_enqueue_to_queue_dequeue_avg_ms": waitAvg, "queue_enqueue_to_queue_dequeue_median_ms": waitMedian,
+		"queue_enqueue_to_queue_dequeue_p95_ms": waitP95, "queue_enqueue_to_queue_dequeue_max_ms": waitMax,
 		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
@@ -234,6 +250,7 @@ func (b *bridge) sampleBulkAge(s *session) {
 
 func (q *bulkQueue) beginSend() bulkItem {
 	item := q.waiting[0]
+	q.queueWaitMs = append(q.queueWaitMs, max(0, time.Now().UnixMilli()-item.queuedAt.UnixMilli()))
 	q.waiting[0] = bulkItem{}
 	q.waiting = q.waiting[1:]
 	q.bytes -= len(item.payload)

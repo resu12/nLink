@@ -882,15 +882,6 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
         await using var child = await FramingChild.StartAsync(info);
         var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
-        async Task AdvanceAsync(int ms)
-        {
-            while (ms > 0)
-            {
-                var step = (byte)Math.Min(ms, byte.MaxValue);
-                await child.TickRetryClockAsync(step);
-                ms -= step;
-            }
-        }
         async Task SendAsync(byte value)
         {
             await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", [value], NknBridgeChannel.Bulk));
@@ -907,16 +898,60 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await SendAsync(0);
         for (byte i = 1; i <= 20; i++)
         {
-            await AdvanceAsync(i == 1 ? 100 : 10);
+            await child.AdvanceSummaryClockAsync(i == 1 ? 100 : 10);
             await SendAsync(i);
         }
-        await AdvanceAsync(2000 - 290);
+        await child.AdvanceSummaryClockAsync(2000 - 290);
         Check(Assert.Single(summaries), 21, 10, 100);
-        await AdvanceAsync(10);
+        await child.AdvanceSummaryClockAsync(10);
         await SendAsync(21);
-        await AdvanceAsync(2000 - 10);
+        await child.AdvanceSummaryClockAsync(2000 - 10);
         Check(Assert.Single(summaries.Skip(1)), 1, -1, -1);
         await child.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task NodeBulkSummary_QueueWaitEndsAtDequeue()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        await SetBulkModeAsync(child, "fanout", 1);
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        var states = WithTextField(child.Output, "event", "bulk_queue_state");
+        IEnumerable<BridgeBinaryFrame> Frames() => child.Transcript.Select(e => e.Frame)
+            .OfType<BridgeBinaryFrame>().Where(f => f.Channel == NknBridgeChannel.Bulk);
+        byte[] sends = [
+            .. BridgeBinaryProtocol.BuildSendFrame("hold-bulk-1.fixture", [1], NknBridgeChannel.Bulk),
+            .. BridgeBinaryProtocol.BuildSendFrame("hold-bulk-2.fixture", [2], NknBridgeChannel.Bulk)
+        ];
+        await child.WriteAsync(sends);
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-bulk-1.fixture") &&
+            states.Any(s => s.GetProperty("queueDepth").GetInt32() == 1 && s.GetProperty("inFlight").GetInt32() == 1));
+        await child.AdvanceSummaryClockAsync(100);
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk-1.fixture", [1], NknBridgeChannel.Control));
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-bulk-2.fixture"));
+        await child.AdvanceSummaryClockAsync(250); // SDK time after the second dequeue is not queue wait.
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk-2.fixture", [1], NknBridgeChannel.Control));
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "hold-bulk-2.fixture") &&
+            states.Last().GetProperty("inFlight").GetInt32() == 0);
+
+        static void Check(JsonElement w, int frames, int avg, int median, int p95, int max)
+        {
+            Assert.Equal(frames, w.GetProperty("frames_enqueued").GetInt32());
+            Assert.Equal(frames, w.GetProperty("frames_sent").GetInt32());
+            Assert.Equal(avg, w.GetProperty("queue_enqueue_to_queue_dequeue_avg_ms").GetInt32());
+            Assert.Equal(median, w.GetProperty("queue_enqueue_to_queue_dequeue_median_ms").GetInt32());
+            Assert.Equal(p95, w.GetProperty("queue_enqueue_to_queue_dequeue_p95_ms").GetInt32());
+            Assert.Equal(max, w.GetProperty("queue_enqueue_to_queue_dequeue_max_ms").GetInt32());
+        }
+        await child.AdvanceSummaryClockAsync(2000 - 350);
+        Check(Assert.Single(summaries), 2, 50, 50, 100, 100);
+        await child.AdvanceSummaryClockAsync(2000);
+        Check(Assert.Single(summaries.Skip(1)), 0, -1, -1, -1, -1);
+        await child.ShutdownAsync();
+        Assert.Equal(new[] { "entered-bulk-1.fixture", "hold-bulk-1.fixture", "entered-bulk-2.fixture", "hold-bulk-2.fixture" },
+            Frames().Select(f => f.PrimaryText));
     }
 
     [Theory]
@@ -2932,6 +2967,16 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         {
             await process.StandardInput.BaseStream.WriteAsync(bytes).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
             await process.StandardInput.BaseStream.FlushAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        public async Task AdvanceSummaryClockAsync(int ms)
+        {
+            while (ms > 0)
+            {
+                var step = (byte)Math.Min(ms, byte.MaxValue);
+                await TickRetryClockAsync(step);
+                ms -= step;
+            }
         }
 
         public async Task TickRetryClockAsync(byte ms)

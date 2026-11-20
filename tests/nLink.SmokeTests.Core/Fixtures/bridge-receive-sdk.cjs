@@ -3,7 +3,7 @@
 const { registerHooks } = require('node:module');
 const { EventEmitter } = require('node:events');
 const { pathToFileURL } = require('node:url');
-// The bridge owns its timers. Only the enqueue-gap transcript also advances sampling intervals.
+// The bridge owns its timers. Only the summary-clock transcripts also advance sampling intervals.
 const clockMode = process.env.NLINK_FIXTURE_RETRY_CLOCK;
 const retryClock = ['1', 'summary'].includes(clockMode) ? require('node:test').mock.timers : null;
 retryClock?.enable({ apis: clockMode === 'summary'

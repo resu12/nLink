@@ -281,6 +281,52 @@ func TestBulkInterEnqueueGapsAreLocalToEachWindow(t *testing.T) {
 	})
 }
 
+func TestBulkQueueWaitEndsAtDequeue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var windows, diag bytes.Buffer
+		b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"event":"bridge_bulk_send_summary"`)) {
+				return windows.Write(p)
+			}
+			return len(p), nil
+		}), &diag)
+		defer b.closeSession()
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 1, nil))
+		requireOK(t, b.enqueueBulk(b.current, "success", []byte{1}))
+		requireOK(t, b.enqueueBulk(b.current, "follower", []byte{2}))
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, []string{"success"}) || len(b.current.bulk.waiting) != 1 {
+			t.Fatalf("expected only the first send to start; got %v", lane.destinations)
+		}
+		time.Sleep(100 * time.Millisecond)
+		lane.results["success"] <- nil
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, []string{"success", "follower"}) ||
+			!slices.Equal(b.current.bulk.queueWaitMs, []int64{0, 100}) {
+			t.Fatalf("expected both waits at dequeue, before follower completion: %v, %v", lane.destinations, b.current.bulk.queueWaitMs)
+		}
+		time.Sleep(250 * time.Millisecond)
+		lane.results["follower"] <- nil
+		synctest.Wait()
+		check := func(frames, avg, median, p95, maxWait float64) {
+			t.Helper()
+			synctest.Wait()
+			var w record
+			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
+			windows.Reset()
+			if w["frames_enqueued"] != frames || w["frames_sent"] != frames ||
+				w["queue_enqueue_to_queue_dequeue_avg_ms"] != avg || w["queue_enqueue_to_queue_dequeue_median_ms"] != median ||
+				w["queue_enqueue_to_queue_dequeue_p95_ms"] != p95 || w["queue_enqueue_to_queue_dequeue_max_ms"] != maxWait {
+				t.Fatalf("unexpected queue wait summary: %v", w)
+			}
+		}
+		time.Sleep(bulkSampleWindow - 350*time.Millisecond)
+		check(2, 50, 50, 100, 100)
+		time.Sleep(bulkSampleWindow)
+		check(0, -1, -1, -1, -1)
+	})
+}
+
 func TestBulkWindowPeaksFollowHeldSendsAcrossTicks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var windows, diag bytes.Buffer
