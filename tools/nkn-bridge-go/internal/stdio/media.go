@@ -14,6 +14,7 @@ type mediaSendWindow struct {
 	catchUp               bool
 	depth                 int
 	oldest                time.Time
+	queueWaitMs           []int64
 }
 
 func (w *mediaSendWindow) finish(err error) {
@@ -26,10 +27,17 @@ func (w *mediaSendWindow) finish(err error) {
 	}
 }
 
-// Called under publication, where the queue mutation and its drop count are known.
-func (w *mediaSendWindow) observeQueue(q *mediaQueue, dropped int) {
+// Called under publication. Only a dequeue for dispatch supplies a wait sample.
+func (w *mediaSendWindow) observeQueue(q *mediaQueue, dropped int, dispatched *queuedSend) {
+	var waitMs int64
+	if dispatched != nil {
+		waitMs = max(0, time.Now().UnixMilli()-dispatched.queuedAt.UnixMilli())
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if dispatched != nil {
+		w.queueWaitMs = append(w.queueWaitMs, waitMs)
+	}
 	w.catchUp, w.depth = q.catchUp, len(q.waiting)
 	w.drops += int64(dropped)
 	if w.depth > 0 {
@@ -41,7 +49,6 @@ func (w *mediaSendWindow) observeQueue(q *mediaQueue, dropped int) {
 
 func (w *mediaSendWindow) take() record {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	var age int64
 	if w.depth > 0 {
 		age = max(0, time.Now().UnixMilli()-w.oldest.UnixMilli())
@@ -50,6 +57,11 @@ func (w *mediaSendWindow) take() record {
 		"frames_sent": w.sent, "send_failures": w.failures, "queue_drops": w.drops,
 		"queue_mode": mediaQueueMode(w.catchUp), "queue_depth": w.depth, "oldest_queued_age_ms": age}
 	w.sent, w.failures, w.drops = 0, 0, 0
+	waits := w.queueWaitMs
+	w.queueWaitMs = nil
+	w.mu.Unlock()
+	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],
+		r["queue_enqueue_to_queue_dequeue_p95_ms"], r["queue_enqueue_to_queue_dequeue_max_ms"] = bulkDurationStats(waits)
 	return r
 }
 
@@ -97,8 +109,15 @@ func (q *mediaQueue) snapshot(dropped int) record {
 }
 
 func (b *bridge) mediaStateLocked(q *mediaQueue, dropped int) error {
-	b.mediaWindow.observeQueue(q, dropped)
+	b.mediaWindow.observeQueue(q, dropped, nil)
 	return b.emitLocked(q.snapshot(dropped))
+}
+
+func (b *bridge) dequeueMediaForSendLocked(q *mediaQueue) (queuedSend, error) {
+	item := q.pop()
+	q.inFlight = true
+	b.mediaWindow.observeQueue(q, 0, &item)
+	return item, b.emitLocked(q.snapshot(0))
 }
 
 func (b *bridge) setMediaPolicy(c command, catchUp bool, generation *int64, flush bool) error {
@@ -147,9 +166,8 @@ func (b *bridge) enqueueMedia(s *session, dst string, payload []byte) error {
 	if err := b.mediaStateLocked(q, 0); err != nil || q.inFlight {
 		return err
 	}
-	item := q.pop()
-	q.inFlight = true
-	if err := b.mediaStateLocked(q, 0); err != nil {
+	item, err := b.dequeueMediaForSendLocked(q)
+	if err != nil {
 		return err
 	}
 	q.worker.Add(1)
@@ -182,9 +200,8 @@ func (b *bridge) drainMedia(s *session, item queuedSend) {
 			b.unlockPublication()
 			return
 		}
-		item = q.pop()
-		q.inFlight = true
-		err := b.mediaStateLocked(q, 0)
+		var err error
+		item, err = b.dequeueMediaForSendLocked(q)
 		b.unlockPublication()
 		if err != nil {
 			return

@@ -311,7 +311,7 @@ func (b *bridge) closeSession() error {
 		q.waiting, q.bytes, q.catchUp = nil, 0, false
 		retirement = q.snapshot(mediaDropped)
 	}
-	b.mediaWindow.observeQueue(&mediaQueue{}, mediaDropped) // Retirement restores normal even with no waiting frames.
+	b.mediaWindow.observeQueue(&mediaQueue{}, mediaDropped, nil) // Retirement restores normal even with no waiting frames.
 	b.unlockPublication()
 	if s != nil {
 		for i, lane := range s.lanes {

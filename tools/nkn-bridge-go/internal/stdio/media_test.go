@@ -166,6 +166,76 @@ func TestMediaSummaryReportsWaitingQueueAndCountsFlushOnce(t *testing.T) {
 	})
 }
 
+func TestMediaSummaryQueueWaitIsSampledOnlyAtDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		names := []string{"head", "follower"}
+		payloads := [][]byte{{7}, {11}}
+		lane := &overlapBulkLane{results: map[string]chan error{"head": make(chan error, 1), "follower": make(chan error, 1), "drop": make(chan error, 5)}}
+		for i := 0; i < 5; i++ {
+			lane.results["drop"] <- nil
+		} // An unintended send must be observable, not block the test.
+		lane.onClose = func() {
+			for _, ch := range lane.results {
+				close(ch)
+			}
+		}
+		var out, diag bytes.Buffer
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"event":"bridge_media_send_summary"`)) {
+				return out.Write(p)
+			}
+			return len(p), nil
+		}), bufferSink{&diag}, func(id string) Lane {
+			if id == "peer-media" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "peer"}))
+		defer b.closeSession()
+		stop := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
+		defer stop()
+		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		check := func(avgMedian, p95Max, drops int) {
+			t.Helper()
+			var w record
+			requireOK(t, json.Unmarshal(out.Bytes(), &w))
+			out.Reset()
+			if w["queue_enqueue_to_queue_dequeue_avg_ms"] != float64(avgMedian) || w["queue_enqueue_to_queue_dequeue_median_ms"] != float64(avgMedian) ||
+				w["queue_enqueue_to_queue_dequeue_p95_ms"] != float64(p95Max) || w["queue_enqueue_to_queue_dequeue_max_ms"] != float64(p95Max) ||
+				w["sample_window_ms"] != float64(2000) || w["frames_sent"] != float64(1) || w["send_failures"] != float64(0) || w["queue_drops"] != float64(drops) {
+				t.Fatalf("want wait %d/%d/%d/%d, one send and %d drops, got %v", avgMedian, avgMedian, p95Max, p95Max, drops, w)
+			}
+		}
+		for i, name := range names {
+			requireOK(t, b.enqueueMedia(b.current, name, payloads[i]))
+		}
+		tick(100 * time.Millisecond)
+		if !slices.Equal(lane.destinations, names[:1]) {
+			t.Fatalf("before release: SDK calls %v", lane.destinations)
+		}
+		lane.results["head"] <- nil
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, names) {
+			t.Fatalf("at handoff: SDK calls %v", lane.destinations)
+		}
+		tick(1900 * time.Millisecond)
+		check(50, 100, 0)
+		requireOK(t, b.setMediaPolicy(command{}, true, nil, false))
+		for i := 0; i < 5; i++ {
+			requireOK(t, b.enqueueMedia(b.current, "drop", []byte{byte(i)}))
+		}
+		requireOK(t, b.setMediaPolicy(command{}, true, nil, true)) // One evicted and four flushed.
+		lane.results["follower"] <- nil
+		synctest.Wait()
+		tick(2 * time.Second)
+		check(-1, -1, 5)
+		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
+			t.Fatalf("SDK calls %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
+		}
+	})
+}
+
 func TestRetirementWriteFailureClosesLanesWithoutStartingReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lanes []*gatedMediaLane
@@ -314,7 +384,8 @@ func TestMediaQueueLimitAndRetirement(t *testing.T) {
 				}
 				out.Reset() // Old sender is held until connect closes its lane.
 				requireOK(t, b.connect(c))
-				if w := b.mediaWindow.take(); w["queue_drops"] != int64(tc.keep) || w["queue_depth"] != 0 || w["queue_mode"] != "normal" {
+				if w := b.mediaWindow.take(); w["queue_drops"] != int64(tc.keep) || w["queue_depth"] != 0 || w["queue_mode"] != "normal" ||
+					w["queue_enqueue_to_queue_dequeue_max_ms"] != int64(-1) {
 					t.Fatalf("retirement summary: %v", w)
 				}
 				dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
