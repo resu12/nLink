@@ -238,6 +238,9 @@ func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, selecti
 	q := b.ensureBulkQueueLocked(s)
 	q.concurrency = concurrency
 	q.selection = selection
+	if w := b.transportHealth; w != nil {
+		w.observeBulkPolicy(q.selection, q.concurrency)
+	}
 	if err := b.emitLocked(q.snapshot(0)); err != nil {
 		return err
 	}

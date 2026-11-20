@@ -12,8 +12,10 @@ const transportHealthInterval = 2 * time.Second
 type transportReceiveCounts struct{ messages, bytes int64 }
 
 type transportHealthWindow struct {
-	mu                   sync.Mutex
+	mu                   sync.Locker
 	connectID            string
+	bulkMode             string
+	bulkConcurrency      int
 	framesSent           int64
 	received             [len(channels)]transportReceiveCounts
 	lastReceived         [len(channels)]time.Time // Process-wide; not cleared with the window's counts.
@@ -24,6 +26,36 @@ type transportHealthWindow struct {
 	sdkErrorOwner        *session
 	connectFailed        int64
 	wsErrors             int64
+}
+
+func newTransportHealthWindow() *transportHealthWindow {
+	return &transportHealthWindow{mu: new(sync.Mutex), bulkMode: "fanout", bulkConcurrency: defaultFanoutSlots}
+}
+
+// Copy only the installed policy values; sampling never creates a queue or touches its rotation.
+func (w *transportHealthWindow) observeBulkPolicy(selection *bulkSelection, slots int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.setBulkPolicyLocked(selection, slots)
+}
+
+func (w *transportHealthWindow) setBulkPolicyLocked(selection *bulkSelection, slots int) {
+	w.bulkMode = "fanout"
+	if selection != nil {
+		w.bulkMode = selection.mode
+	}
+	w.bulkConcurrency = slots
+}
+
+func (w *transportHealthWindow) retireSession(s *session) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	clear(w.ready[:])
+	w.readyAt = time.Time{}
+	w.sdkErrorOwner = nil
+	if s != nil {
+		w.setBulkPolicyLocked(s.connectBulkSelection, defaultFanoutSlots)
+	}
 }
 
 // Optional fixture callbacks; neither an SDK error string nor a failed send is a disconnect signal.
@@ -52,11 +84,6 @@ func (w *transportHealthWindow) observeReadiness(s *session) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	clear(w.ready[:])
-	if s == nil {
-		w.readyAt = time.Time{}
-		w.sdkErrorOwner = nil
-		return
-	}
 	for i, address := range s.addresses {
 		if address != "" {
 			w.ready[i] = 1
@@ -91,6 +118,7 @@ func (w *transportHealthWindow) take() record {
 	w.mu.Lock()
 	nowMs := time.Now().UnixMilli()
 	connectID := w.connectID
+	bulkMode, bulkConcurrency := w.bulkMode, w.bulkConcurrency
 	sent, received, last := w.framesSent, w.received, w.lastReceived
 	ready, readyAt := w.ready, w.readyAt
 	disconnects, reason := w.disconnects, w.lastDisconnectReason
@@ -119,6 +147,7 @@ func (w *transportHealthWindow) take() record {
 	}
 	r := record{"event": "bridge_transport_health_summary", "sample_window_ms": transportHealthInterval.Milliseconds(),
 		"connect_id": connectID, "connect_key": connectKey,
+		"bulk_send_mode": bulkMode, "bulk_send_concurrency": bulkConcurrency,
 		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge,
 		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason,
 		"connect_failed_count_since_last": connectFailed, "ws_error_count_since_last": wsErrors}

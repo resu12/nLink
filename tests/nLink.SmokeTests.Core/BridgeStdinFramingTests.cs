@@ -228,6 +228,33 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeTransportHealth_BulkPolicyFollowsSwitchAndPlainReconnectWithoutTraffic()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment.Remove("NLINK_NKN_BULK_SEND_MODE");
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        async Task CheckWindow(int window, string mode, int slots)
+        {
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal(mode, w.GetProperty("bulk_send_mode").GetString());
+            Assert.Equal(slots, w.GetProperty("bulk_send_concurrency").GetInt32());
+            Assert.Equal((2000, 0, 0, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32(),
+                w.GetProperty("total_messages_received_since_last").GetInt32(), w.GetProperty("total_bytes_received_since_last").GetInt32()));
+        }
+        await CheckWindow(1, "fanout", 4);
+        await SetBulkModeAsync(child, "round_robin", 6);
+        await CheckWindow(2, "round_robin", 6);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"reconnect\",\"identifier\":\"framing-regression\"}\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 2);
+        await CheckWindow(3, "fanout", 4);
+        await child.ShutdownAsync();
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+    }
+
+    [Fact]
     public async Task NodeTransportHealth_ConnectIdentityFollowsReconnectWithoutTraffic()
     {
         var info = NodeReference(receiveFixture: true);

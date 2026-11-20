@@ -305,7 +305,7 @@ func (b *bridge) closeSession() error {
 	b.lockPublication()
 	b.current = nil // Invalidate remaining lanes before Close: they can still call back.
 	if w := b.transportHealth; w != nil {
-		w.observeReadiness(nil)
+		w.retireSession(s)
 	}
 	var retirement, bulkRetirement record
 	if s != nil && s.bulk != nil {
@@ -419,6 +419,9 @@ func (b *bridge) connect(c command) error {
 	}
 	b.lockPublication()
 	b.current = s
+	if w := b.transportHealth; w != nil {
+		w.observeBulkPolicy(s.connectBulkSelection, s.connectBulkSlots)
+	}
 	err = b.emitLocked(ack(c))
 	b.unlockPublication()
 	if err != nil {
@@ -668,7 +671,7 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 	stopMediaSummaries := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
 	var stopTransportHealth func()
 	if os.Getenv("NLINK_FIXTURE_TRANSPORT_HEALTH") == "1" {
-		b.transportHealth = new(transportHealthWindow)
+		b.transportHealth = newTransportHealthWindow()
 		stopTransportHealth = b.startSummaryMonitor(transportHealthInterval, b.transportHealth.take)
 	}
 	defer b.input.join()

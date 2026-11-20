@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,6 +17,154 @@ func TestFixtureTransportHealthCountsSettledFramesAcrossLanes(t *testing.T) {
 
 func TestFixtureTransportHealthCountsInjectedReceivesWithoutSending(t *testing.T) {
 	testFixtureTransportHealth(t, true)
+}
+
+func TestFixtureTransportHealthBulkPolicyAcrossSwitchAndReconnect(t *testing.T) {
+	t.Setenv("NLINK_NKN_BULK_SEND_MODE", "")
+	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
+			synctest.Test(t, func(t *testing.T) {
+				reader, input := io.Pipe()
+				var records []record
+				out := writeFunc(func(p []byte) (int, error) {
+					var r record
+					if err := json.Unmarshal(p, &r); err != nil {
+						return 0, err // No binary payloads expected.
+					}
+					records = append(records, r)
+					return len(p), nil
+				})
+				var lanes []*heldSubclients
+				done := make(chan error, 1)
+				go func() {
+					done <- Run(reader, out, bufferSink{io.Discard}, func(id string) Lane {
+						l := &heldSubclients{recordingLane: recordingLane{id: id}}
+						lanes = append(lanes, l)
+						return l
+					})
+				}()
+				defer func() { input.Close(); requireOK(t, <-done) }()
+				for i, step := range []struct {
+					cmd, mode string
+					slots     int
+				}{
+					{`{"cmd":"connect","identifier":"peer","id":"step"}`, "fanout", 4},
+					{`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":6,"id":"step"}`, "round_robin", 6},
+					{`{"cmd":"connect","identifier":"peer","id":"step"}`, "fanout", 4},
+				} {
+					records = nil
+					_, err := io.WriteString(input, step.cmd+"\n")
+					requireOK(t, err)
+					synctest.Wait()
+					if !slices.ContainsFunc(records, func(r record) bool { return r["event"] == "ok" && r["id"] == "step" }) {
+						t.Fatalf("step %d not acknowledged: %v", i+1, records)
+					}
+					if i != 1 {
+						for _, l := range lanes[len(lanes)-3:] {
+							requireOK(t, l.ready(l.id))
+						}
+					}
+					records = nil
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					summaries := 0
+					for _, r := range records {
+						switch r["event"] {
+						case "bridge_bulk_send_summary", "bulk_queue_state":
+							if i != 1 {
+								t.Fatalf("idle connection unexpectedly started the bulk queue: %v", r)
+							}
+						case "bridge_transport_health_summary":
+							summaries++
+							if r["bulk_send_mode"] != step.mode || r["bulk_send_concurrency"] != float64(step.slots) ||
+								r["sample_window_ms"] != 2000.0 || r["frames_sent_since_last"] != 0.0 ||
+								r["total_messages_received_since_last"] != 0.0 || r["total_bytes_received_since_last"] != 0.0 {
+								t.Errorf("tick %d: want %s/%d, no traffic; got %v", i+1, step.mode, step.slots, r)
+							}
+						}
+					}
+					if (tc.optIn == "1" && summaries != 1) || (tc.optIn == "" && summaries != 0) {
+						t.Fatalf("tick %d: %d health summaries", i+1, summaries)
+					}
+				}
+				for _, l := range lanes {
+					if len(l.sent) != 0 || len(l.selected) != 0 {
+						t.Fatalf("unexpected SDK send on %s", l.id)
+					}
+				}
+			})
+		})
+	}
+}
+
+// Pause the retiring goroutine immediately after its first health unlock. The real
+// ticker can now sample, even though reconnect still holds the publication lock.
+type pauseAfterHealthUnlock struct {
+	sync.Locker
+	after func()
+}
+
+func (m *pauseAfterHealthUnlock) Unlock() {
+	after := m.after
+	m.after = nil
+	m.Locker.Unlock()
+	if after != nil {
+		after()
+	}
+}
+
+func TestFixtureTransportHealthTickAtFirstReconnectUnlock(t *testing.T) {
+	t.Setenv("NLINK_NKN_BULK_SEND_MODE", "")
+	synctest.Test(t, func(t *testing.T) {
+		var lanes []*heldSubclients
+		b := newBridge(io.Discard, bufferSink{io.Discard}, func(id string) Lane {
+			l := &heldSubclients{recordingLane: recordingLane{id: id}}
+			lanes = append(lanes, l)
+			return l
+		})
+		w := newTransportHealthWindow()
+		gate := &pauseAfterHealthUnlock{Locker: w.mu}
+		w.mu = gate
+		b.transportHealth = w
+		requireOK(t, b.connect(command{Identifier: "peer"}))
+		defer b.closeSession()
+		for _, l := range lanes {
+			requireOK(t, l.ready(l.id))
+		}
+		_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":6}`))
+		requireOK(t, err)
+		ticks := make(chan record, 1)
+		stop := b.startSummaryMonitor(transportHealthInterval, func() record {
+			r := w.take()
+			ticks <- r // Observe the actual sample before publication can block.
+			return r
+		})
+		defer stop()
+		time.Sleep(transportHealthInterval)
+		before := <-ticks
+		synctest.Wait()
+
+		unlocked, resume := make(chan struct{}), make(chan struct{})
+		gate.after = func() { close(unlocked); <-resume }
+		done := make(chan error, 1)
+		go func() { done <- b.connect(command{Identifier: "replacement"}) }()
+		<-unlocked
+		time.Sleep(transportHealthInterval)
+		during := <-ticks
+		close(resume)
+		requireOK(t, <-done)
+
+		check := func(r record, ready int, mode string, slots int) {
+			t.Helper()
+			if r["control_ready"] != ready || r["media_ready"] != ready || r["bulk_ready"] != ready ||
+				r["ready_emitted"] != ready || r["bulk_send_mode"] != mode || r["bulk_send_concurrency"] != slots {
+				t.Fatalf("want readiness %d and policy %s/%d; got %v", ready, mode, slots, r)
+			}
+		}
+		check(before, 1, "round_robin", 6)
+		check(during, 0, "fanout", 4)
+	})
 }
 
 func TestFixtureTransportHealthConnectIdentityAcrossReconnect(t *testing.T) {
@@ -114,7 +263,7 @@ func TestFixtureSDKErrorCallbacksIgnoreRetiredLanes(t *testing.T) {
 		lanes = append(lanes, l)
 		return l
 	})
-	b.transportHealth = new(transportHealthWindow)
+	b.transportHealth = newTransportHealthWindow()
 	defer b.closeSession()
 	requireOK(t, b.connect(command{Identifier: "peer"}))
 	old := lanes[0]
@@ -218,7 +367,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 25 {
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 27 {
 						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {
@@ -279,7 +428,7 @@ func TestFixtureTransportHealthReceiveAgesUseArrivalAndSurviveIdle(t *testing.T)
 			lanes = append(lanes, l)
 			return l
 		})
-		b.transportHealth = new(transportHealthWindow)
+		b.transportHealth = newTransportHealthWindow()
 		stop := b.startSummaryMonitor(transportHealthInterval, b.transportHealth.take)
 		defer stop()
 		requireOK(t, b.connect(command{Identifier: "peer"}))
