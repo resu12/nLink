@@ -65,6 +65,14 @@ exports.MultiClient = class extends EventEmitter {
       setTimeout(() => { if (!this.closed) this.emit(media ? 'disconnect' : 'close'); }, media ? 1000 : 3000);
     }
   }
+  onConnectFailed(handler) {
+    if (!this.lane && process.env.NLINK_FIXTURE_HEALTH_SDK_ERRORS === '1')
+      setTimeout(() => { if (!this.closed) handler(); }, 1000);
+  }
+  onWsError(handler) {
+    if (this.lane && process.env.NLINK_FIXTURE_HEALTH_SDK_ERRORS === '1')
+      setTimeout(() => { if (!this.closed) handler(new Error('offline fixture')); }, 1000);
+  }
   onMessage(handler) {
     this.receive = handler;
     if (process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === '1') {

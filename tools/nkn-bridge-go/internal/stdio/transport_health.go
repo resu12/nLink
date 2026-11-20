@@ -18,6 +18,30 @@ type transportHealthWindow struct {
 	readyAt              time.Time // First ready event of the current session, not the first ready lane.
 	disconnects          int64
 	lastDisconnectReason string // Persists across sampling windows, like Node.
+	sdkErrorOwner        *session
+	connectFailed        int64
+	wsErrors             int64
+}
+
+// Optional fixture callbacks; neither an SDK error string nor a failed send is a disconnect signal.
+func (w *transportHealthWindow) bindSDKErrors(s *session, lane Lane) {
+	source, ok := lane.(interface {
+		SetSDKErrorHandlers(connectFailed, wsError func())
+	})
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	w.sdkErrorOwner = s
+	w.mu.Unlock()
+	count := func(counter *int64) {
+		w.mu.Lock()
+		if w.sdkErrorOwner == s && !s.control.interrupting.Load() {
+			(*counter)++
+		}
+		w.mu.Unlock()
+	}
+	source.SetSDKErrorHandlers(func() { count(&w.connectFailed) }, func() { count(&w.wsErrors) })
 }
 
 // Called under publication after a current-session transition; the ticker never needs that lock to sample.
@@ -27,6 +51,7 @@ func (w *transportHealthWindow) observeReadiness(s *session) {
 	clear(w.ready[:])
 	if s == nil {
 		w.readyAt = time.Time{}
+		w.sdkErrorOwner = nil
 		return
 	}
 	for i, address := range s.addresses {
@@ -65,6 +90,8 @@ func (w *transportHealthWindow) take() record {
 	sent, received, last := w.framesSent, w.received, w.lastReceived
 	ready, readyAt := w.ready, w.readyAt
 	disconnects, reason := w.disconnects, w.lastDisconnectReason
+	connectFailed, wsErrors := w.connectFailed, w.wsErrors
+	w.connectFailed, w.wsErrors = 0, 0
 	w.disconnects = 0
 	w.framesSent = 0
 	clear(w.received[:])
@@ -79,7 +106,8 @@ func (w *transportHealthWindow) take() record {
 	}
 	r := record{"event": "bridge_transport_health_summary", "sample_window_ms": transportHealthInterval.Milliseconds(),
 		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge,
-		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason}
+		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason,
+		"connect_failed_count_since_last": connectFailed, "ws_error_count_since_last": wsErrors}
 	var total transportReceiveCounts
 	for i, lane := range channels {
 		r[lane+"_ready"] = ready[i]

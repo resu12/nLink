@@ -419,6 +419,9 @@ func (b *bridge) connect(c command) error {
 		return err
 	}
 	for i, lane := range s.lanes {
+		if w := b.transportHealth; w != nil {
+			w.bindSDKErrors(s, lane)
+		}
 		err := lane.Start(func(address string) error {
 			if address == "" || !b.lockSessionPublication(s) {
 				return nil

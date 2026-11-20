@@ -24,6 +24,71 @@ type countedLane struct {
 	closes int
 }
 
+func TestFixtureSDKErrorHealthWindows(t *testing.T) {
+	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
+			t.Setenv("NLINK_FIXTURE_HEALTH_SDK_ERRORS", "1")
+			synctest.Test(t, func(t *testing.T) {
+				in, input := io.Pipe()
+				stderr, diagnostic := io.Pipe()
+				defer stderr.Close()
+				go io.Copy(io.Discard, stderr)
+				var out bytes.Buffer
+				done := make(chan error, 1)
+				go func() { done <- stdio.Run(in, &out, diagnostic, newFixtureLanes()) }()
+				defer func() {
+					input.Close()
+					if err := <-done; err != nil {
+						t.Error(err)
+					}
+					diagnostic.Close()
+				}()
+				if _, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				ready := 0
+				for i, counts := range [][2]int{{1, 2}, {0, 0}} {
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					summaries := 0
+					for dec := json.NewDecoder(&out); ; {
+						var r map[string]any
+						err := dec.Decode(&r)
+						if err == io.EOF {
+							break
+						}
+						if err != nil { // In particular, binary payloads aren't allowed.
+							t.Fatal(err)
+						}
+						switch r["event"] {
+						case "ready":
+							ready++
+						case "disconnected", "error":
+							t.Fatalf("unexpected protocol record: %v", r)
+						case "bridge_transport_health_summary":
+							summaries++
+							fields := map[string]any{"connect_failed_count_since_last": float64(counts[0]), "ws_error_count_since_last": float64(counts[1]),
+								"sample_window_ms": 2000.0, "control_ready": 1.0, "media_ready": 1.0, "bulk_ready": 1.0, "ready_emitted": 1.0,
+								"disconnect_count_since_last": 0.0, "latest_disconnect_reason": "(none)", "frames_sent_since_last": 0.0,
+								"total_messages_received_since_last": 0.0, "total_bytes_received_since_last": 0.0}
+							for name, want := range fields {
+								if r[name] != want {
+									t.Errorf("tick %d: %s = %v, want %v", i+1, name, r[name], want)
+								}
+							}
+						}
+					}
+					if ready != 1 || (tc.optIn == "" && summaries != 0) || (tc.optIn == "1" && summaries != 1) {
+						t.Fatalf("tick %d: got %d ready events and %d health summaries", i+1, ready, summaries)
+					}
+				}
+			})
+		})
+	}
+}
+
 func (l *countedLane) Close() { l.closes++; l.fixtureLane.Close() }
 
 func TestNoUnsubscribeFixtureStillSupportsPublish(t *testing.T) {

@@ -18,6 +18,38 @@ func TestFixtureTransportHealthCountsInjectedReceivesWithoutSending(t *testing.T
 	testFixtureTransportHealth(t, true)
 }
 
+type sdkErrorTestLane struct {
+	recordingLane
+	connectFailed, wsError func()
+}
+
+func (l *sdkErrorTestLane) SetSDKErrorHandlers(connectFailed, wsError func()) {
+	l.connectFailed, l.wsError = connectFailed, wsError
+}
+
+func TestFixtureSDKErrorCallbacksIgnoreRetiredLanes(t *testing.T) {
+	var lanes []*sdkErrorTestLane
+	b := newBridge(io.Discard, bufferSink{io.Discard}, func(string) Lane {
+		l := &sdkErrorTestLane{}
+		lanes = append(lanes, l)
+		return l
+	})
+	b.transportHealth = new(transportHealthWindow)
+	defer b.closeSession()
+	requireOK(t, b.connect(command{Identifier: "peer"}))
+	old := lanes[0]
+	old.connectFailed() // Already counted in this process-wide window.
+	old.onClose = old.wsError
+	requireOK(t, b.connect(command{Identifier: "peer"})) // Same ID, different owner.
+	old.connectFailed()
+	old.wsError()
+	lanes[3].wsError() // The new owner can report an error even before ready.
+	w := b.transportHealth.take()
+	if w["connect_failed_count_since_last"] != int64(1) || w["ws_error_count_since_last"] != int64(1) {
+		t.Fatalf("unexpected counts across replacement: %v", w)
+	}
+}
+
 func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 	t.Helper()
 	for _, mode := range []string{"1", ""} {
@@ -106,7 +138,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 21 {
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 23 {
 						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {

@@ -68,6 +68,23 @@ func (l *fixtureLane) Start(ready func(string) error, message stdio.MessageCallb
 	return ready(l.id + ".fixture")
 }
 
+func (l *fixtureLane) SetSDKErrorHandlers(connectFailed, wsError func()) {
+	if os.Getenv("NLINK_FIXTURE_HEALTH_SDK_ERRORS") != "1" {
+		return
+	}
+	observe := wsError // One WS error on each of media and bulk.
+	if l.heldLane == "" {
+		observe = connectFailed
+	}
+	time.AfterFunc(time.Second, func() {
+		select {
+		case <-l.stopped:
+		default:
+			observe()
+		}
+	})
+}
+
 func (l *fixtureLane) receive(source, topic string, data []byte) error {
 	return l.message.Observe(source, topic, data)
 }
