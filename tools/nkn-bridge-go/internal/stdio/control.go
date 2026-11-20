@@ -24,6 +24,7 @@ type controlSendWindow struct {
 	frames, bytes, failures, clears int64
 	depth, inFlight                 int
 	queuedBytes, oldestQueuedAtMs   int64
+	queueWaitMs                     []int64
 }
 
 // Gauges describe the current FIFO, not totals for the two-second window.
@@ -43,12 +44,13 @@ func (w *controlSendWindow) enqueue(waiting []controlSend, payloadBytes int) {
 }
 
 // Node marks the send in flight at dequeue. The directly dispatched head
-// never contributed queued bytes, so its removedBytes is zero.
-func (w *controlSendWindow) dispatch(waiting []controlSend, removedBytes int) {
+// never waited in the FIFO or contributed queued bytes.
+func (w *controlSendWindow) dispatch(waiting []controlSend, removedBytes int, waitMs int64) {
 	w.mu.Lock()
 	w.setFrontLocked(waiting)
 	w.queuedBytes -= int64(removedBytes)
 	w.inFlight = 1
+	w.queueWaitMs = append(w.queueWaitMs, waitMs)
 	w.mu.Unlock()
 }
 
@@ -69,7 +71,6 @@ func (w *controlSendWindow) finishSend(payloadBytes int, failed, retiredOrBroken
 
 func (w *controlSendWindow) take() record {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	var oldestAgeMs int64
 	if w.depth > 0 {
 		oldestAgeMs = max(0, time.Now().UnixMilli()-w.oldestQueuedAtMs)
@@ -78,6 +79,11 @@ func (w *controlSendWindow) take() record {
 		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears,
 		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight, "oldest_queued_age_ms": oldestAgeMs}
 	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
+	waits := w.queueWaitMs
+	w.queueWaitMs = nil
+	w.mu.Unlock() // Sort the completed window without holding up control dispatch.
+	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],
+		r["queue_enqueue_to_queue_dequeue_p95_ms"], r["queue_enqueue_to_queue_dequeue_max_ms"] = bulkDurationStats(waits)
 	return r
 }
 
@@ -191,7 +197,7 @@ func (b *bridge) enqueueControl(s *session, dst string, payload []byte) error {
 		return nil
 	}
 	q.active = true
-	b.controlWindow.dispatch(nil, 0)
+	b.controlWindow.dispatch(nil, 0, 0)
 	if q.admission == nil {
 		q.admission = make(chan struct{}, 1)
 	}
@@ -292,7 +298,7 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 		item = q.waiting[0]
 		q.waiting[0] = controlSend{}
 		q.waiting = q.waiting[1:]
-		b.controlWindow.dispatch(q.waiting, len(item.payload))
+		b.controlWindow.dispatch(q.waiting, len(item.payload), max(0, time.Now().UnixMilli()-item.queuedAtMs))
 		q.mu.Unlock()
 		handoff(nil)
 	}

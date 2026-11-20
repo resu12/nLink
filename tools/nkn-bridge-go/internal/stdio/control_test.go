@@ -374,6 +374,72 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 	})
 }
 
+func TestControlSummaryQueueWaitIsSampledAtDequeue(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "5000")
+	synctest.Test(t, func(t *testing.T) {
+		var summaries, diag bytes.Buffer
+		names := []string{"head", "follower"}
+		payloads := [][]byte{{1}, {2, 3}}
+		lane := &overlapBulkLane{results: map[string]chan error{"head": make(chan error, 1), "follower": make(chan error, 1)}}
+		lane.onClose = func() {
+			for _, ch := range lane.results {
+				close(ch)
+			}
+		}
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"event":"bridge_control_send_summary"`)) {
+				return summaries.Write(p)
+			}
+			return len(p), nil
+		}), bufferSink{&diag}, func(id string) Lane {
+			if id == "control" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		stop := b.startControlSummaryMonitor()
+		defer stop()
+		defer b.closeSession()
+		requireOK(t, b.connect(command{Identifier: "control"}))
+		for i, name := range names {
+			frame := sendFrameTo(name, payloads[i])
+			frame[3] = 0
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
+		}
+		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		check := func(avgMedian, p95Max, inFlight, sentBytes int) {
+			t.Helper()
+			var w record
+			requireOK(t, json.Unmarshal(summaries.Bytes(), &w)) // Exactly one summary at this tick.
+			if w["queue_enqueue_to_queue_dequeue_avg_ms"] != float64(avgMedian) || w["queue_enqueue_to_queue_dequeue_median_ms"] != float64(avgMedian) ||
+				w["queue_enqueue_to_queue_dequeue_p95_ms"] != float64(p95Max) || w["queue_enqueue_to_queue_dequeue_max_ms"] != float64(p95Max) ||
+				w["sample_window_ms"] != float64(2000) || w["queue_depth"] != float64(0) || w["in_flight"] != float64(inFlight) ||
+				w["frames_sent"] != float64(1) || w["payload_bytes_sent"] != float64(sentBytes) || w["send_failures"] != float64(0) {
+				t.Fatalf("want wait %d/%d/%d/%d ms, in-flight %d, one send of %d bytes: %v", avgMedian, avgMedian, p95Max, p95Max, inFlight, sentBytes, w)
+			}
+			summaries.Reset()
+		}
+		tick(100 * time.Millisecond)
+		if !slices.Equal(lane.destinations, names[:1]) {
+			t.Fatalf("follower entered before head release: %v", lane.destinations)
+		}
+		lane.results["head"] <- nil
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, names) {
+			t.Fatalf("expected follower at 100 ms handoff: %v", lane.destinations)
+		}
+		tick(1900 * time.Millisecond)
+		check(50, 100, 1, len(payloads[0]))
+		lane.results["follower"] <- nil
+		synctest.Wait()
+		tick(2 * time.Second)
+		check(-1, -1, 0, len(payloads[1]))
+		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
+			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
+		}
+	})
+}
+
 func TestControlReconnectCountsOnlyWaitingFramesOnNextSummary(t *testing.T) {
 	testControlReconnectQueueClears(t, false)
 }
@@ -450,6 +516,15 @@ func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
 			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) || r["queue_clears"] != float64(want) ||
 				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) {
 				t.Fatalf("want %d control clears in the two-second window, got %v", want, r)
+			}
+			wait := float64(-1)
+			if want == 2 {
+				wait = 0 // Only the directly dispatched head was dequeued; clearing followers is not dequeue.
+			}
+			for _, stat := range []string{"avg", "median", "p95", "max"} {
+				if r["queue_enqueue_to_queue_dequeue_"+stat+"_ms"] != wait {
+					t.Fatalf("want %s queue wait %v after %d clears, got %v", stat, wait, want, r)
+				}
 			}
 			out.Reset()
 		}
