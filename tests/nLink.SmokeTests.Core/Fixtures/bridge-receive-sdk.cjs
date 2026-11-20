@@ -5,6 +5,7 @@ const { EventEmitter } = require('node:events');
 const { pathToFileURL } = require('node:url');
 // The bridge owns its timers. Only the summary-clock transcripts also advance sampling intervals.
 const clockMode = process.env.NLINK_FIXTURE_RETRY_CLOCK;
+const delayBulkReady = process.env.NLINK_FIXTURE_DELAY_BULK_READY === '1';
 const retryClock = ['1', 'summary'].includes(clockMode) ? require('node:test').mock.timers : null;
 retryClock?.enable({ apis: clockMode === 'summary'
   ? ['Date', 'setTimeout', 'setInterval'] : ['Date', 'setTimeout'], now: Date.now() });
@@ -55,7 +56,11 @@ exports.MultiClient = class extends EventEmitter {
       };
     }
   }
-  onConnect(handler) { setImmediate(() => { if (!this.closed) handler(); }); }
+  onConnect(handler) {
+    const ready = () => { if (!this.closed) handler(); };
+    if (delayBulkReady) setTimeout(ready, this.lane === 'bulk' ? 2500 : 0);
+    else setImmediate(ready);
+  }
   onMessage(handler) {
     this.receive = handler;
     if (process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === '1') {
@@ -73,7 +78,7 @@ exports.MultiClient = class extends EventEmitter {
   subscribe(topic) {
     if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
       // Step to each scheduled callback, so Date.now() is its arrival time, not the window end.
-      const step = process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === 'ages' ? 500 : 2000;
+      const step = delayBulkReady || process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === 'ages' ? 500 : 2000;
       for (let elapsed = 0; elapsed < 2000; elapsed += step) retryClock.tick(step);
       return;
     }

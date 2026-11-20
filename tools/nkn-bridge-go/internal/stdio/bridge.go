@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -302,6 +303,9 @@ func (b *bridge) closeSession() error {
 	}
 	b.lockPublication()
 	b.current = nil // Invalidate remaining lanes before Close: they can still call back.
+	if w := b.transportHealth; w != nil {
+		w.observeReadiness(nil)
+	}
 	var retirement, bulkRetirement record
 	if s != nil && s.bulk != nil {
 		q := s.bulk
@@ -421,15 +425,16 @@ func (b *bridge) connect(c command) error {
 			}
 			defer b.unlockPublication()
 			s.addresses[i] = address
-			if s.readyEmitted {
+			firstReady := !s.readyEmitted && !slices.Contains(s.addresses[:], "")
+			if firstReady {
+				s.readyEmitted = true
+			}
+			if w := b.transportHealth; w != nil {
+				w.observeReadiness(s)
+			}
+			if !firstReady {
 				return nil
 			}
-			for _, a := range s.addresses {
-				if a == "" {
-					return nil
-				}
-			}
-			s.readyEmitted = true
 			r := record{"event": "ready", "protocol": 2, "channels": channels,
 				"address": s.addresses[0], "controlAddress": s.addresses[0],
 				"mediaAddress": s.addresses[1], "bulkAddress": s.addresses[2]}
@@ -467,6 +472,9 @@ func (b *bridge) connect(c command) error {
 			}
 			defer b.unlockPublication()
 			s.addresses[i] = ""
+			if w := b.transportHealth; w != nil {
+				w.observeReadiness(s)
+			}
 			reason := "Disconnected"
 			if closed {
 				reason = "Closed"

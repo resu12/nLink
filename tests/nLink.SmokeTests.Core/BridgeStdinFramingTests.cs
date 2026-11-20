@@ -146,6 +146,31 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Empty(child.Errors);
     }
 
+    [Fact]
+    public async Task NodeTransportHealth_ReadinessAgeStartsWithLastLaneWithoutTraffic()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_FIXTURE_DELAY_BULK_READY"] = "1";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        await child.WriteAsync("{\"cmd\":\"connect\",\"id\":\"partial\",\"identifier\":\"readiness-fixture\"}\n"u8.ToArray());
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "partial").Any());
+        foreach (var (window, bulk, age) in new[] { (1, 0, -1), (2, 1, 1500), (3, 1, 3500) })
+        {
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal((1, 1, bulk, bulk, age), (w.GetProperty("control_ready").GetInt32(), w.GetProperty("media_ready").GetInt32(),
+                w.GetProperty("bulk_ready").GetInt32(), w.GetProperty("ready_emitted").GetInt32(), w.GetProperty("client_ready_age_ms").GetInt32()));
+            Assert.Equal(bulk, child.CountEvent("ready"));
+            Assert.Equal((2000, 0, 0, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32(),
+                w.GetProperty("total_messages_received_since_last").GetInt32(), w.GetProperty("total_bytes_received_since_last").GetInt32()));
+        }
+        await child.ShutdownAsync();
+        Assert.Equal(1, child.CountEvent("ready"));
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+    }
+
     private static void AssertMediaSendDuration(JsonElement w, int avgMedian, int p95Max) =>
         Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
             (w.GetProperty("media_send_started_to_media_send_resolved_avg_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_median_ms").GetInt32(),

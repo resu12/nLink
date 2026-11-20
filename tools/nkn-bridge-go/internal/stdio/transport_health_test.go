@@ -106,8 +106,8 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 14 {
-						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts and lane ages; got %v", i+1, expected, windows)
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 19 {
+						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {
 						want := wantReceived[j]
@@ -227,4 +227,87 @@ func TestFixtureTransportHealthReceiveAgesUseArrivalAndSurviveIdle(t *testing.T)
 			}
 		}
 	})
+}
+
+func TestFixtureTransportHealthReadinessAgeStartsWithLastLaneWithoutTraffic(t *testing.T) {
+	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
+			synctest.Test(t, func(t *testing.T) {
+				reader, input := io.Pipe()
+				var lanes []*recordingLane
+				var windows []record
+				ready := 0
+				out := writeFunc(func(p []byte) (int, error) {
+					if p[0] == 0 {
+						t.Error("unexpected inbound payload")
+					} else {
+						var r record
+						if err := json.Unmarshal(p, &r); err != nil {
+							return 0, err
+						}
+						switch r["event"] {
+						case "ready":
+							ready++
+						case "bridge_transport_health_summary":
+							windows = append(windows, r)
+						}
+					}
+					return len(p), nil
+				})
+				done := make(chan error, 1)
+				go func() {
+					done <- Run(reader, out, bufferSink{io.Discard}, func(id string) Lane {
+						l := &recordingLane{id: id}
+						lanes = append(lanes, l)
+						return l
+					})
+				}()
+				defer func() { input.Close(); requireOK(t, <-done) }()
+				_, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n")
+				requireOK(t, err)
+				synctest.Wait()
+				requireOK(t, lanes[0].ready("control"))
+				requireOK(t, lanes[1].ready("media"))
+				for i, wantAge := range []int{-1, 1500, 3500} {
+					if i == 1 {
+						time.Sleep(500 * time.Millisecond)
+						requireOK(t, lanes[2].ready("bulk"))
+						time.Sleep(1500 * time.Millisecond)
+					} else {
+						time.Sleep(2 * time.Second)
+					}
+					synctest.Wait()
+					wantReady := 1
+					if i == 0 {
+						wantReady = 0
+					}
+					if ready != wantReady {
+						t.Fatalf("tick %d: got %d ready events, want %d", i+1, ready, wantReady)
+					}
+					if tc.optIn == "" {
+						if len(windows) != 0 {
+							t.Fatal("default fixture emitted a health summary")
+						}
+						continue
+					}
+					if len(windows) != i+1 {
+						t.Fatalf("tick %d: got %d summaries", i+1, len(windows))
+					}
+					for field, want := range map[string]int{"control_ready": 1, "media_ready": 1, "bulk_ready": wantReady,
+						"ready_emitted": wantReady, "client_ready_age_ms": wantAge, "sample_window_ms": 2000,
+						"frames_sent_since_last": 0, "total_messages_received_since_last": 0, "total_bytes_received_since_last": 0} {
+						if got := windows[i][field]; got != float64(want) {
+							t.Errorf("tick %d: %s = %v, want %d", i+1, field, got, want)
+						}
+					}
+				}
+				for _, l := range lanes {
+					if len(l.sent) != 0 {
+						t.Fatalf("unexpected SDK send on %s", l.id)
+					}
+				}
+			})
+		})
+	}
 }
