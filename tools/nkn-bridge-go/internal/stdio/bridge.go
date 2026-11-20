@@ -259,6 +259,7 @@ func (b *bridge) closeSession() error {
 		close(q.stop)
 		cleared := len(q.waiting)
 		q.waiting, q.bytes = nil, 0
+		q.retryAt = time.Time{}
 		bulkRetirement = q.retirementSnapshot(cleared)
 	}
 	if s != nil && len(s.media.waiting) > 0 {

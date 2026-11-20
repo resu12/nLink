@@ -13,6 +13,86 @@ import (
 	"time"
 )
 
+type notReadyBulkLane struct{ recordingLane }
+
+func (l *notReadyBulkLane) BeginSend(dst string, data []byte) (func() error, error) {
+	l.recordingLane.BeginSend(dst, data)
+	if dst == "retry" {
+		return nil, ErrBulkNotReady
+	}
+	return nil, nil
+}
+
+func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
+	for _, action := range []string{"drain", "reconnect"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lanes []*notReadyBulkLane
+				var out, diag bytes.Buffer
+				b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+					l := &notReadyBulkLane{}
+					lanes = append(lanes, l)
+					return l
+				})
+				defer b.closeSession()
+				connect := command{Cmd: "connect", ConnectID: "same-id"}
+				requireOK(t, b.connect(connect))
+				old := b.current
+				requireOK(t, b.enableBulkQueue(old, command{}, 1))
+				requireOK(t, b.enqueueBulk(old, "retry", []byte{10, 255}))
+				time.Sleep(99 * time.Millisecond)
+				out.Reset()
+				requireOK(t, b.enqueueBulk(old, "follower", []byte{0}))
+				synctest.Wait()
+				var waiting record
+				requireOK(t, json.NewDecoder(&out).Decode(&waiting))
+				if waiting["event"] != "bulk_queue_state" || waiting["transientNotReady"] != true ||
+					waiting["transientNotReadyRemainingMs"] != float64(1) {
+					t.Fatalf("at 99 ms the published backoff should have 1 ms remaining: %v", waiting)
+				}
+				if !slices.Equal(lanes[2].destinations, []string{"retry"}) || old.bulk.bytes != 3 || old.bulk.inFlight != 0 {
+					t.Fatalf("enqueue bypassed backoff or lost the retry: %v / %+v", lanes[2].destinations, old.bulk.snapshot(0))
+				}
+				if action == "reconnect" {
+					out.Reset()
+					requireOK(t, b.connect(connect))
+					var cleared record
+					requireOK(t, json.NewDecoder(&out).Decode(&cleared))
+					if cleared["event"] != "bulk_queue_state" || cleared["clearedSinceLast"] != float64(2) ||
+						cleared["queuedBytes"] != float64(0) || cleared["transientNotReady"] != false || cleared["transientNotReadyRemainingMs"] != float64(0) {
+						t.Fatalf("retry survived the clear: %v", cleared)
+					}
+					out.Reset()
+					time.Sleep(100 * time.Millisecond)
+					synctest.Wait()
+					if out.Len() != 0 || len(lanes[2].sent) != 1 || len(lanes[5].sent) != 0 {
+						t.Fatal("retired retry wrote or entered a lane after replacement")
+					}
+					requireOK(t, b.enableBulkQueue(b.current, command{}, 1))
+					requireOK(t, b.enqueueBulk(b.current, "survivor", nil))
+					if !slices.Equal(lanes[5].destinations, []string{"survivor"}) {
+						t.Fatal("replacement queue did not send")
+					}
+					return
+				}
+				time.Sleep(time.Millisecond - time.Nanosecond)
+				synctest.Wait()
+				if len(lanes[2].sent) != 1 {
+					t.Fatalf("retry entered before the 100 ms deadline: %v", lanes[2].destinations)
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				// A second not-ready is outside the first-retry slice; don't loop or lose the follower.
+				if !slices.Equal(lanes[2].destinations, []string{"retry", "retry", "follower"}) ||
+					!bytes.Equal(lanes[2].sent[0], lanes[2].sent[1]) || old.bulk.inFlight != 0 || old.bulk.bytes != 0 ||
+					strings.Count(diag.String(), "Bulk queue send failed:") != 1 {
+					t.Fatalf("wrong first-retry boundary: %v / %q", lanes[2].destinations, diag.String())
+				}
+			})
+		})
+	}
+}
+
 // Delay the first send before it claims the shared destination, not after.
 type contendedBulkLane struct {
 	recordingLane

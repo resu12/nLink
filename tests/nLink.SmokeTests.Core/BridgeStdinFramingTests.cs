@@ -241,6 +241,55 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(0, child.CountEvent("error"));
     }
 
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkTransient_FirstRetryPreservesPayloadAndPrecedesWaitingSend(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        byte[] held = [7], retry = [0, 13, 255], follower = [10, 128];
+        Task Send(string dst, byte[] bytes, NknBridgeChannel lane = NknBridgeChannel.Bulk) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, bytes, lane));
+        JsonElement Latest() => WithTextField(child.Output, "event", "bulk_queue_state").Last();
+        static bool Queue(JsonElement s, int depth, int bytes, int active, int activeBytes) =>
+            s.GetProperty("queueDepth").GetInt32() == depth && s.GetProperty("queuedBytes").GetInt32() == bytes &&
+            s.GetProperty("inFlight").GetInt32() == active && s.GetProperty("inFlightBytes").GetInt32() == activeBytes;
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"setBulkSendPolicy\",\"id\":\"one-slot\",\"mode\":\"fanout\",\"concurrency\":1}\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "one-slot").Any());
+        await Send("hold-bulk.fixture", held);
+        await Send("transient-once.fixture", retry);
+        await Send("loopback.fixture", follower);
+        await child.WaitAsync(() => Queue(Latest(), 2, retry.Length + follower.Length, 1, held.Length));
+        await Send("release-bulk.fixture", [1], NknBridgeChannel.Control);
+        // No further enqueue or command wakes the retry.
+        await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "loopback.fixture") &&
+            Queue(Latest(), 0, 0, 0, 0));
+        await child.ShutdownAsync();
+
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(new[] { "entered-bulk.fixture", "hold-bulk.fixture", "attempted-transient.fixture", "transient-once.fixture", "loopback.fixture" },
+            frames.Select(f => f.PrimaryText));
+        Assert.All(frames, f => Assert.Equal(NknBridgeChannel.Bulk, f.Channel));
+        Assert.Equal(retry, frames[2].Payload);
+        Assert.Equal(retry, frames[3].Payload);
+        Assert.Equal(follower, frames[4].Payload);
+
+        var records = child.Transcript.SkipWhile(e => e.Frame != frames[2]).TakeWhile(e => e.Frame != frames[3])
+            .Where(e => e.Json.HasValue).Select(e => e.Json!.Value).ToArray();
+        var backoff = Assert.Single(WithTextField(child.Output, "event", "bulk_transient_not_ready"));
+        Assert.Contains(backoff, records);
+        Assert.Equal(1, backoff.GetProperty("attempt").GetInt32());
+        Assert.Equal(2, backoff.GetProperty("queue_depth").GetInt32());
+        Assert.Equal(1, backoff.GetProperty("in_flight").GetInt32());
+        Assert.Equal(100, backoff.GetProperty("backoff_ms").GetInt32());
+        var states = WithTextField(records, "event", "bulk_queue_state").ToArray();
+        Assert.Contains(states, s => Queue(s, 2, retry.Length + follower.Length, 0, 0));
+        Assert.Contains(states, s => Queue(s, 1, follower.Length, 1, retry.Length) &&
+            !s.GetProperty("transientNotReady").GetBoolean() && s.GetProperty("transientNotReadyRemainingMs").GetInt32() == 0);
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
     public static IEnumerable<object[]> BulkTwoCases() =>
         from child in TranscriptChildren()
         from value in new[] { 1, 2 }

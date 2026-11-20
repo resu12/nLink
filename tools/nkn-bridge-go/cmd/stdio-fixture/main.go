@@ -12,12 +12,13 @@ import (
 )
 
 type fixtureLane struct {
-	id           string
-	receive      func(string, string, []byte) error
-	disconnected func(bool) error
-	stopped      chan struct{}
-	heldLane     string
-	gates        map[string]chan func() error
+	id                 string
+	receive            func(string, string, []byte) error
+	disconnected       func(bool) error
+	stopped            chan struct{}
+	heldLane           string
+	gates              map[string]chan func() error
+	transientAttempted bool
 }
 
 // connect constructs control, media, bulk in that order. Give each triplet
@@ -131,6 +132,16 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 	}
 	if destination == "topic-loopback.fixture" {
 		return nil, l.receive(destination, "ver=4;b=123", data)
+	}
+	if l.heldLane == "bulk" && destination == "transient-once.fixture" {
+		if !l.transientAttempted {
+			l.transientAttempted = true
+			if err := l.receive("attempted-transient.fixture", "", data); err != nil {
+				return nil, err
+			}
+			return nil, stdio.ErrBulkNotReady
+		}
+		return nil, l.receive(destination, "", data)
 	}
 	if destination != "loopback.fixture" {
 		return nil, errors.New("offline fixture has no outbound peer")
