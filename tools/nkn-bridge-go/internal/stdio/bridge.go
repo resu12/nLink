@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// Lanes may call back synchronously or from another goroutine. On the media
-// lane, Close must interrupt a blocked Send and reject sends after closure.
+// Lanes may call back synchronously or from another goroutine. On queued lanes,
+// Close must interrupt a blocked Send and reject sends after closure.
 type Lane interface {
 	Start(ready func(address string) error, message func(source, topic string, data []byte) error, disconnected func(closed bool) error) error
 	Subscribe(topic string) error
@@ -30,6 +30,7 @@ type session struct {
 	addresses    [3]string
 	readyEmitted bool
 	media        mediaQueue
+	bulk         *bulkQueue // Only selected by the explicit single-slot fanout policy.
 }
 
 type bridge struct {
@@ -241,7 +242,14 @@ func (b *bridge) closeSession() error {
 	b.lockPublication()
 	s := b.current
 	b.current = nil // Invalidate before Close: a retiring lane can still call back.
-	var retirement record
+	var retirement, bulkRetirement record
+	if s != nil && s.bulk != nil {
+		q := s.bulk
+		close(q.stop)
+		cleared := len(q.waiting)
+		q.waiting, q.bytes = nil, 0
+		bulkRetirement = q.retirementSnapshot(cleared)
+	}
 	if s != nil && len(s.media.waiting) > 0 {
 		// Snapshot before Close: only waiting frames are drops; the send is still in flight.
 		q := &s.media
@@ -255,10 +263,25 @@ func (b *bridge) closeSession() error {
 			lane.Close()
 		}
 		s.media.worker.Wait()
+		if s.bulk != nil {
+			s.bulk.workers.Wait()
+		}
 	}
 	if retirement != nil {
 		// Backpressure can delay the replacement ACK, but must not delay lane cleanup.
-		return b.emit(retirement)
+		if err := b.emit(retirement); err != nil {
+			return err
+		}
+	}
+	if bulkRetirement != nil {
+		if err := b.emit(bulkRetirement); err != nil {
+			return err
+		}
+		if q := s.bulk; q.inFlight != 0 {
+			// The old sender has now exited. Do not report the waiting frames cleared twice.
+			q.inFlight, q.inFlightBytes = 0, 0
+			return b.emit(q.retirementSnapshot(0))
+		}
 	}
 	return nil
 }
@@ -377,6 +400,18 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
 		return false, b.connect(c)
+	case "setBulkSendPolicy":
+		var policy struct {
+			Mode        string
+			Concurrency int
+		}
+		if err := json.Unmarshal(line, &policy); err != nil || policy.Mode != "fanout" || policy.Concurrency != 1 {
+			return false, reject("Go fixture supports only fanout with concurrency 1.")
+		}
+		if b.current == nil {
+			return false, reject("Not connected.")
+		}
+		return false, b.enableBulkQueue(b.current, c)
 	case "setScreenSharePolicy":
 		var policy struct {
 			Mode        string

@@ -15,23 +15,27 @@ type fixtureLane struct {
 	receive      func(string, string, []byte) error
 	disconnected func(bool) error
 	stopped      chan struct{}
-	holdMedia    chan chan struct{}
+	heldLane     string
+	holdGate     chan chan struct{}
 	releaseMedia <-chan chan struct{}
+	releaseBulk  <-chan chan struct{}
 }
 
 // connect constructs control, media, bulk in that order. Give each triplet
-// its own gate: only its media send can wait and only its control can release.
+// separate media/bulk gates; only that connection's control can release them.
 func newFixtureLanes() func(string) stdio.Lane {
 	next := 0
-	var gate chan chan struct{}
+	var media, bulk chan chan struct{}
 	return func(id string) stdio.Lane {
 		l := &fixtureLane{id: id, stopped: make(chan struct{})}
 		switch next {
 		case 0:
-			gate = make(chan chan struct{}, 1)
-			l.releaseMedia = gate
+			media, bulk = make(chan chan struct{}, 1), make(chan chan struct{}, 1)
+			l.releaseMedia, l.releaseBulk = media, bulk
 		case 1:
-			l.holdMedia = gate
+			l.heldLane, l.holdGate = "media", media
+		case 2:
+			l.heldLane, l.holdGate = "bulk", bulk
 		}
 		next = (next + 1) % 3
 		return l
@@ -55,14 +59,17 @@ func (l *fixtureLane) Send(destination string, data []byte) error {
 	default:
 	}
 	switch destination {
-	case "hold-media.fixture":
+	case "hold-media.fixture", "hold-bulk.fixture":
+		if destination != "hold-"+l.heldLane+".fixture" {
+			return errors.New("wrong fixture lane")
+		}
 		release := make(chan struct{})
 		select {
-		case l.holdMedia <- release:
+		case l.holdGate <- release:
 		default:
-			return errors.New("media gate unavailable")
+			return errors.New("fixture gate unavailable")
 		}
-		if err := l.receive("entered-media.fixture", "", data); err != nil {
+		if err := l.receive("entered-"+l.heldLane+".fixture", "", data); err != nil {
 			return err
 		}
 		select {
@@ -71,13 +78,17 @@ func (l *fixtureLane) Send(destination string, data []byte) error {
 		case <-l.stopped:
 			return errors.New("fixture lane closed")
 		}
-	case "release-media.fixture":
+	case "release-media.fixture", "release-bulk.fixture":
+		gate := l.releaseMedia
+		if destination == "release-bulk.fixture" {
+			gate = l.releaseBulk
+		}
 		select {
-		case release := <-l.releaseMedia:
+		case release := <-gate:
 			close(release)
 			return nil
 		default:
-			return errors.New("no held media send")
+			return errors.New("no held fixture send")
 		}
 	}
 	if destination == "disconnect.fixture" || destination == "close.fixture" {

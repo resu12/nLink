@@ -76,6 +76,15 @@ func (b *bridge) readSend(r *bufio.Reader) error {
 	if h[3] == 1 {
 		return b.enqueueMedia(b.current, destination, body[offset:])
 	}
+	if h[3] == 2 {
+		if b.current.bulk != nil {
+			return b.enqueueBulk(b.current, destination, body[offset:])
+		}
+		if destination == "hold-bulk.fixture" {
+			// The fixture release arrives on this same stdin loop.
+			return b.diagnostic("Binary frame failed: bulk fixture hold requires the one-slot policy.\n")
+		}
+	}
 	err := b.current.lanes[h[3]].Send(destination, body[offset:])
 	if outputErr := b.out.failure(); outputErr != nil {
 		return outputErr

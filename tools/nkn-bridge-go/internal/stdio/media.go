@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-type mediaItem struct {
+type queuedSend struct {
 	destination string
 	payload     []byte
 	queuedAt    time.Time
@@ -14,16 +14,16 @@ type mediaItem struct {
 // Only waiting items count towards the limits. All queue transitions and
 // their stdout observations are serialized by the publication gate.
 type mediaQueue struct {
-	waiting           []mediaItem
+	waiting           []queuedSend
 	bytes             int
 	inFlight, catchUp bool
 	generation        int64
 	worker            sync.WaitGroup
 }
 
-func (q *mediaQueue) pop() mediaItem {
+func (q *mediaQueue) pop() queuedSend {
 	item := q.waiting[0]
-	q.waiting[0] = mediaItem{}
+	q.waiting[0] = queuedSend{}
 	q.waiting = q.waiting[1:]
 	q.bytes -= len(item.payload)
 	return item
@@ -90,7 +90,7 @@ func (b *bridge) enqueueMedia(s *session, dst string, payload []byte) error {
 			return err
 		}
 	}
-	q.waiting = append(q.waiting, mediaItem{dst, payload, time.Now()})
+	q.waiting = append(q.waiting, queuedSend{dst, payload, time.Now()})
 	q.bytes += len(payload)
 	if err := b.mediaStateLocked(q, 0); err != nil || q.inFlight {
 		return err
@@ -105,7 +105,7 @@ func (b *bridge) enqueueMedia(s *session, dst string, payload []byte) error {
 	return nil
 }
 
-func (b *bridge) drainMedia(s *session, item mediaItem) {
+func (b *bridge) drainMedia(s *session, item queuedSend) {
 	q := &s.media
 	defer q.worker.Done()
 	for {
