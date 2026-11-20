@@ -93,12 +93,16 @@ type bulkQueue struct {
 	workers          sync.WaitGroup
 }
 
-func (q *bulkQueue) snapshot(cleared int) record {
-	var age int64
-	depth := len(q.waiting)
-	if depth > 0 {
-		age = time.Since(q.waiting[0].queuedAt).Milliseconds()
+func (q *bulkQueue) oldestQueuedAgeMs() int64 {
+	if len(q.waiting) == 0 {
+		return 0
 	}
+	return time.Since(q.waiting[0].queuedAt).Milliseconds()
+}
+
+func (q *bulkQueue) snapshot(cleared int) record {
+	depth := len(q.waiting)
+	age := q.oldestQueuedAgeMs()
 	remaining := max(0, (time.Until(q.retryAt) + time.Millisecond - 1).Milliseconds())
 	return record{"event": "bulk_queue_state", "queueDepth": depth, "queuedBytes": q.bytes,
 		"oldestQueuedAgeMs": age, "inFlight": q.inFlight, "inFlightBytes": q.inFlightBytes,
@@ -128,9 +132,9 @@ func (q *bulkQueue) takeSendSummary() record {
 	// Like Node, normalize by the nominal interval even for a retirement flush.
 	payloadRate := func(n int64) int64 { return int64(math.Round(float64(n) / bulkSampleWindow.Seconds())) }
 	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
-		"queue_depth": len(q.waiting), "queued_bytes": q.bytes,
+		"queue_depth": len(q.waiting), "queued_bytes": q.bytes, "oldest_queued_age_ms": q.oldestQueuedAgeMs(),
 		"in_flight": q.inFlight, "in_flight_bytes": q.inFlightBytes,
-		"configured_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
+		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
 		"payload_bytes_per_second":          payloadRate(w.payloadBytesSent), "sample_window_ms": bulkSampleWindow.Milliseconds(),

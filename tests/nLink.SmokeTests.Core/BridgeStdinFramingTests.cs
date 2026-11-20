@@ -831,23 +831,48 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(0, s.GetProperty("frames_sent").GetInt32());
             Assert.Equal(0, s.GetProperty("payload_bytes_sent").GetInt32());
             AssertBulkSummaryQueue(s, 0, 0, 1, payload.Length);
+            Assert.Equal(0, s.GetProperty("oldest_queued_age_ms").GetInt64()); // A held send is not waiting.
+            Assert.Equal(1, s.GetProperty("effective_concurrency").GetInt32());
         });
         Assert.Equal(payload.Length, held[0].GetProperty("payload_bytes_enqueued").GetInt32());
         Assert.Equal(0, held[1].GetProperty("frames_enqueued").GetInt32());
         Assert.Equal(0, held[1].GetProperty("payload_bytes_enqueued").GetInt32());
 
+        byte[] follower = [9, 10];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", follower, NknBridgeChannel.Bulk));
+        var fromWaiting = summaries.SkipWhile(s => s.GetProperty("queue_depth").GetInt32() != 1);
+        await child.WaitAsync(() => fromWaiting.Skip(1).Any(), TimeSpan.FromSeconds(8));
+        var waiting = fromWaiting.Take(2).ToArray();
+        Assert.All(waiting, s =>
+        {
+            AssertBulkSummaryQueue(s, 1, follower.Length, 1, payload.Length);
+            Assert.Equal(1, s.GetProperty("effective_concurrency").GetInt32());
+            Assert.Equal(0, s.GetProperty("frames_sent").GetInt32());
+        });
+        long firstAge = waiting[0].GetProperty("oldest_queued_age_ms").GetInt64();
+        long nextAge = waiting[1].GetProperty("oldest_queued_age_ms").GetInt64();
+        Assert.True(firstAge >= 0 && nextAge > firstAge, $"Waiting frame age did not advance: {firstAge} -> {nextAge} ms.");
+
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk.fixture", [1], NknBridgeChannel.Control));
-        var fromSend = fromEnqueue.SkipWhile(s => s.GetProperty("frames_sent").GetInt32() == 0);
-        await child.WaitAsync(() => fromSend.Skip(1).Any(), TimeSpan.FromSeconds(8));
-        var drained = fromSend.Take(2).ToArray();
-        Assert.All(drained, s => AssertBulkSummaryQueue(s, 0, 0, 0, 0));
+        var fromDrain = fromWaiting.SkipWhile(s => s.GetProperty("queue_depth").GetInt32() != 0 || s.GetProperty("in_flight").GetInt32() != 0);
+        await child.WaitAsync(() => fromDrain.Skip(1).Any(), TimeSpan.FromSeconds(8));
+        var drained = fromDrain.Take(2).ToArray();
+        Assert.All(drained, s =>
+        {
+            AssertBulkSummaryQueue(s, 0, 0, 0, 0);
+            Assert.Equal(0, s.GetProperty("oldest_queued_age_ms").GetInt64());
+            Assert.Equal(1, s.GetProperty("effective_concurrency").GetInt32());
+        });
         Assert.Equal(0, drained[1].GetProperty("frames_sent").GetInt32());
         await child.ShutdownAsync();
-        Assert.Equal(1, summaries.Sum(s => s.GetProperty("frames_enqueued").GetInt32()));
-        Assert.Equal(1, summaries.Sum(s => s.GetProperty("frames_sent").GetInt32()));
-        Assert.Equal(payload.Length, summaries.Sum(s => s.GetProperty("payload_bytes_sent").GetInt32()));
-        var echo = Assert.Single(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>(), f => f.PrimaryText == "hold-bulk.fixture");
-        Assert.Equal(payload, echo.Payload);
+        foreach (var field in new[] { "frames_enqueued", "frames_sent" })
+            Assert.Equal(2, summaries.Sum(s => s.GetProperty(field).GetInt32()));
+        foreach (var field in new[] { "payload_bytes_enqueued", "payload_bytes_sent" })
+            Assert.Equal(payload.Length + follower.Length, summaries.Sum(s => s.GetProperty(field).GetInt32()));
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(new[] { "entered-bulk.fixture", "hold-bulk.fixture", "loopback.fixture" }, frames.Select(f => f.PrimaryText));
+        Assert.Equal(payload, frames[1].Payload);
+        Assert.Equal(follower, frames[2].Payload);
     }
 
     private static async Task ConnectRoundRobinFixtureAsync(FramingChild child)

@@ -382,6 +382,7 @@ func TestBulkReconnectCountsSuccessSettledAcrossRetirement(t *testing.T) {
 			if r["event"] == "bridge_bulk_send_summary" {
 				summaries++
 				if r["frames_enqueued"] != float64(3) || r["frames_sent"] != float64(1) ||
+					r["effective_concurrency"] != float64(2) || r["oldest_queued_age_ms"] != float64(0) ||
 					r["payload_bytes_enqueued"] != float64(3) || r["payload_bytes_sent"] != float64(1) ||
 					r["send_mode_fanout_frames"] != float64(1) || r["send_failures"] != float64(0) {
 					t.Fatalf("wrong counts for released, held and waiting frames: %v", r)
@@ -922,23 +923,25 @@ func TestSingleSlotBulkAgeAndRetirement(t *testing.T) {
 		old := b.current
 		requireOK(t, b.enqueueBulk(old, "hold", nil)) // Zero bytes still occupies the slot.
 		<-lanes[2].entered
+		time.Sleep(500 * time.Millisecond) // Distinguish the waiting frame's age from the held send's age.
 		requireOK(t, b.enqueueBulk(old, "queued", []byte{1}))
 		synctest.Wait()
 		out.Reset()
 
 		// No further commands or SDK callbacks. Age alone must publish pressure.
-		time.Sleep(2 * time.Second)
+		time.Sleep(1500 * time.Millisecond)
 		synctest.Wait()
 		var aged, window record
 		sample := json.NewDecoder(&out)
 		requireOK(t, sample.Decode(&aged))
 		if aged["event"] != "bulk_queue_state" || aged["queueDepth"] != float64(1) || aged["queuedBytes"] != float64(1) ||
-			aged["inFlight"] != float64(1) || aged["inFlightBytes"] != float64(0) || aged["oldestQueuedAgeMs"] != float64(2000) ||
+			aged["inFlight"] != float64(1) || aged["inFlightBytes"] != float64(0) || aged["oldestQueuedAgeMs"] != float64(1500) ||
 			aged["congested"] != true || aged["severe"] != true {
 			t.Fatalf("wrong age-only observation: %v", aged)
 		}
 		requireOK(t, sample.Decode(&window))
 		if window["event"] != "bridge_bulk_send_summary" || window["send_mode"] != "fanout" ||
+			window["effective_concurrency"] != float64(1) || window["oldest_queued_age_ms"] != aged["oldestQueuedAgeMs"] ||
 			window["frames_enqueued"] != float64(2) || window["frames_sent"] != float64(0) || sample.Decode(&window) != io.EOF {
 			t.Fatalf("unexpected first fanout sample: %v", window)
 		}
