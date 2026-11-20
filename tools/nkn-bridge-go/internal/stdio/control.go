@@ -311,6 +311,9 @@ func (b *bridge) drainControl(s *session, item controlSend, dequeuedMs int64, he
 		if retiredOrBroken {
 			return
 		}
+		if !timedOut && err == nil {
+			b.recordTransportFrameSent()
+		}
 		var diagErr error
 		if timedOut {
 			diagErr = b.diagnostic("Control queue send failed: send_timeout_after_%dms\n", timeout.Milliseconds())

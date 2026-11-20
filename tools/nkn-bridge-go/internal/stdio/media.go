@@ -203,6 +203,9 @@ func (b *bridge) drainMedia(s *session, item queuedSend, dequeuedMs int64) {
 		startedMs := b.mediaWindow.start(dequeuedMs)
 		sendErr := awaitSend(s.lanes[1].BeginSend(item.destination, item.payload)) // May block or call back inline.
 		b.mediaWindow.finish(sendErr, max(0, time.Now().UnixMilli()-startedMs))
+		if sendErr == nil {
+			b.recordTransportFrameSent()
+		}
 		b.lockPublication()
 		if b.current != s || b.out.failure() != nil {
 			b.unlockPublication()

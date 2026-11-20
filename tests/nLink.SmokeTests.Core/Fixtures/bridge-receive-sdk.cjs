@@ -58,6 +58,10 @@ exports.MultiClient = class extends EventEmitter {
   onConnect(handler) { setImmediate(() => { if (!this.closed) handler(); }); }
   onMessage(handler) { this.receive = handler; }
   subscribe(topic) {
+    if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
+      retryClock.tick(2000); // Advance sampling without an SDK send or a receive callback.
+      return;
+    }
     this.receive({ src: 'sender.fixture', topic, data: Buffer.from([0, 10, 13, 128, 255]) });
   }
   async unsubscribe(...args) {

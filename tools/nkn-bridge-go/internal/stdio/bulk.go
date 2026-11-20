@@ -500,6 +500,7 @@ func (b *bridge) finishBulk(s *session, start bulkStart, startedMs int64, sendEr
 	q.sendDurationMs = append(q.sendDurationMs, durationMs) // One sample per attempt, including rejections.
 	if sendErr == nil {
 		// Reconnect joins this worker before flushing its queue's final counts.
+		b.recordTransportFrameSent()
 		q.counts.payloadBytesSent += int64(len(item.payload))
 		if start.selection == nil || start.fellBack {
 			q.counts.fanout++

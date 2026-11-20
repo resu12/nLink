@@ -78,6 +78,13 @@ type bridge struct {
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
 	controlWindow        controlSendWindow
 	mediaWindow          mediaSendWindow
+	transportFramesSent  *atomic.Int64 // Only the opt-in fixture emits a partial transport-health summary.
+}
+
+func (b *bridge) recordTransportFrameSent() {
+	if b.transportFramesSent != nil {
+		b.transportFramesSent.Add(1)
+	}
 }
 
 // Writes are serialized by publication. The command reader can check failure
@@ -629,11 +636,23 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 	b.input = &sendInput{source: in}
 	stopControlSummaries := b.startControlSummaryMonitor()
 	stopMediaSummaries := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
+	var stopTransportHealth func()
+	if os.Getenv("NLINK_FIXTURE_TRANSPORT_HEALTH") == "1" {
+		const window = 2 * time.Second
+		b.transportFramesSent = new(atomic.Int64)
+		stopTransportHealth = b.startSummaryMonitor(window, func() record {
+			return record{"event": "bridge_transport_health_summary", "sample_window_ms": window.Milliseconds(),
+				"frames_sent_since_last": b.transportFramesSent.Swap(0)}
+		})
+	}
 	defer b.input.join()
 	defer func() {
 		b.closeSession()
 		stopControlSummaries()
 		stopMediaSummaries()
+		if stopTransportHealth != nil {
+			stopTransportHealth()
+		}
 		b.finishLosses()
 		if err := b.out.failure(); err != nil {
 			runErr = err // Preserve the stdout cause, not an interrupted stdin read.

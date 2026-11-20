@@ -61,6 +61,42 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(0, child.CountEvent("error"));
     }
 
+    [Fact]
+    public async Task NodeTransportHealth_CountsSuccessfulBinarySendsAcrossLanesOnce()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        var lanes = new[] { NknBridgeChannel.Control, NknBridgeChannel.Media, NknBridgeChannel.Bulk };
+        foreach (var lane in lanes)
+        {
+            await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", [(byte)lane], lane));
+            await child.WaitAsync(() => frames.Any(f => f.Channel == lane && f.PrimaryText == "loopback.fixture"));
+        }
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("json-send-reject.fixture", [99], NknBridgeChannel.Media));
+        await child.WaitAsync(() => child.Errors.Any(e => e.Contains("ScreenShare queue send failed:", StringComparison.Ordinal)));
+
+        var summaries = WithTextField(child.Output, "event", "bridge_transport_health_summary");
+        Assert.Empty(summaries);
+        foreach (var (window, expected) in new[] { (1, 3), (2, 0) })
+        {
+            string id = $"health-tick-{window}";
+            var cmd = new { cmd = "subscribe", id, topic = "tick-health-window.fixture" };
+            await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(cmd) + "\n"));
+            await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", id).Any());
+            var w = Assert.Single(summaries.Skip(window - 1));
+            Assert.Equal((2000, expected), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32()));
+        }
+        await child.ShutdownAsync();
+        Assert.Equal(lanes, frames.Take(3).Select(f => f.Channel));
+        Assert.Equal(lanes.Select(l => (byte)l), frames.Take(3).Select(f => Assert.Single(f.Payload)));
+        Assert.Equal(new[] { "loopback.fixture", "loopback.fixture", "loopback.fixture", "json-send-enter.fixture", "json-send-rejected.fixture" },
+            frames.Select(f => f.PrimaryText));
+        Assert.Equal((NknBridgeChannel.Media, (byte)99), (frames.Last().Channel, Assert.Single(frames.Last().Payload)));
+        Assert.Contains("ScreenShare queue send failed:", Assert.Single(child.Errors));
+    }
+
     private static void AssertMediaSendDuration(JsonElement w, int avgMedian, int p95Max) =>
         Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
             (w.GetProperty("media_send_started_to_media_send_resolved_avg_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_median_ms").GetInt32(),
