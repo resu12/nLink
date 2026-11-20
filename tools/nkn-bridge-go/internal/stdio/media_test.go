@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 type gatedMediaLane struct {
@@ -25,6 +27,81 @@ func (l *gatedMediaLane) BeginSend(dst string, p []byte) (func() error, error) {
 		}, nil
 	}
 	return nil, l.message(dst, "", p)
+}
+
+type rejectingMediaLane struct{ gatedMediaLane }
+
+func (l *rejectingMediaLane) BeginSend(dst string, p []byte) (func() error, error) {
+	if dst == "reject" {
+		l.recordingLane.BeginSend(dst, p)
+		return func() error { return errors.New("fixture send refused") }, nil
+	}
+	return l.gatedMediaLane.BeginSend(dst, p)
+}
+
+func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, input := io.Pipe()
+		lane := &rejectingMediaLane{gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}}
+		release := sync.OnceFunc(func() { close(lane.stopped) })
+		lane.onClose = release
+		var summaries []record
+		var diag bytes.Buffer
+		out := writeFunc(func(p []byte) (int, error) {
+			if p[0] == '{' {
+				var r record
+				if err := json.Unmarshal(p, &r); err != nil {
+					return 0, err
+				}
+				if r["event"] == "bridge_media_send_summary" {
+					summaries = append(summaries, r)
+				}
+			}
+			return len(p), nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(reader, out, bufferSink{&diag}, func(id string) Lane {
+				if id == "peer-media" {
+					return lane
+				}
+				return &recordingLane{}
+			})
+		}()
+		defer func() { release(); input.Close(); requireOK(t, <-done) }()
+		_, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n")
+		requireOK(t, err)
+		send := func(dst string, value byte) {
+			frame := sendFrameTo(dst, []byte{value})
+			frame[3] = 1 // media
+			_, err := input.Write(frame)
+			requireOK(t, err)
+			synctest.Wait()
+		}
+		check := func(window, sent, failures int) {
+			t.Helper()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			if len(summaries) != window {
+				t.Fatalf("want %d media summaries, got %v", window, summaries)
+			}
+			r := summaries[window-1]
+			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(sent) || r["send_failures"] != float64(failures) {
+				t.Fatalf("window %d: want sent/failed %d/%d in 2000 ms, got %v", window, sent, failures, r)
+			}
+		}
+		send("hold", 7)
+		<-lane.entered
+		check(1, 0, 0)
+		release()
+		synctest.Wait()
+		send("reject", 11)
+		check(2, 1, 1)
+		check(3, 0, 0)
+		if !slices.Equal(lane.destinations, []string{"hold", "reject"}) || diag.String() != "ScreenShare queue send failed: send rejected.\n" {
+			t.Fatalf("SDK entries %v, diagnostics %q", lane.destinations, &diag)
+		}
+	})
 }
 
 func TestRetirementWriteFailureClosesLanesWithoutStartingReplacement(t *testing.T) {

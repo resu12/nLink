@@ -62,6 +62,45 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeMediaSummary_CountsSettledSendsOncePerWindow()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        var media = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().Where(f => f.Channel == NknBridgeChannel.Media);
+        var summaries = WithTextField(child.Output, "event", "bridge_media_send_summary");
+        async Task CheckWindow(int number, int sent, int failures)
+        {
+            // Tick through control so the clock neither waits behind nor counts as a media send.
+            await child.AdvanceSummaryClockAsync(2000);
+            await child.WaitAsync(() => summaries.Count() >= number);
+            var windows = summaries.ToArray();
+            Assert.Equal(number, windows.Length);
+            var w = windows[^1];
+            Assert.Equal((2000, sent, failures), (w.GetProperty("sample_window_ms").GetInt32(),
+                w.GetProperty("frames_sent").GetInt32(), w.GetProperty("send_failures").GetInt32()));
+        }
+
+        byte[] held = [7], rejected = [11];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("hold-media.fixture", held, NknBridgeChannel.Media));
+        await child.WaitAsync(() => media.Any(f => f.PrimaryText == "entered-media.fixture"));
+        await CheckWindow(1, 0, 0);
+        Assert.Equal("entered-media.fixture", Assert.Single(media).PrimaryText);
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-media.fixture", [1], NknBridgeChannel.Control));
+        await child.WaitAsync(() => media.Any(f => f.PrimaryText == "hold-media.fixture"));
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("json-send-reject.fixture", rejected, NknBridgeChannel.Media));
+        await child.WaitAsync(() => child.Errors.Any(e => e.Contains("ScreenShare queue send failed:", StringComparison.Ordinal)));
+        await CheckWindow(2, 1, 1);
+        await CheckWindow(3, 0, 0);
+        await child.ShutdownAsync();
+        Assert.Equal(new[] { "entered-media.fixture", "hold-media.fixture", "json-send-enter.fixture", "json-send-rejected.fixture" },
+            media.Select(f => f.PrimaryText));
+        Assert.Equal(held, media.ElementAt(1).Payload);
+        Assert.Equal(rejected, media.Last().Payload);
+        Assert.Contains("ScreenShare queue send failed:", Assert.Single(child.Errors));
+    }
+
+    [Fact]
     public async Task NodeControlTimeout_AdvancesFifoOnceAndIgnoresLateSettlement()
     {
         var info = NodeReference(receiveFixture: true);

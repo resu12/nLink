@@ -113,7 +113,11 @@ func (w *controlSendWindow) take() record {
 }
 
 func (b *bridge) startControlSummaryMonitor() func() {
-	tick := time.NewTicker(controlSampleWindow)
+	return b.startSummaryMonitor(controlSampleWindow, b.controlWindow.take)
+}
+
+func (b *bridge) startSummaryMonitor(window time.Duration, take func() record) func() {
+	tick := time.NewTicker(window)
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
@@ -123,7 +127,7 @@ func (b *bridge) startControlSummaryMonitor() func() {
 			case <-stop:
 				return
 			case <-tick.C:
-				if err := b.emit(b.controlWindow.take()); err != nil {
+				if err := b.emit(take()); err != nil {
 					return // Protocol write failure wakes the stdin reader.
 				}
 			}

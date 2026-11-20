@@ -5,6 +5,33 @@ import (
 	"time"
 )
 
+const mediaSampleWindow = 2 * time.Second
+
+// Process-wide diagnostics: count settled SDK calls, never queue entries or peer deliveries.
+type mediaSendWindow struct {
+	mu             sync.Mutex
+	sent, failures int64
+}
+
+func (w *mediaSendWindow) finish(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err != nil {
+		w.failures++
+	} else {
+		w.sent++
+	}
+}
+
+func (w *mediaSendWindow) take() record {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r := record{"event": "bridge_media_send_summary", "sample_window_ms": mediaSampleWindow.Milliseconds(),
+		"frames_sent": w.sent, "send_failures": w.failures}
+	w.sent, w.failures = 0, 0
+	return r
+}
+
 type queuedSend struct {
 	destination string
 	payload     []byte
@@ -110,6 +137,7 @@ func (b *bridge) drainMedia(s *session, item queuedSend) {
 	defer q.worker.Done()
 	for {
 		sendErr := awaitSend(s.lanes[1].BeginSend(item.destination, item.payload)) // May block or call back inline.
+		b.mediaWindow.finish(sendErr)
 		b.lockPublication()
 		if b.current != s || b.out.failure() != nil {
 			b.unlockPublication()

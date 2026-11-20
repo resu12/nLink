@@ -77,6 +77,7 @@ type bridge struct {
 	input                *sendInput
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
 	controlWindow        controlSendWindow
+	mediaWindow          mediaSendWindow
 }
 
 // Writes are serialized by publication. The command reader can check failure
@@ -625,10 +626,12 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 	b.out.interruptInput = in
 	b.input = &sendInput{source: in}
 	stopControlSummaries := b.startControlSummaryMonitor()
+	stopMediaSummaries := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
 	defer b.input.join()
 	defer func() {
 		b.closeSession()
 		stopControlSummaries()
+		stopMediaSummaries()
 		b.finishLosses()
 		if err := b.out.failure(); err != nil {
 			runErr = err // Preserve the stdout cause, not an interrupted stdin read.
