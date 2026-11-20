@@ -6,15 +6,181 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
+// Delay the first send before it claims the shared destination, not after.
+type contendedBulkLane struct {
+	recordingLane
+	firstEntered, allowFirst, finish chan struct{}
+	claim                            chan byte
+}
+
+func (l *contendedBulkLane) BeginSend(dst string, data []byte) (func() error, error) {
+	if data[0] == 1 {
+		close(l.firstEntered)
+		<-l.allowFirst
+	}
+	select {
+	case l.claim <- data[0]:
+		return func() error { <-l.finish; return nil }, nil
+	default:
+		return nil, errors.New("destination already held")
+	}
+}
+
+func TestBulkSDKEntryFirstPayloadClaimsSharedDestination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lane := &contendedBulkLane{firstEntered: make(chan struct{}), allowFirst: make(chan struct{}),
+			finish: make(chan struct{}), claim: make(chan byte, 1)}
+		var diag bytes.Buffer
+		b := newBridge(io.Discard, bufferSink{&diag}, func(id string) Lane {
+			if id == "ordered-bulk" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "ordered"}))
+		defer b.closeSession()
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 2))
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- b.enqueueBulk(b.current, "same", []byte{1}) }()
+		<-lane.firstEntered
+		go func() { second <- b.enqueueBulk(b.current, "same", []byte{2}) }()
+		synctest.Wait()
+		if len(first) != 0 || len(second) != 0 {
+			t.Error("enqueue returned before the eligible send entered the lane; the next stdin command can overtake it")
+		}
+		close(lane.allowFirst)
+		synctest.Wait() // Both admissions settled; the winning payload is still held.
+		if len(first) != 1 || len(second) != 1 {
+			t.Error("enqueue waited for completion instead of lane entry")
+		}
+		close(lane.finish)
+		synctest.Wait()
+		requireOK(t, <-first)
+		requireOK(t, <-second)
+		if got := <-lane.claim; got != 1 {
+			t.Fatalf("later payload claimed the shared destination: got %d, want 1", got)
+		}
+		if diag.String() != "Bulk queue send failed: send rejected.\n" || b.current.bulk.inFlight != 0 {
+			t.Fatalf("expected one rejected duplicate and a drained queue: %q / %d", diag.String(), b.current.bulk.inFlight)
+		}
+	})
+}
+
+func TestBulkEntryWaitReturnsStdoutFailureForUnstartedReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lane := &contendedBulkLane{firstEntered: make(chan struct{}), allowFirst: make(chan struct{}),
+			finish: make(chan struct{}), claim: make(chan byte, 1)}
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte("break-stdout")) {
+				return 0, io.ErrClosedPipe
+			}
+			return len(p), nil
+		}), bufferSink{io.Discard}, func(id string) Lane {
+			if id == "ordered-bulk" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "ordered"}))
+		defer b.closeSession()
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 2))
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- b.enqueueBulk(b.current, "same", []byte{1}) }()
+		<-lane.firstEntered
+		go func() { second <- b.enqueueBulk(b.current, "same", []byte{2}) }()
+		synctest.Wait()
+		err := b.emit(record{"event": "break-stdout"})
+		synctest.Wait()
+		if len(first) != 1 || len(second) != 1 {
+			t.Error("entry waiters did not return on stdout failure while BeginSend was still blocked")
+		}
+		close(lane.allowFirst)
+		close(lane.finish)
+		synctest.Wait()
+		if !errors.Is(err, io.ErrClosedPipe) || len(first) != 1 || len(second) != 1 {
+			t.Fatalf("output failure did not release both entry waiters: %v, %d/%d", err, len(first), len(second))
+		}
+		for _, result := range []error{<-first, <-second} {
+			if !errors.Is(result, io.ErrClosedPipe) {
+				t.Fatalf("entry waiter lost the stdout error: %v", result)
+			}
+		}
+	})
+}
+
+type blockedEntryOnFailureLane struct {
+	recordingLane
+	entered, stopped chan struct{}
+	failed           chan error
+}
+
+func (l *blockedEntryOnFailureLane) BeginSend(dst string, payload []byte) (func() error, error) {
+	if dst == "first" {
+		return func() error {
+			<-l.entered
+			err := l.message(dst, "", payload)
+			l.failed <- err
+			return err
+		}, nil
+	}
+	close(l.entered)
+	<-l.stopped // Only normal lane retirement interrupts this admission.
+	return nil, errors.New("lane closed")
+}
+
+func TestRunStdoutFailureInterruptsBlockedBulkEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in, input := io.Pipe()
+		defer input.Close()
+		lane := &blockedEntryOnFailureLane{entered: make(chan struct{}), stopped: make(chan struct{}), failed: make(chan error, 1)}
+		lane.onClose = sync.OnceFunc(func() { close(lane.stopped) })
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(in, writeFunc(func(p []byte) (int, error) {
+				if p[0] == 0 {
+					return 0, io.ErrClosedPipe
+				}
+				return len(p), nil
+			}), bufferSink{io.Discard}, func(id string) Lane {
+				if id == "ordered-bulk" {
+					return lane
+				}
+				return &recordingLane{}
+			})
+		}()
+		stream := []byte("{\"cmd\":\"connect\",\"identifier\":\"ordered\"}\n{\"cmd\":\"setBulkSendPolicy\",\"mode\":\"fanout\",\"concurrency\":2}\n")
+		stream = append(stream, sendFrameTo("first", []byte{1})...)
+		_, err := input.Write(append(stream, sendFrameTo("blocked", []byte{2})...))
+		requireOK(t, err)
+		failed := <-lane.failed
+		synctest.Wait()
+		select {
+		case err = <-done:
+		default:
+			t.Error("Run could not retire the blocked lane after its other send lost stdout")
+			lane.onClose() // Rescue a failed test only; never part of the success path.
+			err = <-done
+		}
+		if err != failed || !errors.Is(err, io.ErrClosedPipe) || lane.closed != 1 {
+			t.Fatalf("expected original stdout error and one lane close, got %v / %v / %d", err, failed, lane.closed)
+		}
+	})
+}
+
 func TestBulkHoldBeforePolicyNeverEntersSynchronousSend(t *testing.T) {
 	var in, out, diag bytes.Buffer
 	in.WriteString("{\"cmd\":\"connect\",\"identifier\":\"direct\"}\n")
-	in.Write(sendFrameTo("hold-bulk.fixture", []byte{1}))
+	holds := []string{"hold-bulk.fixture", "hold-bulk-1.fixture", "hold-bulk-2.fixture", "hold-bulk-3.fixture", "hold-bulk-4.fixture"}
+	for _, dst := range holds {
+		in.Write(sendFrameTo(dst, []byte{1}))
+	}
 	in.Write(sendFrameTo("loopback.fixture", []byte{2}))
 	in.WriteString("{\"cmd\":\"ping\",\"id\":7}\n{\"cmd\":\"shutdown\"}\n")
 	var bulk recordingLane
@@ -27,7 +193,7 @@ func TestBulkHoldBeforePolicyNeverEntersSynchronousSend(t *testing.T) {
 	if !slices.Equal(bulk.destinations, []string{"loopback.fixture"}) || bulk.closed != 1 {
 		t.Fatalf("unexpected synchronous sends %v or closes %d", bulk.destinations, bulk.closed)
 	}
-	if diag.String() != "Binary frame failed: bulk fixture hold requires the one-slot policy.\n" {
+	if diag.String() != strings.Repeat("Binary frame failed: bulk fixture hold requires a bulk send policy.\n", len(holds)) {
 		t.Fatalf("unexpected rejection: %q", diag.String())
 	}
 	dec := json.NewDecoder(&out)
@@ -61,7 +227,7 @@ func TestBulkClearWriteCannotHoldOldSenderOrStartReplacementOnFailure(t *testing
 		connect := command{Cmd: "connect", ConnectID: "same-id"}
 		requireOK(t, b.connect(connect))
 		old := b.current
-		requireOK(t, b.enableBulkQueue(old, command{Cmd: "setBulkSendPolicy"}))
+		requireOK(t, b.enableBulkQueue(old, command{Cmd: "setBulkSendPolicy"}, 1))
 		requireOK(t, b.enqueueBulk(old, "hold", []byte{1}))
 		<-lanes[2].entered
 		requireOK(t, b.enqueueBulk(old, "queued", []byte{2}))

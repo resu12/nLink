@@ -20,7 +20,7 @@ exports.MultiClient = class extends EventEmitter {
     super();
     this.addr = identifier + '.fixture';
     if (nextLane === 0) {
-      this.releaseGates = nextGates = { media: {}, bulk: {} };
+      this.releaseGates = nextGates = { media: new Map(), bulk: new Map() };
     } else {
       this.lane = nextLane === 1 ? 'media' : 'bulk';
       this.holdGate = nextGates[this.lane];
@@ -35,22 +35,26 @@ exports.MultiClient = class extends EventEmitter {
   }
   send(destination, data) {
     if (this.closed) throw new Error('fixture lane closed');
-    if (destination === 'hold-media.fixture' || destination === 'hold-bulk.fixture') {
-      if (destination !== `hold-${this.lane}.fixture` || this.holdGate.pending) throw new Error('lane gate unavailable');
+    // A key identifies a synthetic send, not a scheduler slot. All four named
+    // bulk sends can enter the SDK; the real bridge decides which ones may start.
+    const gateCommand = /^(hold|release)-(media|bulk(?:-[1-4])?)\.fixture$/.exec(destination);
+    const key = gateCommand?.[2];
+    const lane = key === 'media' ? 'media' : 'bulk';
+    if (gateCommand?.[1] === 'hold') {
+      if (this.lane !== lane || this.holdGate.has(key)) throw new Error('lane gate unavailable');
       return new Promise((resolve, reject) => {
-        this.holdGate.pending = {
+        this.holdGate.set(key, {
           release: () => { this.receive({ src: destination, data }); resolve(); },
           reject
-        };
-        this.receive({ src: `entered-${this.lane}.fixture`, data });
+        });
+        this.receive({ src: `entered-${key}.fixture`, data });
       });
     }
-    if (destination === 'release-media.fixture' || destination === 'release-bulk.fixture') {
-      const lane = destination === 'release-media.fixture' ? 'media' : 'bulk';
+    if (gateCommand?.[1] === 'release') {
       const gate = this.releaseGates?.[lane];
-      const held = gate?.pending;
+      const held = gate?.get(key);
       if (!held) throw new Error(`${lane} gate not occupied`);
-      gate.pending = undefined;
+      gate.delete(key);
       held.release();
       return;
     }
@@ -67,10 +71,9 @@ exports.MultiClient = class extends EventEmitter {
   }
   close() {
     this.closed = true;
-    const held = this.holdGate?.pending;
-    if (held) {
-      this.holdGate.pending = undefined;
-      held.reject(new Error(`fixture ${this.lane} lane closed`));
+    if (this.holdGate) {
+      for (const held of this.holdGate.values()) held.reject(new Error(`fixture ${this.lane} lane closed`));
+      this.holdGate.clear();
     }
   }
 };

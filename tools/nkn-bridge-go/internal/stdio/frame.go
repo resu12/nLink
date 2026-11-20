@@ -80,12 +80,13 @@ func (b *bridge) readSend(r *bufio.Reader) error {
 		if b.current.bulk != nil {
 			return b.enqueueBulk(b.current, destination, body[offset:])
 		}
-		if destination == "hold-bulk.fixture" {
+		switch destination {
+		case "hold-bulk.fixture", "hold-bulk-1.fixture", "hold-bulk-2.fixture", "hold-bulk-3.fixture", "hold-bulk-4.fixture":
 			// The fixture release arrives on this same stdin loop.
-			return b.diagnostic("Binary frame failed: bulk fixture hold requires the one-slot policy.\n")
+			return b.diagnostic("Binary frame failed: bulk fixture hold requires a bulk send policy.\n")
 		}
 	}
-	err := b.current.lanes[h[3]].Send(destination, body[offset:])
+	err := awaitSend(b.current.lanes[h[3]].BeginSend(destination, body[offset:]))
 	if outputErr := b.out.failure(); outputErr != nil {
 		return outputErr
 	}

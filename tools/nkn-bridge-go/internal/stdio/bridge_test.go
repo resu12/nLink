@@ -37,10 +37,10 @@ func (l *recordingLane) Close() {
 	}
 }
 func (l *recordingLane) Subscribe(string) error { return nil }
-func (l *recordingLane) Send(dst string, data []byte) error {
+func (l *recordingLane) BeginSend(dst string, data []byte) (func() error, error) {
 	l.destinations = append(l.destinations, dst)
 	l.sent = append(l.sent, bytes.Clone(data))
-	return nil
+	return nil, nil
 }
 
 func requireOK(t *testing.T, err error) {
@@ -582,8 +582,10 @@ func TestBlockedOptionalDiagnosticAllowsPongAndReplacement(t *testing.T) {
 
 type loopbackLane struct{ recordingLane }
 
-func (l *loopbackLane) Send(dst string, p []byte) error { return l.message(dst, "", p) }
-func (l *loopbackLane) Subscribe(topic string) error    { return l.message("peer", topic, []byte{1}) }
+func (l *loopbackLane) BeginSend(dst string, p []byte) (func() error, error) {
+	return nil, l.message(dst, "", p)
+}
+func (l *loopbackLane) Subscribe(topic string) error { return l.message("peer", topic, []byte{1}) }
 
 func TestLoopbackPartialStdoutIsTerminal(t *testing.T) {
 	for _, via := range []string{"send", "subscribe"} {
@@ -649,8 +651,10 @@ func TestShortJSONWriteStopsLaterCallbackAndReply(t *testing.T) {
 
 type rejectingLane struct{ recordingLane }
 
-func (*rejectingLane) Subscribe(string) error    { return errors.New("private SDK detail") }
-func (*rejectingLane) Send(string, []byte) error { return errors.New("private SDK detail") }
+func (*rejectingLane) Subscribe(string) error { return errors.New("private SDK detail") }
+func (*rejectingLane) BeginSend(string, []byte) (func() error, error) {
+	return nil, errors.New("private SDK detail")
+}
 
 func TestLaneRejectionLeavesCommandLoopAlive(t *testing.T) {
 	var in, out, diag bytes.Buffer

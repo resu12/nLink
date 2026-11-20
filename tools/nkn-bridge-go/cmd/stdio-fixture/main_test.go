@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -23,6 +24,87 @@ type countedLane struct {
 }
 
 func (l *countedLane) Close() { l.closes++; l.fixtureLane.Close() }
+
+func TestControlReleasePublishesOnlyItsHeldEchoBeforeReturning(t *testing.T) {
+	makeLane := newFixtureLanes()
+	control := makeLane("peer")
+	_ = makeLane("peer-media")
+	bulk := makeLane("peer-bulk")
+	var seen []string
+	err := bulk.Start(func(string) error { return nil }, func(src, _ string, data []byte) error {
+		seen = append(seen, src+":"+string(data))
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait1, err := bulk.BeginSend("hold-bulk-1.fixture", []byte("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait2, err := bulk.BeginSend("hold-bulk-2.fixture", []byte("second"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRelease, err := control.BeginSend("release-bulk-1.fixture", nil)
+	if err == nil && waitRelease != nil {
+		err = waitRelease()
+	}
+	if err != nil || !slices.Equal(seen, []string{"entered-bulk-1.fixture:first", "entered-bulk-2.fixture:second", "hold-bulk-1.fixture:first"}) {
+		t.Fatalf("release returned before publishing exactly the selected echo: %v / %v", seen, err)
+	}
+	bulk.Close()
+	if err := wait1(); err != nil {
+		t.Fatalf("retirement changed an already-published release: %v", err)
+	}
+	if err := wait2(); err == nil || len(seen) != 3 {
+		t.Fatal("retirement completed or echoed the unrelated hold")
+	}
+}
+
+func TestControlReleaseDoesNotOvertakeMediaEntryPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		makeLane := newFixtureLanes()
+		control, media := makeLane("peer"), makeLane("peer-media")
+		entered, allow := make(chan struct{}), make(chan struct{})
+		var seen []string
+		err := media.Start(func(string) error { return nil }, func(src, _ string, _ []byte) error {
+			if src == "entered-media.fixture" {
+				close(entered)
+				<-allow
+			}
+			seen = append(seen, src)
+			return nil
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 2)
+		send := func(l stdio.Lane, dst string) {
+			wait, err := l.BeginSend(dst, nil)
+			if wait != nil && err == nil {
+				err = wait()
+			}
+			done <- err
+		}
+		go send(media, "hold-media.fixture")
+		<-entered
+		go send(control, "release-media.fixture")
+		synctest.Wait()
+		if len(done) != 0 || len(seen) != 0 {
+			t.Error("release overtook its entry marker")
+		}
+		close(allow)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		if !slices.Equal(seen, []string{"entered-media.fixture", "hold-media.fixture"}) {
+			t.Fatal(seen)
+		}
+	})
+}
 
 func TestRejectedSendBehindBlockedLossStillShutsDown(t *testing.T) {
 	in, input := io.Pipe()

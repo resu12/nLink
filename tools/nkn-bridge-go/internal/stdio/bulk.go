@@ -5,9 +5,20 @@ import (
 	"time"
 )
 
-// One fanout send slot. Unlike media, congestion is not an eviction policy.
+const maxBulkSlots = 2
+
+type bulkStart struct {
+	item    queuedSend
+	entered chan struct{}
+}
+
+// Unlike media, bulk congestion is not an eviction policy.
 type bulkQueue struct {
+	concurrency   int
 	waiting       []queuedSend
+	reserved      chan bulkStart
+	lastEntry     <-chan struct{}
+	starterDone   chan struct{}
 	bytes         int
 	inFlight      int
 	inFlightBytes int
@@ -23,7 +34,7 @@ func (q *bulkQueue) snapshot(cleared int) record {
 	}
 	return record{"event": "bulk_queue_state", "queueDepth": depth, "queuedBytes": q.bytes,
 		"oldestQueuedAgeMs": age, "inFlight": q.inFlight, "inFlightBytes": q.inFlightBytes,
-		"configuredConcurrency": 1, "effectiveConcurrency": 1, "clearedSinceLast": cleared,
+		"configuredConcurrency": q.concurrency, "effectiveConcurrency": q.concurrency, "clearedSinceLast": cleared,
 		"transientNotReady": false, "transientNotReadyRemainingMs": 0,
 		"congested": depth >= 64 || q.bytes >= 4*1024*1024 || age >= 250,
 		"severe":    depth >= 192 || q.bytes >= 12*1024*1024 || age >= 1000}
@@ -37,14 +48,16 @@ func (q *bulkQueue) retirementSnapshot(cleared int) record {
 	return r
 }
 
-func (b *bridge) enableBulkQueue(s *session, c command) error {
+func (b *bridge) enableBulkQueue(s *session, c command, concurrency int) error {
 	b.lockPublication()
 	defer b.unlockPublication()
 	if s.bulk == nil {
-		s.bulk = &bulkQueue{stop: make(chan struct{})}
-		s.bulk.workers.Add(1)
+		s.bulk = &bulkQueue{stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
+		s.bulk.workers.Add(2)
 		go b.sampleBulkAge(s)
+		go b.startBulkInOrder(s)
 	}
+	s.bulk.concurrency = concurrency
 	if err := b.emitLocked(s.bulk.snapshot(0)); err != nil {
 		return err
 	}
@@ -80,57 +93,97 @@ func (q *bulkQueue) beginSend() queuedSend {
 	q.waiting[0] = queuedSend{}
 	q.waiting = q.waiting[1:]
 	q.bytes -= len(item.payload)
-	q.inFlight, q.inFlightBytes = 1, len(item.payload)
+	q.inFlight++
+	q.inFlightBytes += len(item.payload)
 	return item
 }
 
 func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 	b.lockPublication()
-	defer b.unlockPublication()
 	q := s.bulk
 	q.waiting = append(q.waiting, queuedSend{dst, payload, time.Now()})
 	q.bytes += len(payload)
-	if err := b.emitLocked(q.snapshot(0)); err != nil || q.inFlight != 0 {
+	err := b.emitLocked(q.snapshot(0))
+	if err == nil {
+		err = b.fillBulkSlotsLocked(s)
+	}
+	// Capture only entries already reserved at this enqueue, never future
+	// refills or SDK completions. Release publication for inline lane callbacks.
+	entered := q.lastEntry
+	b.unlockPublication()
+	if err != nil || entered == nil {
 		return err
 	}
-	item := q.beginSend()
-	if err := b.emitLocked(q.snapshot(0)); err != nil {
-		return err
+	select {
+	case <-entered:
+	case <-q.starterDone:
+	case <-b.out.failed: // Run must reach Close even if BeginSend is waiting for retirement.
 	}
-	q.workers.Add(1)
-	go b.drainBulk(s, item)
+	return b.out.failure()
+}
+
+func (b *bridge) fillBulkSlotsLocked(s *session) error {
+	q := s.bulk
+	for q.inFlight < q.concurrency && len(q.waiting) > 0 {
+		item := q.beginSend()
+		if err := b.emitLocked(q.snapshot(0)); err != nil {
+			return err
+		}
+		start := bulkStart{item: item, entered: make(chan struct{})}
+		q.lastEntry = start.entered
+		q.reserved <- start // Never blocks: each reserved item already occupies a slot.
+	}
 	return nil
 }
 
-func (b *bridge) drainBulk(s *session, item queuedSend) {
+func (b *bridge) startBulkInOrder(s *session) {
 	q := s.bulk
 	defer q.workers.Done()
+	defer close(q.starterDone)
 	for {
-		sendErr := s.lanes[2].Send(item.destination, item.payload)
-		b.lockPublication()
-		if b.current != s || b.out.failure() != nil {
-			b.unlockPublication()
+		select {
+		case <-q.stop:
 			return
-		}
-		if sendErr != nil {
-			b.unlockPublication()
-			_ = b.diagnostic("Bulk queue send failed: send rejected.\n")
+		case start := <-q.reserved:
 			b.lockPublication()
-			if b.current != s || b.out.failure() != nil {
-				b.unlockPublication()
+			current := b.current == s && b.out.failure() == nil
+			b.unlockPublication()
+			if !current {
 				return
 			}
+			wait, err := s.lanes[2].BeginSend(start.item.destination, start.item.payload)
+			if wait == nil || err != nil {
+				b.finishBulk(s, start.item, err) // An inline completion no longer owns a slot.
+			} else {
+				q.workers.Add(1)
+				go func() {
+					defer q.workers.Done()
+					b.finishBulk(s, start.item, wait())
+				}()
+			}
+			close(start.entered)
 		}
-		q.inFlight, q.inFlightBytes = 0, 0
-		if err := b.emitLocked(q.snapshot(0)); err != nil || len(q.waiting) == 0 {
-			b.unlockPublication()
-			return
-		}
-		item = q.beginSend()
-		err := b.emitLocked(q.snapshot(0))
+	}
+}
+
+func (b *bridge) finishBulk(s *session, item queuedSend, sendErr error) {
+	q := s.bulk
+	b.lockPublication()
+	defer b.unlockPublication()
+	if b.current != s || b.out.failure() != nil {
+		return
+	}
+	if sendErr != nil {
 		b.unlockPublication()
-		if err != nil {
+		_ = b.diagnostic("Bulk queue send failed: send rejected.\n")
+		b.lockPublication()
+		if b.current != s || b.out.failure() != nil {
 			return
 		}
+	}
+	q.inFlight--
+	q.inFlightBytes -= len(item.payload)
+	if b.emitLocked(q.snapshot(0)) == nil {
+		_ = b.fillBulkSlotsLocked(s)
 	}
 }

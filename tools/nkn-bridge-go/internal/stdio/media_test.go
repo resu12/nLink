@@ -15,13 +15,16 @@ type gatedMediaLane struct {
 	entered, stopped chan struct{}
 }
 
-func (l *gatedMediaLane) Send(dst string, p []byte) error {
-	_ = l.recordingLane.Send(dst, p)
+func (l *gatedMediaLane) BeginSend(dst string, p []byte) (func() error, error) {
+	_, _ = l.recordingLane.BeginSend(dst, p)
 	if dst == "hold" {
 		close(l.entered)
-		<-l.stopped
+		return func() error {
+			<-l.stopped
+			return l.message(dst, "", p)
+		}, nil
 	}
-	return l.message(dst, "", p)
+	return nil, l.message(dst, "", p)
 }
 
 func TestRetirementWriteFailureClosesLanesWithoutStartingReplacement(t *testing.T) {

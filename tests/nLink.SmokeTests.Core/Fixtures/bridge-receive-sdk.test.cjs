@@ -50,3 +50,30 @@ test('releasing bulk does not release or close held media on the same connection
   await m;
   assert.equal(seen.at(-1), 'hold-media.fixture');
 });
+
+test('named bulk holds can all enter; release selects one and close rejects only the retiring holds', async () => {
+  function connection() {
+    const [control, , bulk] = ['peer', 'peer-media', 'peer-bulk'].map(identifier => new MultiClient({ identifier }));
+    const seen = [];
+    bulk.onMessage(({ src }) => seen.push(src));
+    return { bulk, seen,
+      hold: id => bulk.send(`hold-bulk-${id}.fixture`, Buffer.from([id])),
+      release: id => control.send(`release-bulk-${id}.fixture`) };
+  }
+  const old = connection();
+  const sends = [1, 2, 3, 4].map(old.hold);
+  assert.deepEqual(old.seen, [1, 2, 3, 4].map(id => `entered-bulk-${id}.fixture`));
+  old.release(2);
+  await sends[1];
+  assert.throws(() => old.release(2), /bulk gate not occupied/);
+  const next = connection();
+  const survivor = next.hold(1);
+  const canceled = [0, 2, 3].map(i => assert.rejects(sends[i], /fixture bulk lane closed/));
+  old.bulk.close();
+  await Promise.all(canceled);
+  assert.throws(() => old.release(1), /bulk gate not occupied/);
+  assert.deepEqual(old.seen.filter(src => src.startsWith('hold-')), ['hold-bulk-2.fixture']);
+  next.release(1);
+  await survivor;
+  assert.deepEqual(next.seen, ['entered-bulk-1.fixture', 'hold-bulk-1.fixture']);
+});

@@ -109,7 +109,7 @@ func (b *bridge) drainMedia(s *session, item queuedSend) {
 	q := &s.media
 	defer q.worker.Done()
 	for {
-		sendErr := s.lanes[1].Send(item.destination, item.payload) // May block or call back inline.
+		sendErr := awaitSend(s.lanes[1].BeginSend(item.destination, item.payload)) // May block or call back inline.
 		b.lockPublication()
 		if b.current != s || b.out.failure() != nil {
 			b.unlockPublication()

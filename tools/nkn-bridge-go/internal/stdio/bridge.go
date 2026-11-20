@@ -15,12 +15,21 @@ import (
 )
 
 // Lanes may call back synchronously or from another goroutine. On queued lanes,
-// Close must interrupt a blocked Send and reject sends after closure.
+// Close must interrupt pending sends and reject sends after closure.
 type Lane interface {
 	Start(ready func(address string) error, message func(source, topic string, data []byte) error, disconnected func(closed bool) error) error
 	Subscribe(topic string) error
-	Send(destination string, data []byte) error
+	// BeginSend performs the actual lane admission before returning. A nil wait
+	// means the send completed inline; otherwise wait finishes that same send.
+	BeginSend(destination string, data []byte) (wait func() error, err error)
 	Close()
+}
+
+func awaitSend(wait func() error, err error) error {
+	if err != nil || wait == nil {
+		return err
+	}
+	return wait()
 }
 
 var channels = [...]string{"control", "media", "bulk"}
@@ -30,7 +39,7 @@ type session struct {
 	addresses    [3]string
 	readyEmitted bool
 	media        mediaQueue
-	bulk         *bulkQueue // Only selected by the explicit single-slot fanout policy.
+	bulk         *bulkQueue // Only selected by an explicitly supported fanout policy.
 }
 
 type bridge struct {
@@ -51,6 +60,7 @@ type bridge struct {
 type protocolOutput struct {
 	writer         io.Writer
 	firstErr       atomic.Value
+	failed         chan struct{}
 	interruptInput io.Closer
 }
 
@@ -70,6 +80,7 @@ func (o *protocolOutput) Write(p []byte) (int, error) {
 	if err != nil {
 		err = fmt.Errorf("write bridge stdout: %w", err)
 		o.firstErr.Store(err)
+		close(o.failed) // Wake command handlers that are waiting outside a stdin read.
 		if o.interruptInput != nil {
 			_ = o.interruptInput.Close()
 		}
@@ -78,7 +89,7 @@ func (o *protocolOutput) Write(p []byte) (int, error) {
 }
 
 func newBridge(out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) *bridge {
-	return &bridge{publication: make(chan struct{}, 1), out: protocolOutput{writer: out}, diagnostics: diagnostics, newLane: newLane}
+	return &bridge{publication: make(chan struct{}, 1), out: protocolOutput{writer: out, failed: make(chan struct{})}, diagnostics: diagnostics, newLane: newLane}
 }
 
 func (b *bridge) lockPublication()   { b.publication <- struct{}{} }
@@ -278,7 +289,7 @@ func (b *bridge) closeSession() error {
 			return err
 		}
 		if q := s.bulk; q.inFlight != 0 {
-			// The old sender has now exited. Do not report the waiting frames cleared twice.
+			// All old senders have exited. Do not count the waiting frames twice.
 			q.inFlight, q.inFlightBytes = 0, 0
 			return b.emit(q.retirementSnapshot(0))
 		}
@@ -405,13 +416,13 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 			Mode        string
 			Concurrency int
 		}
-		if err := json.Unmarshal(line, &policy); err != nil || policy.Mode != "fanout" || policy.Concurrency != 1 {
-			return false, reject("Go fixture supports only fanout with concurrency 1.")
+		if err := json.Unmarshal(line, &policy); err != nil || policy.Mode != "fanout" || policy.Concurrency < 1 || policy.Concurrency > maxBulkSlots {
+			return false, reject("Go fixture supports only fanout with concurrency 1 or 2.")
 		}
 		if b.current == nil {
 			return false, reject("Not connected.")
 		}
-		return false, b.enableBulkQueue(b.current, c)
+		return false, b.enableBulkQueue(b.current, c, policy.Concurrency)
 	case "setScreenSharePolicy":
 		var policy struct {
 			Mode        string
