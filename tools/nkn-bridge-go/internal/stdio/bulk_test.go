@@ -1,6 +1,7 @@
 package stdio
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -691,37 +692,39 @@ func TestRunStdoutFailureInterruptsBlockedBulkEntry(t *testing.T) {
 	})
 }
 
-func TestBulkHoldBeforePolicyNeverEntersSynchronousSend(t *testing.T) {
-	var in, out, diag bytes.Buffer
-	in.WriteString("{\"cmd\":\"connect\",\"identifier\":\"direct\"}\n")
-	holds := []string{"hold-bulk.fixture", "hold-bulk-1.fixture", "hold-bulk-2.fixture", "hold-bulk-3.fixture", "hold-bulk-4.fixture"}
-	for _, dst := range holds {
-		in.Write(sendFrameTo(dst, []byte{1}))
-	}
-	in.Write(sendFrameTo("loopback.fixture", []byte{2}))
-	in.WriteString("{\"cmd\":\"ping\",\"id\":7}\n{\"cmd\":\"shutdown\"}\n")
-	var bulk recordingLane
-	requireOK(t, runBuffered(&in, &out, &diag, func(id string) Lane {
-		if id == "direct-bulk" {
-			return &bulk
+func TestDefaultBulkStartsOnFirstValidFrameAndUnusedReconnectStaysQuiet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		b := newBridge(&out, bufferSink{&diag}, func(string) Lane { return &recordingLane{} })
+		defer b.closeSession()
+		connect := command{Cmd: "connect", Identifier: "default"}
+		requireOK(t, b.connect(connect))
+		requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo(" ", []byte{1})))))
+		time.Sleep(2 * bulkSampleWindow)
+		synctest.Wait()
+		requireOK(t, b.connect(connect))
+		time.Sleep(bulkSampleWindow)
+		synctest.Wait()
+		if b.current.bulk != nil || bytes.Contains(out.Bytes(), []byte("bulk_queue_state")) ||
+			bytes.Contains(out.Bytes(), []byte("bridge_bulk_send_summary")) {
+			t.Fatalf("unused connection or its replacement reported bulk activity: %s", &out)
 		}
-		return &recordingLane{}
-	}))
-	if !slices.Equal(bulk.destinations, []string{"loopback.fixture"}) || bulk.closed != 1 {
-		t.Fatalf("unexpected synchronous sends %v or closes %d", bulk.destinations, bulk.closed)
-	}
-	if diag.String() != strings.Repeat("Binary frame failed: bulk fixture hold requires a bulk send policy.\n", len(holds)) {
-		t.Fatalf("unexpected rejection: %q", diag.String())
-	}
-	dec := json.NewDecoder(&out)
-	var connected, pong, shutdown record
-	requireOK(t, dec.Decode(&connected))
-	requireOK(t, dec.Decode(&pong))
-	requireOK(t, dec.Decode(&shutdown))
-	if connected["cmd"] != "connect" || pong["type"] != "pong" || pong["id"] != float64(7) ||
-		shutdown["reason"] != "shutdown" || dec.Decode(&shutdown) != io.EOF {
-		t.Fatalf("expected connect, pong and clean shutdown: %v / %v / %v", connected, pong, shutdown)
-	}
+		requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("first", []byte{2})))))
+		synctest.Wait()
+		if q := b.current.bulk; q == nil || q.concurrency != 4 || q.selection != nil ||
+			q.counts != (bulkSendCounts{enqueued: 1, fanout: 1, payloadBytesEnqueued: 1, payloadBytesSent: 1}) {
+			t.Fatalf("first valid frame did not use default fanout: %+v", q)
+		}
+		time.Sleep(bulkSampleWindow)
+		synctest.Wait()
+		requireOK(t, b.connect(connect))
+		time.Sleep(2 * bulkSampleWindow)
+		synctest.Wait()
+		if b.current.bulk != nil || bytes.Count(out.Bytes(), []byte(`"event":"bridge_bulk_send_summary"`)) != 1 ||
+			bytes.Contains(out.Bytes(), []byte("setBulkSendPolicy")) {
+			t.Fatalf("unexpected sampler, retirement flush or policy ACK: %s", &out)
+		}
+	})
 }
 
 func TestBulkClearWriteCannotHoldOldSenderOrStartReplacementOnFailure(t *testing.T) {

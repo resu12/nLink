@@ -312,6 +312,28 @@ func TestPartialEOFDoesNotDispatch(t *testing.T) {
 	}
 }
 
+// Command replies can now be interleaved with default bulk queue telemetry.
+// Never skip a command ACK, error, pong, or disconnect.
+func nextDefaultBulkReply(t *testing.T, dec *json.Decoder) map[string]any {
+	t.Helper()
+	for {
+		var r map[string]any
+		requireOK(t, dec.Decode(&r))
+		switch r["event"] {
+		case "bulk_queue_state":
+			if r["configuredConcurrency"] != float64(4) || r["effectiveConcurrency"] != float64(4) {
+				t.Fatalf("unexpected default queue state: %v", r)
+			}
+		case "bridge_bulk_send_summary":
+			if r["send_mode"] != "fanout" || r["configured_concurrency"] != float64(4) {
+				t.Fatalf("unexpected default queue summary: %v", r)
+			}
+		default:
+			return r
+		}
+	}
+}
+
 func TestMixedFramesWithKnownReadBoundaries(t *testing.T) {
 	var stream bytes.Buffer
 	stream.WriteString("{\"cmd\":\"connect\",\"identifier\":\"split\"}\n")
@@ -340,10 +362,7 @@ func TestMixedFramesWithKnownReadBoundaries(t *testing.T) {
 				t.Fatalf("unexpected sends %x, destinations %v, diagnostics %q", bulk.sent, bulk.destinations, &diag)
 			}
 			dec := json.NewDecoder(&out)
-			var ack, pong, end map[string]any
-			for _, record := range []*map[string]any{&ack, &pong, &end} {
-				requireOK(t, dec.Decode(record))
-			}
+			ack, pong, end := nextDefaultBulkReply(t, dec), nextDefaultBulkReply(t, dec), nextDefaultBulkReply(t, dec)
 			if ack["event"] != "ok" || pong["type"] != "pong" || pong["id"] != "part-🐟" ||
 				end["event"] != "disconnected" || end["reason"] != "shutdown" || dec.Decode(&end) != io.EOF {
 				t.Fatalf("unexpected replies %v / %v / %v", ack, pong, end)
@@ -806,13 +825,11 @@ func TestLaneRejectionLeavesCommandLoopAlive(t *testing.T) {
 	in.WriteString("{\"cmd\":\"ping\",\"id\":8}\n")
 	requireOK(t, runBuffered(&in, &out, &diag, func(string) Lane { return &rejectingLane{} }))
 	dec := json.NewDecoder(&out)
-	var ack, failure, pong, end map[string]any
-	for _, r := range []*map[string]any{&ack, &failure, &pong, &end} {
-		requireOK(t, dec.Decode(r))
-	}
+	ack, failure := nextDefaultBulkReply(t, dec), nextDefaultBulkReply(t, dec)
+	pong, end := nextDefaultBulkReply(t, dec), nextDefaultBulkReply(t, dec)
 	if ack["event"] != "ok" || failure["event"] != "error" || failure["cmd"] != "subscribe" || failure["id"] != 7.0 ||
 		pong["type"] != "pong" || pong["id"] != 8.0 || end["reason"] != "shutdown" ||
-		diag.String() != "Binary frame failed: send rejected.\n" || failure["reason"] != "subscribe failed." {
+		diag.String() != "Bulk queue send failed: send rejected.\n" || failure["reason"] != "subscribe failed." || dec.Decode(&end) != io.EOF {
 		t.Fatalf("unexpected rejection sequence: %v %v %v %v / %s", ack, failure, pong, end, &diag)
 	}
 }

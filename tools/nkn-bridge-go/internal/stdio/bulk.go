@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	roundRobinSlots  = 4
-	maxBulkSlots     = 8
-	bulkSampleWindow = 2 * time.Second
-	firstBulkBackoff = 100 * time.Millisecond
-	maxBulkBackoff   = 750 * time.Millisecond
-	maxBulkRetries   = 32
+	defaultFanoutSlots = 4
+	roundRobinSlots    = 4
+	maxBulkSlots       = 8
+	bulkSampleWindow   = 2 * time.Second
+	firstBulkBackoff   = 100 * time.Millisecond
+	maxBulkBackoff     = 750 * time.Millisecond
+	maxBulkRetries     = 32
 )
 
 // ErrBulkNotReady is the offline lane's retryable SDK result, not delivery evidence.
@@ -139,18 +140,24 @@ func (q *bulkQueue) takeSendSummary() record {
 		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
 }
 
-func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, selection *bulkSelection) error {
-	b.lockPublication()
-	defer b.unlockPublication()
+// Called under the publication lock, only for an explicit policy or a valid bulk frame.
+func (b *bridge) ensureBulkQueueLocked(s *session) *bulkQueue {
 	if s.bulk == nil {
-		s.bulk = &bulkQueue{stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
+		s.bulk = &bulkQueue{concurrency: defaultFanoutSlots, stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
 		s.bulk.workers.Add(2)
 		go b.sampleBulkAge(s)
 		go b.startBulkInOrder(s)
 	}
-	s.bulk.concurrency = concurrency
-	s.bulk.selection = selection
-	if err := b.emitLocked(s.bulk.snapshot(0)); err != nil {
+	return s.bulk
+}
+
+func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, selection *bulkSelection) error {
+	b.lockPublication()
+	defer b.unlockPublication()
+	q := b.ensureBulkQueueLocked(s)
+	q.concurrency = concurrency
+	q.selection = selection
+	if err := b.emitLocked(q.snapshot(0)); err != nil {
 		return err
 	}
 	return b.emitLocked(ack(c))
@@ -193,7 +200,7 @@ func (q *bulkQueue) beginSend() bulkItem {
 
 func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 	b.lockPublication()
-	q := s.bulk
+	q := b.ensureBulkQueueLocked(s)
 	q.waiting = append(q.waiting, bulkItem{queuedSend: queuedSend{dst, payload, time.Now()}})
 	q.bytes += len(payload)
 	q.counts.enqueued++
