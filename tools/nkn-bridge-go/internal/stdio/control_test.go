@@ -105,7 +105,7 @@ func TestControlSendDeadlineWithBothSignalsReady(t *testing.T) {
 				// It blocks after arming the timer and before deciding which signal won.
 				head := make(chan error)
 				q.worker.Add(1)
-				go b.drainControl(s, controlSend{destination: "hold", payload: []byte{1}}, head)
+				go b.drainControl(s, controlSend{destination: "hold", payload: []byte{1}}, time.Now().UnixMilli(), head)
 				decide := sync.OnceFunc(func() { requireOK(t, <-head) })
 				defer decide()
 				<-lane.entered
@@ -388,6 +388,87 @@ func checkControlSendDuration(t *testing.T, w record, avgMedian, p95Max int) {
 	}
 }
 
+func checkControlStartDelay(t *testing.T, w record, expected any) {
+	t.Helper()
+	for _, stat := range []string{"avg", "median", "p95", "max"} {
+		if got := w["queue_dequeue_to_control_send_started_"+stat+"_ms"]; got != expected {
+			t.Errorf("control dequeue-to-start %s: want %v, got %v", stat, expected, got)
+		}
+	}
+}
+
+func TestControlSummaryDequeueToSendStart(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{{"immediate", 0}, {"admissionGate", 50 * time.Millisecond}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out, diag bytes.Buffer
+				lane := &recordingLane{}
+				b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+					if id == "control" {
+						return lane
+					}
+					return &recordingLane{}
+				})
+				requireOK(t, b.connect(command{Identifier: "control"}))
+				defer b.closeSession()
+				out.Reset()
+				stop := b.startControlSummaryMonitor()
+				defer stop()
+				q := &b.current.control
+				payload := []byte{7, 11}
+				frame := sendFrameTo("loopback.fixture", payload)
+				frame[3] = 0
+				send := func() error { return b.readSend(bufio.NewReader(bytes.NewReader(frame))) }
+				if tc.delay > 0 {
+					q.admission = make(chan struct{}, 1)
+					q.admission <- struct{}{}
+					release := sync.OnceFunc(func() { <-q.admission })
+					defer release()
+					done := make(chan error, 1)
+					go func() { done <- send() }()
+					synctest.Wait()
+					time.Sleep(tc.delay)
+					synctest.Wait()
+					if !q.active || len(q.waiting) != 0 || b.controlWindow.inFlight != 1 || len(lane.sent) != 0 {
+						t.Fatal("expected dequeued head waiting at admission with no SDK call")
+					}
+					release()
+					requireOK(t, <-done)
+				} else {
+					requireOK(t, send())
+				}
+				check := func(after time.Duration, start, other, sent int64) {
+					t.Helper()
+					time.Sleep(after)
+					synctest.Wait()
+					var w record
+					requireOK(t, json.Unmarshal(out.Bytes(), &w))
+					out.Reset()
+					checkControlStartDelay(t, w, float64(start))
+					for _, stat := range []string{"avg", "median", "p95", "max"} {
+						if w["queue_enqueue_to_queue_dequeue_"+stat+"_ms"] != float64(other) {
+							t.Fatalf("gate time leaked into queue wait: %v", w)
+						}
+					}
+					checkControlSendDuration(t, w, int(other), int(other))
+					if w["event"] != "bridge_control_send_summary" || w["frames_sent"] != float64(sent) ||
+						w["payload_bytes_sent"] != float64(sent*int64(len(payload))) || w["send_failures"] != float64(0) {
+						t.Fatalf("unexpected control summary: %v", w)
+					}
+				}
+				check(2*time.Second-tc.delay, tc.delay.Milliseconds(), 0, 1)
+				check(2*time.Second, -1, -1, 0)
+				if !slices.Equal(lane.destinations, []string{"loopback.fixture"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], payload) || diag.Len() != 0 {
+					t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
+				}
+			})
+		})
+	}
+}
+
 func TestControlSummaryQueueWaitIsSampledAtDequeue(t *testing.T) {
 	testControlQueueWaitAndSendDuration(t, true)
 }
@@ -441,6 +522,11 @@ func testControlQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
 				t.Fatalf("want wait %d/%d/%d/%d ms, in-flight %d, %d sends totaling %d bytes: %v", avgMedian, avgMedian, p95Max, p95Max, inFlight, sent, sentBytes, w)
 			}
 			checkControlSendDuration(t, w, sendAvgMedian, sendP95Max)
+			start := float64(-1)
+			if avgMedian >= 0 { // Both sends entered on dequeue, including the follower that waited 100 ms.
+				start = 0
+			}
+			checkControlStartDelay(t, w, start)
 			summaries.Reset()
 		}
 		tick(100 * time.Millisecond)
@@ -745,6 +831,7 @@ func TestControlReconnectDropsDequeuedFollowerBeforeSDKEntry(t *testing.T) {
 		old := b.current
 		requireOK(t, b.enqueueControl(old, "hold", []byte{1}))
 		requireOK(t, b.enqueueControl(old, "queued", []byte{2}))
+		checkControlStartDelay(t, b.controlWindow.take(), int64(0)) // Isolate the admitted head.
 
 		// Hold the real admission boundary, settle the head, and let the worker pop its follower.
 		old.control.admission <- struct{}{}
@@ -753,7 +840,9 @@ func TestControlReconnectDropsDequeuedFollowerBeforeSDKEntry(t *testing.T) {
 		if !old.control.active || len(old.control.waiting) != 0 || !slices.Equal(lanes[0].destinations, []string{"hold"}) {
 			t.Fatal("the queued frame did not reach the gap between dequeue and SDK entry")
 		}
-		if r := b.controlWindow.take(); r["queue_depth"] != 0 || r["queued_bytes"] != int64(0) || r["in_flight"] != 1 {
+		r := b.controlWindow.take()
+		checkControlStartDelay(t, r, int64(-1))
+		if r["queue_depth"] != 0 || r["queued_bytes"] != int64(0) || r["in_flight"] != 1 {
 			t.Errorf("dequeued follower should be in flight, not waiting: %v", r)
 		}
 
@@ -772,7 +861,9 @@ func TestControlReconnectDropsDequeuedFollowerBeforeSDKEntry(t *testing.T) {
 		close(finishClose)
 		requireOK(t, <-reconnected)
 		defer b.closeSession()
-		if r := b.controlWindow.take(); r["in_flight"] != 0 {
+		r = b.controlWindow.take()
+		checkControlStartDelay(t, r, int64(-1))
+		if r["in_flight"] != 0 {
 			t.Errorf("retired follower leaked in-flight state into the replacement: %v", r)
 		}
 

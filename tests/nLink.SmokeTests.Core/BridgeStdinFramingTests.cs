@@ -229,6 +229,46 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
              w.GetProperty("send_p95_ms").GetInt32(), w.GetProperty("send_max_ms").GetInt32()));
     }
 
+    private static void AssertControlSendStartDelay(JsonElement w, int expected)
+    {
+        foreach (var stat in new[] { "avg", "median", "p95", "max" })
+            Assert.Equal(expected, w.GetProperty($"queue_dequeue_to_control_send_started_{stat}_ms").GetInt32());
+    }
+
+    [Fact]
+    public async Task NodeControlSummary_ImmediateSendHasZeroStartDelay()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_FIXTURE_TRACE_CONTROL_SENDS"] = "1";
+        await using var child = await FramingChild.StartAsync(info);
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        var control = frames.Where(f => f.Channel == NknBridgeChannel.Control);
+        var summaries = WithTextField(child.Output, "event", "bridge_control_send_summary");
+        byte[] payload = [7, 11];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", payload, NknBridgeChannel.Control));
+        await child.WaitAsync(() => control.Any(f => f.PrimaryText == "loopback.fixture"));
+        foreach (var (window, timing, sent) in new[] { (1, 0, 1), (2, -1, 0) })
+        {
+            await child.TickControlClockAsync(2000);
+            await child.WaitAsync(() => summaries.Count() >= window);
+            var w = Assert.Single(summaries.Skip(window - 1));
+            AssertControlSendStartDelay(w, timing);
+            AssertControlSendDuration(w, timing, timing);
+            foreach (var stat in new[] { "avg", "median", "p95", "max" })
+                Assert.Equal(timing, w.GetProperty($"queue_enqueue_to_queue_dequeue_{stat}_ms").GetInt32());
+            Assert.Equal((sent, sent * payload.Length, 0),
+                (w.GetProperty("frames_sent").GetInt32(), w.GetProperty("payload_bytes_sent").GetInt32(), w.GetProperty("send_failures").GetInt32()));
+        }
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("read-control-entries.fixture", [1], NknBridgeChannel.Media));
+        await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "read-control-entries.fixture"));
+        await child.ShutdownAsync();
+        var trace = Assert.Single(frames, f => f.PrimaryText == "read-control-entries.fixture");
+        Assert.Equal(new[] { "loopback.fixture" }, JsonSerializer.Deserialize<string[]>(trace.Payload));
+        Assert.Equal(payload, Assert.Single(control).Payload);
+        Assert.Empty(child.Errors);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -285,6 +325,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await child.TickControlClockAsync(2000);
         await child.WaitAsync(() => summaries.Count() >= 2);
         var next = Assert.Single(summaries.Skip(1));
+        AssertControlSendStartDelay(summaries.First(), 0); // Both sends entered the SDK in the first window.
+        AssertControlSendStartDelay(next, -1);
         if (holdAcrossTick)
             Check(next, -1, -1, 1900, 1900, 0, 1, follower.Length);
         else
