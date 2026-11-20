@@ -6,12 +6,38 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
+
+var decimalIntegerPrefix = regexp.MustCompile(`^[+-]?[0-9]+`)
+
+// Match normalizeBulkSendConcurrency: decimal parseInt, default if not finite, clamp to 1..8.
+func connectBulkSlots(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 {
+		return defaultFanoutSlots, nil
+	}
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return 0, err
+	}
+	text, err := selectorText(value)
+	if err != nil {
+		return 0, err
+	}
+	prefix := decimalIntegerPrefix.FindString(trimJSWhitespace(text))
+	n, err := strconv.ParseFloat(prefix, 64)
+	if err != nil {
+		return defaultFanoutSlots, nil
+	}
+	return int(max(1, min(n, maxBulkSlots))), nil
+}
 
 // Node dispatches String(cmd || command || type || ”).trim(), but echoes
 // only cmd || command || null. A truthy value that trims to empty still wins.

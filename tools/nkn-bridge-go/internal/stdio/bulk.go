@@ -143,7 +143,7 @@ func (q *bulkQueue) takeSendSummary() record {
 // Called under the publication lock, only for an explicit policy or a valid bulk frame.
 func (b *bridge) ensureBulkQueueLocked(s *session) *bulkQueue {
 	if s.bulk == nil {
-		s.bulk = &bulkQueue{concurrency: defaultFanoutSlots, stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
+		s.bulk = &bulkQueue{concurrency: s.connectBulkSlots, stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
 		s.bulk.workers.Add(2)
 		go b.sampleBulkAge(s)
 		go b.startBulkInOrder(s)

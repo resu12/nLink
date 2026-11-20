@@ -727,6 +727,59 @@ func TestDefaultBulkStartsOnFirstValidFrameAndUnusedReconnectStaysQuiet(t *testi
 	})
 }
 
+func TestConnectBulkConcurrencyKeepsUnusedReplacementQuiet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		b := newBridge(&out, bufferSink{io.Discard}, func(string) Lane { return &recordingLane{} })
+		defer b.closeSession()
+		_, err := b.dispatch([]byte(`{"cmd":"connect","identifier":"same","bulkSendConcurrency":2,"BulkSendConcurrency":8}`))
+		requireOK(t, err)
+		before := out.Len()
+		time.Sleep(2 * bulkSampleWindow)
+		synctest.Wait()
+		if b.current.bulk != nil || out.Len() != before {
+			t.Fatal("connect-time override started a queue or sampler before the first frame")
+		}
+		requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("first", []byte{1})))))
+		synctest.Wait()
+		if q := b.current.bulk; q == nil || q.concurrency != 2 || q.counts.fanout != 1 {
+			t.Fatalf("first bulk frame did not use the exact-key override: %+v", q)
+		}
+		time.Sleep(bulkSampleWindow)
+		synctest.Wait()
+		marker := []byte(`"event":"bridge_bulk_send_summary"`)
+		if bytes.Count(out.Bytes(), marker) != 1 {
+			t.Fatal("expected one sampled window before reconnect")
+		}
+		_, err = b.dispatch([]byte(`{"cmd":"connect","identifier":"same"}`))
+		requireOK(t, err)
+		before = out.Len()
+		time.Sleep(2 * bulkSampleWindow)
+		synctest.Wait()
+		if b.current.bulk != nil || b.current.connectBulkSlots != 4 || out.Len() != before || bytes.Count(out.Bytes(), marker) != 1 {
+			t.Fatal("plain reconnect inherited the override, flushed an empty window, or emitted while unused")
+		}
+	})
+}
+
+func TestConnectBulkConcurrencyNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"", 4}, {"null", 4}, {"0", 1}, {"9", 8}, {"2.9", 2}, {`"\uFEFF+3 slots"`, 3},
+		{`"1e2"`, 1}, {`"no slots"`, 4}, {`[7]`, 7}, {`1e400`, 4},
+	} {
+		got, err := connectBulkSlots(json.RawMessage(tc.raw))
+		if err != nil || got != tc.want {
+			t.Errorf("connect.bulkSendConcurrency %q: got %d, %v; want %d", tc.raw, got, err, tc.want)
+		}
+	}
+	if _, err := connectBulkSlots(json.RawMessage(`{"toString":null}`)); err == nil {
+		t.Error("uncoercible object silently selected a slot count")
+	}
+}
+
 func TestBulkClearWriteCannotHoldOldSenderOrStartReplacementOnFailure(t *testing.T) {
 	checkBulkRetirementWriteFailure(t, []byte(`"clearedSinceLast":1`))
 }

@@ -57,7 +57,8 @@ type session struct {
 	addresses         [3]string
 	readyEmitted      bool
 	media             mediaQueue
-	bulk              *bulkQueue // Only selected by an explicitly supported bulk policy.
+	connectBulkSlots  int        // Initial limit for this connection, not a request to start the queue.
+	bulk              *bulkQueue // Created on a valid binary bulk frame or an explicit policy command.
 }
 
 type bridge struct {
@@ -119,6 +120,7 @@ type command struct {
 	ID                           json.RawMessage `json:"-"`
 	Identifier, ConnectID, Topic string
 	Protocol                     json.RawMessage
+	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
 }
 
 type record = map[string]any
@@ -332,8 +334,12 @@ func (b *bridge) connect(c command) error {
 			return err
 		}
 	}
+	slots, err := connectBulkSlots(c.bulkSendConcurrency)
+	if err != nil {
+		return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": err.Error()})
+	}
 	base := trimJSWhitespace(c.Identifier)
-	s := &session{controlIdentifier: base}
+	s := &session{controlIdentifier: base, connectBulkSlots: slots}
 	for i, name := range channels {
 		id := base
 		if i != 0 {
@@ -350,7 +356,7 @@ func (b *bridge) connect(c command) error {
 	}
 	b.lockPublication()
 	b.current = s
-	err := b.emitLocked(ack(c))
+	err = b.emitLocked(ack(c))
 	b.unlockPublication()
 	if err != nil {
 		return err
@@ -477,6 +483,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	case "ping":
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
+		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
 		return false, b.connect(c)
 	case "setBulkSendPolicy":
 		var mode string

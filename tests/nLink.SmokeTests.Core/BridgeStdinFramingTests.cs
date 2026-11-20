@@ -1582,11 +1582,44 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         var info = TranscriptStart(implementation, receiveFixture: true);
         info.Environment.Remove("NLINK_NKN_BULK_SEND_MODE");
         await using var child = await FramingChild.StartAsync(info); // Plain connect; no policy command.
-        string[] keys = ["bulk-1", "bulk-2", "bulk-3", "bulk-4", "bulk"];
-        byte[][] payloads = [[1], [2, 0], [3, 10, 255], [4, 128, 0, 13], [5, 0, 255, 10, 13]];
+        await ExerciseHeldBulkFanoutAsync(child, 4);
+        await child.ShutdownAsync();
+        AssertBulkFanoutTotals(child.Output, 5, 15);
+        Assert.Equal(2 * 5, child.Transcript.Count(e => e.Frame is not null)); // One SDK entry and one echo per frame, including shutdown.
+        Assert.Empty(WithTextField(child.Output, "cmd", "setBulkSendPolicy"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkConnectConcurrency_TwoSlotsThenPlainReconnectUsesFour(string implementation)
+    {
+        var info = TranscriptStart(implementation, receiveFixture: true);
+        info.Environment.Remove("NLINK_NKN_BULK_SEND_MODE");
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","connectId":"limited","identifier":"framing-regression","bulkSendConcurrency":2}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ready"), "connectId", "limited").Any());
+        await ExerciseHeldBulkFanoutAsync(child, 2);
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","connectId":"plain","identifier":"framing-regression"}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ready"), "connectId", "plain").Any());
+        await ExerciseHeldBulkFanoutAsync(child, 4);
+        await child.ShutdownAsync();
+        AssertBulkFanoutTotals(child.Output, 8, 21);
+        Assert.Equal(2 * 8, child.Transcript.Count(e => e.Frame is not null));
+        Assert.Empty(WithTextField(child.Output, "cmd", "setBulkSendPolicy"));
+    }
+
+    private static async Task ExerciseHeldBulkFanoutAsync(FramingChild child, int slots)
+    {
+        int offset = child.Transcript.Count;
+        string[] keys = Enumerable.Range(1, slots).Select(i => $"bulk-{i}").Append("bulk").ToArray();
+        byte[][] allPayloads = [[1], [2, 0], [3, 10, 255], [4, 128, 0, 13], [5, 0, 255, 10, 13]];
+        var payloads = allPayloads[..keys.Length];
+        int heldBytes = payloads[..slots].Sum(p => p.Length);
+        IEnumerable<JsonElement> Records() => child.Transcript.Skip(offset).Where(e => e.Json.HasValue).Select(e => e.Json!.Value);
         Task Release(int i) => child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame($"release-{keys[i]}.fixture", [1], NknBridgeChannel.Control));
-        IEnumerable<JsonElement> States() => WithTextField(child.Output, "event", "bulk_queue_state");
-        IEnumerable<BridgeBinaryFrame> Frames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        IEnumerable<JsonElement> States() => WithTextField(Records(), "event", "bulk_queue_state");
+        IEnumerable<BridgeBinaryFrame> Frames() => child.Transcript.Skip(offset).Select(e => e.Frame).OfType<BridgeBinaryFrame>();
         bool QueueIs(int active, int bytes, int depth, int queuedBytes)
         {
             var state = States().LastOrDefault();
@@ -1609,31 +1642,39 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
 
         await child.WriteAsync(keys.SelectMany((k, i) =>
             BridgeBinaryProtocol.BuildSendFrame($"hold-{k}.fixture", payloads[i], NknBridgeChannel.Bulk)).ToArray());
-        await child.WaitAsync(() => QueueIs(4, 10, 1, 5) && Frames().Count() >= 4);
-        await child.WriteAsync(Ping("four-held"));
-        await child.WaitAsync(() => child.HasPong("four-held"));
-        CheckCalls(4);
+        await child.WaitAsync(() => QueueIs(slots, heldBytes, 1, payloads[^1].Length) && Frames().Count() >= slots);
+        string pingId = $"held-{slots}";
+        await child.WriteAsync(Ping(pingId));
+        await child.WaitAsync(() => child.HasPong(pingId));
+        CheckCalls(slots);
         await Release(1);
-        await child.WaitAsync(() => QueueIs(4, 13, 0, 0) && Frames().Count() >= 6);
-        CheckCalls(5, 1); // The other three original frames are still held.
+        await child.WaitAsync(() => QueueIs(slots, heldBytes - payloads[1].Length + payloads[^1].Length, 0, 0) && Frames().Count() >= keys.Length + 1);
+        CheckCalls(keys.Length, 1); // Only the second original frame was released.
 
-        foreach (int i in new[] { 0, 2, 3, 4 }) await Release(i);
-        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
-        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
-        await child.WaitAsync(() => QueueIs(0, 0, 0, 0) && Total("frames_sent") >= 5);
-        await child.ShutdownAsync();
-        CheckCalls(5, 0, 1, 2, 3, 4);
+        var indices = Enumerable.Range(0, keys.Length).ToArray();
+        foreach (int i in indices.Where(i => i != 1)) await Release(i);
+        var summaries = WithTextField(Records(), "event", "bridge_bulk_send_summary");
+        await child.WaitAsync(() => QueueIs(0, 0, 0, 0) && summaries.Sum(s => s.GetProperty("frames_sent").GetInt32()) >= keys.Length);
+        CheckCalls(keys.Length, indices);
         Assert.All(States(), s => {
-            Assert.Equal(4, s.GetProperty("configuredConcurrency").GetInt32());
-            Assert.Equal(4, s.GetProperty("effectiveConcurrency").GetInt32());
-            Assert.InRange(s.GetProperty("inFlight").GetInt32(), 0, 4);
+            Assert.Equal(slots, s.GetProperty("configuredConcurrency").GetInt32());
+            Assert.Equal(slots, s.GetProperty("effectiveConcurrency").GetInt32());
+            Assert.InRange(s.GetProperty("inFlight").GetInt32(), 0, slots);
         });
-        Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
-            Assert.Equal("fanout", s.GetProperty("send_mode").GetString()));
-        foreach (var field in new[] { "frames_enqueued", "frames_sent", "send_mode_fanout_frames" }) Assert.Equal(5, Total(field));
-        foreach (var field in new[] { "payload_bytes_enqueued", "payload_bytes_sent" }) Assert.Equal(15, Total(field));
+        Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s => {
+            Assert.Equal("fanout", s.GetProperty("send_mode").GetString());
+            Assert.Equal(slots, s.GetProperty("configured_concurrency").GetInt32());
+        });
+        AssertBulkFanoutTotals(Records(), keys.Length, heldBytes + payloads[^1].Length);
+    }
+
+    private static void AssertBulkFanoutTotals(IEnumerable<JsonElement> records, int frames, int bytes)
+    {
+        var summaries = WithTextField(records, "event", "bridge_bulk_send_summary");
+        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
+        foreach (var field in new[] { "frames_enqueued", "frames_sent", "send_mode_fanout_frames" }) Assert.Equal(frames, Total(field));
+        foreach (var field in new[] { "payload_bytes_enqueued", "payload_bytes_sent" }) Assert.Equal(bytes, Total(field));
         foreach (var field in new[] { "send_mode_fallback_frames", "send_failures" }) Assert.Equal(0, Total(field));
-        Assert.Empty(WithTextField(child.Output, "cmd", "setBulkSendPolicy"));
     }
 
     public static IEnumerable<object[]> BulkTwoCases() =>
