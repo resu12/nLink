@@ -504,7 +504,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 			return false, reject("Unsupported Go fixture bulk send policy.")
 		}
 		fanout := mode == "fanout" && (concurrency == 1 || concurrency == 2)
-		roundRobin := mode == "round_robin" && concurrency == roundRobinSlots
+		roundRobin := mode == "round_robin" && (concurrency == 4 || concurrency == 6)
 		selected := (mode == "single" || mode == "redundant2") && concurrency >= 1 && concurrency <= maxBulkSlots
 		if !fanout && !roundRobin && !selected {
 			return false, reject("Unsupported Go fixture bulk send policy.")

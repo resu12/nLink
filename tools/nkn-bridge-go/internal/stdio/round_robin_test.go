@@ -3,6 +3,7 @@ package stdio
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"slices"
 	"testing"
@@ -22,6 +23,7 @@ func TestUnsupportedBulkPoliciesLeaveFanoutIntact(t *testing.T) {
 		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"single","concurrency":9}`,
 		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"round_robin","concurrency":2}`,
 		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"round_robin","concurrency":4}`, // Lane lacks the selected-send API.
+		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"round_robin","concurrency":6}`,
 	} {
 		out.Reset()
 		_, err = b.dispatch([]byte(policy))
@@ -52,6 +54,16 @@ func (l *heldSubclients) BeginSendWithClient(id, dst string, p []byte, noReply b
 }
 
 func TestRoundRobinFourHeldSlotsAndPolicyCursorReset(t *testing.T) {
+	checkRoundRobinHeldSlots(t, []string{"", "\U00010000", "\ue000", ""})
+}
+
+func TestRoundRobinSixHeldSlotsRefillAfterOneCompletion(t *testing.T) {
+	checkRoundRobinHeldSlots(t, []string{"", "\U00010000", "\ue000", "", "\U00010000", "\ue000"})
+}
+
+func checkRoundRobinHeldSlots(t *testing.T, want []string) {
+	t.Helper()
+	slots := len(want)
 	synctest.Test(t, func(t *testing.T) {
 		// The supplementary character sorts before U+E000 by Node's UTF-16 ordering.
 		ids := []string{"\ue000", "", "\U00010000"}
@@ -65,24 +77,23 @@ func TestRoundRobinFourHeldSlotsAndPolicyCursorReset(t *testing.T) {
 		})
 		requireOK(t, b.connect(command{Identifier: "rr"}))
 		defer b.closeSession()
-		policy := []byte(`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":4}`)
+		policy := []byte(fmt.Sprintf(`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":%d}`, slots))
 		_, err := b.dispatch(policy)
 		requireOK(t, err)
-		for i := range 5 {
+		for i := range slots + 1 {
 			requireOK(t, b.enqueueBulk(b.current, "dst", []byte{byte(i)}))
 		}
 		synctest.Wait()
 		q := b.current.bulk
-		want := []string{"", "\U00010000", "\ue000", ""}
-		if !slices.Equal(lane.selected, want) || q.inFlight != 4 || len(q.waiting) != 1 || q.counts.roundRobin != 0 {
+		if !slices.Equal(lane.selected, want) || q.inFlight != slots || len(q.waiting) != 1 || q.counts.roundRobin != 0 {
 			t.Fatalf("before completion: selected=%q inFlight=%d queued=%d counts=%+v", lane.selected, q.inFlight, len(q.waiting), q.counts)
 		}
-		_, err = b.dispatch(policy) // Reset the cursor, not the queue or the four pending sends.
+		_, err = b.dispatch(policy) // Reset the cursor, not the queue or its pending sends.
 		requireOK(t, err)
 		lane.release <- struct{}{}
 		synctest.Wait()
-		if !slices.Equal(lane.selected, append(want, "")) || !slices.Equal(lane.ids, ids) || q.inFlight != 4 ||
-			len(q.waiting) != 0 || q.counts != (bulkSendCounts{enqueued: 5, roundRobin: 1, payloadBytesEnqueued: 5, payloadBytesSent: 1}) {
+		if !slices.Equal(lane.selected, append(want, "")) || !slices.Equal(lane.ids, ids) || q.inFlight != slots ||
+			len(q.waiting) != 0 || q.counts != (bulkSendCounts{enqueued: slots + 1, roundRobin: 1, payloadBytesEnqueued: int64(slots + 1), payloadBytesSent: 1}) {
 			t.Fatalf("after refill: selected=%q SDK ids=%q inFlight=%d queued=%d counts=%+v", lane.selected, lane.ids, q.inFlight, len(q.waiting), q.counts)
 		}
 	})

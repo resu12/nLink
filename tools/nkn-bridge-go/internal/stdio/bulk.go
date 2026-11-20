@@ -13,7 +13,6 @@ import (
 
 const (
 	defaultFanoutSlots = 4
-	roundRobinSlots    = 4
 	maxBulkSlots       = 8
 	bulkSampleWindow   = 2 * time.Second
 	firstBulkBackoff   = 100 * time.Millisecond
