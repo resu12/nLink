@@ -771,6 +771,10 @@ func TestConnectRoundRobinModeIsCapturedWithoutStartingSampler(t *testing.T) {
 	checkConnectModeIsCapturedWithoutStartingSampler(t, "round_robin", " ROUND-ROBIN ")
 }
 
+func TestConnectRedundant2ModeIsCapturedWithoutStartingSampler(t *testing.T) {
+	checkConnectModeIsCapturedWithoutStartingSampler(t, "redundant2", " DUAL-ROUND-ROBIN ")
+}
+
 func checkConnectModeIsCapturedWithoutStartingSampler(t *testing.T, mode, alias string) {
 	t.Helper()
 	const env = "NLINK_NKN_BULK_SEND_MODE"

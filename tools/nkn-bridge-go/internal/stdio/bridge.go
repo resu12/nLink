@@ -357,11 +357,14 @@ func (b *bridge) connect(c command) error {
 		s.lanes[i] = b.newLane(id)
 	}
 	sender, _ := s.lanes[2].(bulkSubclientSender)
-	switch jsLowerForASCIIKeywords(trimJSWhitespace(os.Getenv("NLINK_NKN_BULK_SEND_MODE"))) {
-	case "single", "single_client", "single-client", "singleclient":
+	mode := jsLowerForASCIIKeywords(trimJSWhitespace(os.Getenv("NLINK_NKN_BULK_SEND_MODE")))
+	switch strings.ReplaceAll(mode, "-", "_") {
+	case "single", "single_client", "singleclient":
 		s.connectBulkSelection = &bulkSelection{mode: "single", sender: sender}
-	case "round_robin", "round-robin", "roundrobin":
+	case "round_robin", "roundrobin":
 		s.connectBulkSelection = &bulkSelection{mode: "round_robin", sender: sender}
+	case "redundant2", "redundant_2", "dual", "dual_round_robin":
+		s.connectBulkSelection = &bulkSelection{mode: "redundant2", sender: sender}
 	}
 	b.lockPublication()
 	b.current = s

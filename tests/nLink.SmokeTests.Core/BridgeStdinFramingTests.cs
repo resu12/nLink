@@ -450,22 +450,74 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
 
     [Theory]
     [MemberData(nameof(TranscriptChildren))]
-    public async Task BulkRedundant2_RotatesPairsSharesMessageIdAndCountsEachFrameOnce(string implementation)
+    public Task BulkRedundant2_RotatesPairsSharesMessageIdAndCountsEachFrameOnce(string implementation) =>
+        ExerciseRedundantPairsAsync(implementation, fromEnvironment: false);
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public Task BulkRedundant2_EnvironmentRotatesPairsAndResetsBeforeWrap(string implementation) =>
+        ExerciseRedundantPairsAsync(implementation, fromEnvironment: true);
+
+    private static async Task ExerciseRedundantPairsAsync(string implementation, bool fromEnvironment)
     {
-        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
-        await ConnectRoundRobinFixtureAsync(child);
-        await SetBulkModeAsync(child, "redundant2", 1);
+        var info = TranscriptStart(implementation, receiveFixture: true);
+        if (fromEnvironment) info.Environment["NLINK_NKN_BULK_SEND_MODE"] = "redundant2";
+        else info.Environment.Remove("NLINK_NKN_BULK_SEND_MODE");
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        async Task Connect(string id)
+        {
+            await child.WriteAsync(Encoding.UTF8.GetBytes(
+                $$"""{"cmd":"connect","connectId":"{{id}}","identifier":"round-robin-fixture","bulkSendConcurrency":1}""" + "\n"));
+            await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ready"), "connectId", id).Any());
+        }
+        if (fromEnvironment) await Connect("first");
+        else
+        {
+            await ConnectRoundRobinFixtureAsync(child);
+            await SetBulkModeAsync(child, "redundant2", 1);
+        }
 
         (string Dst, string First, string Second, bool Fanout)[] cases = [
             ("rr-reject-original.fixture", "", "sub-10", false), // First rejects, second succeeds.
-            ("pair-healthy.fixture", "sub-10", "sub-2", false),
-            ("rr-reject-all.fixture", "sub-2", "", true),
+            ("loopback.fixture", "sub-10", "sub-2", false), // A stray fanout here would emit an extra echo.
+            ("rr-reject-all.fixture", fromEnvironment ? "" : "sub-2", fromEnvironment ? "sub-10" : "", true),
         ];
         var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
         int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
+        void AssertCounts(int frames, int fanouts)
+        {
+            Assert.Equal(frames, Total("frames_enqueued"));
+            Assert.Equal(frames, Total("frames_sent"));
+            Assert.Equal(frames * 3, Total("payload_bytes_enqueued"));
+            Assert.Equal(frames * 3, Total("payload_bytes_sent"));
+            Assert.Equal(frames - fanouts, Total("send_mode_redundant2_frames"));
+            Assert.Equal(fanouts, Total("send_mode_fallback_frames"));
+            Assert.Equal(fanouts, Total("send_mode_fanout_frames"));
+            Assert.Equal(0, Total("send_mode_single_frames"));
+            Assert.Equal(0, Total("send_mode_round_robin_frames"));
+            Assert.Equal(0, Total("send_failures"));
+        }
         var seen = new HashSet<string>();
         for (int i = 0; i < cases.Length; i++)
         {
+            if (fromEnvironment && i == 2)
+            {
+                // The retired cursor points at (sub-2, original), not the opening pair.
+                await Connect("replacement");
+                var idleRecords = child.Output.SkipWhile(r => !r.TryGetProperty("event", out var ev) || !ev.ValueEquals("ready") ||
+                    !r.TryGetProperty("connectId", out var id) || !id.ValueEquals("replacement")).Skip(1);
+                var idleSummaries = WithTextField(idleRecords, "event", "bridge_bulk_send_summary");
+                if (implementation == "node") await child.WaitAsync(() => idleSummaries.Any()); // Node's process-wide clock still ticks.
+                await child.WriteAsync(Ping("idle"));
+                await child.WaitAsync(() => child.HasPong("idle"));
+                if (implementation == "go-fixture")
+                {
+                    Assert.Empty(idleSummaries); // A Go virtual-clock test also covers two full idle windows.
+                    Assert.Empty(WithTextField(idleRecords, "event", "bulk_queue_state"));
+                }
+                AssertCounts(2, 0);
+                Assert.Equal(4, child.Transcript.Count(e => e.Frame is not null));
+            }
             var (dst, first, second, fanout) = cases[i];
             byte[] payload = [(byte)i, 0, 255];
             int offset = child.Transcript.Count;
@@ -477,20 +529,19 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(id, AssertBulkSdkCall(calls[1], second, dst, payload, withMessageId: true));
             Assert.True(seen.Add(Convert.ToHexString(id)), "A new frame reused a previous pair's message ID.");
             if (fanout) AssertBulkSdkCall(calls[2], null, dst, payload);
-            Assert.Equal(i + 1, Total("frames_enqueued"));
-            Assert.Equal(i + 1, Total("frames_sent"));
-            Assert.Equal((i + 1) * payload.Length, Total("payload_bytes_sent"));
-            Assert.Equal(Math.Min(i + 1, 2), Total("send_mode_redundant2_frames"));
-            Assert.Equal(fanout ? 1 : 0, Total("send_mode_fallback_frames"));
-            Assert.Equal(fanout ? 1 : 0, Total("send_mode_fanout_frames"));
-            Assert.Equal(0, Total("send_mode_single_frames"));
-            Assert.Equal(0, Total("send_mode_round_robin_frames"));
-            Assert.Equal(0, Total("send_failures"));
+            AssertCounts(i + 1, fanout ? 1 : 0);
             AssertBulkQueueDrained(child);
+            Assert.Equal(1, WithTextField(child.Output, "event", "bulk_queue_state").Last().GetProperty("effectiveConcurrency").GetInt32());
         }
-        Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
-            Assert.Equal("redundant2", s.GetProperty("send_mode").GetString()));
         await child.ShutdownAsync();
+        AssertCounts(3, 1);
+        Assert.Equal(7, child.Transcript.Count(e => e.Frame is not null)); // Six selected calls, one ordinary fanout.
+        Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
+        {
+            Assert.Equal("redundant2", s.GetProperty("send_mode").GetString());
+            Assert.Equal(1, s.GetProperty("configured_concurrency").GetInt32());
+        });
+        if (fromEnvironment) Assert.Empty(WithTextField(child.Output, "cmd", "setBulkSendPolicy"));
     }
 
     public static IEnumerable<object[]> BulkRejectionCases() =>

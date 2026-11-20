@@ -89,6 +89,15 @@ func TestRoundRobinFourHeldSlotsAndPolicyCursorReset(t *testing.T) {
 }
 
 func TestRedundant2WaitsForBothResultsAndUsesOneSlot(t *testing.T) {
+	checkRedundant2WaitsForBothResults(t, false)
+}
+
+func TestConnectRedundant2WaitsForBothResultsAndUsesOneSlot(t *testing.T) {
+	checkRedundant2WaitsForBothResults(t, true)
+}
+
+func checkRedundant2WaitsForBothResults(t *testing.T, fromEnvironment bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		lane := &heldSubclients{ids: []string{"c", "a", "b"}, release: make(chan struct{}, 1)}
 		lane.onClose = func() { close(lane.release) }
@@ -98,10 +107,17 @@ func TestRedundant2WaitsForBothResultsAndUsesOneSlot(t *testing.T) {
 			}
 			return &recordingLane{}
 		})
-		requireOK(t, b.connect(command{Identifier: "pair"}))
 		defer b.closeSession()
-		_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"redundant2","concurrency":1}`))
-		requireOK(t, err)
+		if fromEnvironment {
+			t.Setenv("NLINK_NKN_BULK_SEND_MODE", "redundant2")
+			_, err := b.dispatch([]byte(`{"cmd":"connect","identifier":"pair","bulkSendConcurrency":1}`))
+			requireOK(t, err)
+		} else {
+			t.Setenv("NLINK_NKN_BULK_SEND_MODE", "")
+			requireOK(t, b.connect(command{Identifier: "pair"}))
+			_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"redundant2","concurrency":1}`))
+			requireOK(t, err)
+		}
 		requireOK(t, b.enqueueBulk(b.current, "pair", []byte{1, 2}))
 		requireOK(t, b.enqueueBulk(b.current, "follower", []byte{3}))
 		q := b.current.bulk
