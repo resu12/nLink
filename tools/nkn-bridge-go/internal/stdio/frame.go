@@ -84,13 +84,5 @@ func (b *bridge) readSend(r *bufio.Reader) error {
 	if h[3] == 2 {
 		return b.enqueueBulk(b.current, destination, body[offset:])
 	}
-	err := awaitSend(b.current.lanes[h[3]].BeginSend(destination, body[offset:]))
-	if outputErr := b.out.failure(); outputErr != nil {
-		return outputErr
-	}
-	if err != nil {
-		// A rejected binary send is diagnostic, not delivery or a session disconnect.
-		return b.diagnostic("Binary frame failed: send rejected.\n")
-	}
-	return nil
+	return b.enqueueControl(b.current, destination, body[offset:])
 }

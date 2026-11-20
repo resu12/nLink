@@ -37,7 +37,7 @@ func newFixtureLanes() func(string) stdio.Lane {
 		case 0:
 			control = l
 			gates = make(map[string]chan func() error)
-			for _, key := range []string{"media", "bulk", "bulk-1", "bulk-2", "bulk-3", "bulk-4"} {
+			for _, key := range []string{"control", "media", "bulk", "bulk-1", "bulk-2", "bulk-3", "bulk-4"} {
 				gates[key] = make(chan func() error, 1)
 			}
 		case 1:
@@ -281,6 +281,9 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 	switch {
 	case fixture && action == "hold" && gate != nil:
 		lane, _, _ := strings.Cut(key, "-")
+		if lane == "control" {
+			lane = "" // The unsuffixed fixture lane is control.
+		}
 		if lane != l.heldLane {
 			return nil, errors.New("wrong fixture lane")
 		}
@@ -331,7 +334,11 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 			}
 		}, nil
 	case fixture && action == "release" && gate != nil:
-		if l.heldLane != "" {
+		releaser := ""
+		if key == "control" {
+			releaser = "media" // Independent of the control FIFO under test.
+		}
+		if l.heldLane != releaser {
 			return nil, errors.New("wrong fixture lane")
 		}
 		select {

@@ -27,10 +27,12 @@ exports.MultiClient = class extends EventEmitter {
     this.addr = identifier + '.fixture';
     if (identifier === 'no-unsubscribe-fixture') this.unsubscribe = undefined;
     if (nextLane === 0) {
-      this.releaseGates = nextGates = { media: new Map(), bulk: new Map() };
+      this.releaseGates = nextGates = { control: new Map(), media: new Map(), bulk: new Map() };
+      this.holdGate = nextGates.control;
     } else {
       this.lane = nextLane === 1 ? 'media' : 'bulk';
       this.holdGate = nextGates[this.lane];
+      if (this.lane === 'media') this.controlGate = nextGates.control;
       if (nextLane === 2) nextGates = undefined;
     }
     nextLane = (nextLane + 1) % 3;
@@ -104,7 +106,7 @@ exports.MultiClient = class extends EventEmitter {
     }
     // A key identifies a synthetic send, not a scheduler slot. All four named
     // bulk sends can enter the SDK; the real bridge decides which ones may start.
-    const gateCommand = /^(hold|release)-(media|bulk(?:-[1-4])?)\.fixture$/.exec(destination);
+    const gateCommand = /^(hold|release)-(control|media|bulk(?:-[1-4])?)\.fixture$/.exec(destination);
     const rejectKey = /^not-ready-(bulk-[12])\.fixture$/.exec(destination)?.[1];
     if (this.releaseGates && rejectKey) {
       const held = this.releaseGates.bulk.get(rejectKey);
@@ -119,9 +121,9 @@ exports.MultiClient = class extends EventEmitter {
       return;
     }
     const key = destination === 'release-bulk-fanout.fixture' ? 'bulk-fanout' : gateCommand?.[2];
-    const lane = key === 'media' ? 'media' : 'bulk';
+    const lane = key === 'control' || key === 'media' ? key : 'bulk';
     if (gateCommand?.[1] === 'hold') {
-      if (this.lane !== lane || this.holdGate.has(key)) throw new Error('lane gate unavailable');
+      if ((this.lane ?? 'control') !== lane || this.holdGate.has(key)) throw new Error('lane gate unavailable');
       return new Promise((resolve, reject) => {
         this.holdGate.set(key, {
           release: () => { this.receive({ src: destination, data }); resolve(); },
@@ -131,7 +133,7 @@ exports.MultiClient = class extends EventEmitter {
       });
     }
     if (gateCommand?.[1] === 'release' || key === 'bulk-fanout') {
-      const gate = this.releaseGates?.[lane];
+      const gate = lane === 'control' ? this.controlGate : this.releaseGates?.[lane];
       const held = gate?.get(key);
       if (!held) throw new Error(`${lane} gate not occupied`);
       gate.delete(key);

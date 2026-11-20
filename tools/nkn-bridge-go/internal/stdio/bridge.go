@@ -57,6 +57,7 @@ type session struct {
 	controlIdentifier    string
 	addresses            [3]string
 	readyEmitted         bool
+	control              controlQueue
 	media                mediaQueue
 	connectBulkSlots     int // Initial limit for this connection, not a request to start the queue.
 	connectBulkSelection *bulkSelection
@@ -278,9 +279,17 @@ func (b *bridge) finishLosses() {
 }
 
 func (b *bridge) closeSession() error {
-	b.lockPublication()
 	s := b.current
-	b.current = nil // Invalidate before Close: a retiring lane can still call back.
+	if s != nil && (!s.control.retireAdmissions() || s.control.completing.Load()) {
+		// A stuck entry or its returned wait can own publication until Close.
+		// Interrupt outside publication; do not grant the replacement ownership yet.
+		s.control.interrupting.Store(true)
+		s.lanes[0].Close()
+		s.control.admission <- struct{}{}
+		<-s.control.admission
+	}
+	b.lockPublication()
+	b.current = nil // Invalidate remaining lanes before Close: they can still call back.
 	var retirement, bulkRetirement record
 	if s != nil && s.bulk != nil {
 		q := s.bulk
@@ -300,9 +309,13 @@ func (b *bridge) closeSession() error {
 	}
 	b.unlockPublication()
 	if s != nil {
-		for _, lane := range s.lanes {
-			lane.Close()
+		for i, lane := range s.lanes {
+			if i != 0 || !s.control.interrupting.Load() {
+				lane.Close()
+			}
 		}
+		s.control.worker.Wait()
+		s.control.waiting = nil // Retired: the command loop and the joined worker can no longer enqueue.
 		s.media.worker.Wait()
 		if s.bulk != nil {
 			s.bulk.workers.Wait()
@@ -325,6 +338,20 @@ func (b *bridge) closeSession() error {
 		}
 	}
 	return nil
+}
+
+// A forced Close may call back inline while the SDK entry it is interrupting
+// still owns publication. Those callbacks must not wait for that entry.
+func (b *bridge) lockSessionPublication(s *session) bool {
+	if s.control.interrupting.Load() {
+		return false
+	}
+	b.lockPublication()
+	if b.current != s || s.control.interrupting.Load() {
+		b.unlockPublication()
+		return false
+	}
+	return true
 }
 
 func (b *bridge) connect(c command) error {
@@ -376,11 +403,10 @@ func (b *bridge) connect(c command) error {
 	}
 	for i, lane := range s.lanes {
 		err := lane.Start(func(address string) error {
-			b.lockPublication()
-			defer b.unlockPublication()
-			if b.current != s || address == "" {
+			if address == "" || !b.lockSessionPublication(s) {
 				return nil
 			}
+			defer b.unlockPublication()
 			s.addresses[i] = address
 			if s.readyEmitted {
 				return nil
@@ -408,19 +434,17 @@ func (b *bridge) connect(c command) error {
 			if i == 1 && topic == "" {
 				observed = time.Now().UnixMilli() // Callback arrival, not time spent waiting for stdout.
 			}
-			b.lockPublication()
-			defer b.unlockPublication()
-			if b.current != s {
+			if !b.lockSessionPublication(s) {
 				return false, nil
 			}
+			defer b.unlockPublication()
 			err := writeMessage(&b.out, byte(i), source, topic, data, observed)
 			return err == nil, err
 		}, func(closed bool) error {
-			b.lockPublication()
-			defer b.unlockPublication()
-			if b.current != s {
+			if !b.lockSessionPublication(s) {
 				return nil
 			}
+			defer b.unlockPublication()
 			s.addresses[i] = ""
 			reason := "Disconnected"
 			if closed {

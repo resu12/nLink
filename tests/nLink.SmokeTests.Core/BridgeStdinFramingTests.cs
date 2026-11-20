@@ -34,6 +34,35 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
 
     [Theory]
     [MemberData(nameof(TranscriptChildren))]
+    public async Task BinaryControl_HeldFirstSendKeepsPingResponsiveAndSecondSendInOrder(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        byte[] first = [0, 13, 255], second = [10, 128];
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("hold-control.fixture", first, NknBridgeChannel.Control));
+        await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "entered-control.fixture"));
+        byte[] queuedAndPing = [
+            .. BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", second, NknBridgeChannel.Control),
+            .. Ping("control-held") ];
+        await child.WriteAsync(queuedAndPing);
+        await child.WaitAsync(() => child.HasPong("control-held"));
+        Assert.Equal("entered-control.fixture", Assert.Single(frames).PrimaryText);
+
+        // Release from the independent media lane; a third binary control send would be queued too.
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-control.fixture", [1], NknBridgeChannel.Media));
+        await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "loopback.fixture"));
+        await child.ShutdownAsync();
+        Assert.All(frames, f => Assert.Equal(NknBridgeChannel.Control, f.Channel));
+        Assert.Equal(new[] { "entered-control.fixture", "hold-control.fixture", "loopback.fixture" }, frames.Select(f => f.PrimaryText));
+        Assert.Equal(first, frames.ElementAt(0).Payload);
+        Assert.Equal(first, frames.ElementAt(1).Payload);
+        Assert.Equal(second, frames.ElementAt(2).Payload);
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
     public async Task ReferenceTranscript_ReportsHandshakeErrorsAndDeliversSdkBytesBetweenCommands(string implementation)
     {
         await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
