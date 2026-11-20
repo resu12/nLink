@@ -113,7 +113,8 @@ func (o *protocolOutput) Write(p []byte) (int, error) {
 }
 
 func newBridge(out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) *bridge {
-	return &bridge{publication: make(chan struct{}, 1), out: protocolOutput{writer: out, failed: make(chan struct{})}, diagnostics: diagnostics, newLane: newLane}
+	return &bridge{publication: make(chan struct{}, 1), out: protocolOutput{writer: out, failed: make(chan struct{})}, diagnostics: diagnostics, newLane: newLane,
+		controlWindow: controlSendWindow{ingressNow: time.Now}}
 }
 
 func (b *bridge) lockPublication()   { b.publication <- struct{}{} }

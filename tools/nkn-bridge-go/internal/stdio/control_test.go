@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -293,6 +294,62 @@ func TestControlSummarySeparatesWaitingBytesFromInFlightSend(t *testing.T) {
 	})
 }
 
+func TestControlFollowerIngressAndQueueWaitShareEnqueueTimestamp(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "5000")
+	synctest.Test(t, func(t *testing.T) {
+		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(lane.stopped) })
+		lane.onClose = release
+		b := newBridge(io.Discard, bufferSink{io.Discard}, func(id string) Lane {
+			if id == "control" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "control"}))
+		defer b.closeSession()
+		defer release()
+		send := func(dst string, p byte) {
+			frame := sendFrameTo(dst, []byte{p})
+			frame[3] = 0
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
+		}
+		send("hold", 1)
+		<-lane.entered
+		b.controlWindow.take() // Exclude the head's ingress and dequeue samples.
+
+		var clockReads int
+		b.controlWindow.ingressNow = func() time.Time {
+			stamp := time.Now()
+			clockReads++
+			switch clockReads {
+			case 1:
+				time.Sleep(30 * time.Millisecond) // Between frame observation and enqueue.
+			case 2:
+				time.Sleep(17 * time.Millisecond) // After sampling enqueue, before storing the follower.
+			}
+			return stamp
+		}
+		observedAt := time.Now()
+		send("follower", 2)
+		time.Sleep(53 * time.Millisecond)
+		release()
+		synctest.Wait()
+		elapsed := time.Since(observedAt).Milliseconds()
+		if elapsed != 100 || clockReads != 2 || !slices.Equal(lane.destinations, []string{"hold", "follower"}) {
+			t.Fatalf("unexpected fixture timeline: elapsed %d ms, clock reads %d, SDK entries %v", elapsed, clockReads, lane.destinations)
+		}
+		w := b.controlWindow.take()
+		for _, stat := range []string{"avg", "median", "p95", "max"} {
+			ingress, okIngress := w["binary_send_frame_observed_to_queue_enqueue_"+stat+"_ms"].(int64)
+			wait, okWait := w["queue_enqueue_to_queue_dequeue_"+stat+"_ms"].(int64)
+			if !okIngress || !okWait || ingress != 30 || wait != 70 || ingress+wait != elapsed {
+				t.Errorf("%s: ingress %d + queue wait %d = %d ms; want 30 + 70 = %d ms", stat, ingress, wait, ingress+wait, elapsed)
+			}
+		}
+	})
+}
+
 func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing.T) {
 	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "5000")
 	synctest.Test(t, func(t *testing.T) {
@@ -326,7 +383,7 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
 		}
 		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
-		check := func(ageMs, depth, sent int) {
+		check := func(ageMs, depth, sent, ingressMs int) {
 			t.Helper()
 			var r record
 			requireOK(t, json.Unmarshal(out.Bytes(), &r))
@@ -335,6 +392,7 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 				r["frames_sent"] != float64(sent) || r["send_failures"] != float64(0) {
 				t.Fatalf("want age %d ms, depth %d, sent %d; got %v", ageMs, depth, sent, r)
 			}
+			checkControlIngress(t, r, int64(ingressMs))
 			out.Reset()
 		}
 		release := func(i, end int) {
@@ -352,13 +410,13 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 		}
 		send(0)
 		tick(2 * time.Second)
-		check(0, 0, 0)
+		check(0, 0, 0, 0)
 		tick(500 * time.Millisecond)
 		send(1)
 		tick(time.Second)
 		send(2)
 		tick(500 * time.Millisecond)
-		check(1500, 2, 0)
+		check(1500, 2, 0, 0)
 		if !slices.Equal(lane.destinations, names[:1]) {
 			t.Fatalf("unexpected SDK entries before handoff: %v", lane.destinations)
 		}
@@ -367,10 +425,10 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 			t.Fatalf("first follower not held at handoff: %v", lane.destinations)
 		}
 		tick(2 * time.Second)
-		check(2500, 1, 1)
+		check(2500, 1, 1, -1)
 		release(1, 3)
 		tick(2 * time.Second)
-		check(0, 0, 2)
+		check(0, 0, 2, -1)
 		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
 			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
 		}
@@ -397,11 +455,20 @@ func checkControlStartDelay(t *testing.T, w record, expected any) {
 	}
 }
 
-func TestControlSummaryDequeueToSendStart(t *testing.T) {
+func checkControlIngress(t *testing.T, w record, expected int64) {
+	t.Helper()
+	for _, stat := range []string{"avg", "median", "p95", "max"} {
+		if got := w["binary_send_frame_observed_to_queue_enqueue_"+stat+"_ms"]; got != float64(expected) {
+			t.Errorf("control frame-to-enqueue %s: want %d, got %v", stat, expected, got)
+		}
+	}
+}
+
+func TestControlSummaryFrameIngressAndDequeueToSendStart(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		delay time.Duration
-	}{{"immediate", 0}, {"admissionGate", 50 * time.Millisecond}} {
+		name                           string
+		queueLockDelay, admissionDelay time.Duration
+	}{{"immediate", 0, 0}, {"queueLock", 50 * time.Millisecond, 0}, {"admissionGate", 0, 50 * time.Millisecond}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var out, diag bytes.Buffer
@@ -421,32 +488,84 @@ func TestControlSummaryDequeueToSendStart(t *testing.T) {
 				payload := []byte{7, 11}
 				frame := sendFrameTo("loopback.fixture", payload)
 				frame[3] = 0
-				send := func() error { return b.readSend(bufio.NewReader(bytes.NewReader(frame))) }
-				if tc.delay > 0 {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				observed := make(chan struct{})
+				var lockDelay atomic.Int64
+				var clockReads int
+				var atEnqueueUnderLock bool
+				b.controlWindow.ingressNow = func() time.Time {
+					stamp := time.Now().Add(time.Duration(lockDelay.Load()))
+					clockReads++
+					if clockReads == 1 {
+						close(observed)
+					} else if clockReads == 2 {
+						atEnqueueUnderLock = !q.mu.TryLock()
+						if !atEnqueueUnderLock {
+							q.mu.Unlock()
+						}
+					}
+					return stamp
+				}
+				done := make(chan error, 1)
+				go func() {
+					defer reader.Close()
+					done <- b.readSend(bufio.NewReader(reader))
+				}()
+				_, err := writer.Write(frame[:len(frame)-1])
+				requireOK(t, err)
+				synctest.Wait()
+				const assemblyDelay = 25 * time.Millisecond
+				time.Sleep(assemblyDelay)
+				select {
+				case <-observed:
+					t.Fatal("observed an incomplete frame")
+				default:
+				}
+				if tc.queueLockDelay > 0 {
+					q.mu.Lock()
+				}
+				var release func()
+				if tc.admissionDelay > 0 {
 					q.admission = make(chan struct{}, 1)
 					q.admission <- struct{}{}
-					release := sync.OnceFunc(func() { <-q.admission })
+					release = sync.OnceFunc(func() { <-q.admission })
 					defer release()
-					done := make(chan error, 1)
-					go func() { done <- send() }()
+				}
+				_, err = writer.Write(frame[len(frame)-1:])
+				if tc.queueLockDelay > 0 {
+					if err == nil {
+						<-observed // The full frame has been validated; enqueue cannot take the real FIFO lock.
+						if q.active || len(q.waiting) != 0 || len(lane.sent) != 0 {
+							t.Error("frame bypassed the held queue lock")
+						}
+						// A sync.Mutex wait cannot advance synctest time. Advance only the diagnostic clock while holding it.
+						lockDelay.Store(int64(tc.queueLockDelay))
+					}
+					q.mu.Unlock()
+				}
+				requireOK(t, err)
+				if tc.admissionDelay > 0 {
 					synctest.Wait()
-					time.Sleep(tc.delay)
+					time.Sleep(tc.admissionDelay)
 					synctest.Wait()
 					if !q.active || len(q.waiting) != 0 || b.controlWindow.inFlight != 1 || len(lane.sent) != 0 {
 						t.Fatal("expected dequeued head waiting at admission with no SDK call")
 					}
 					release()
-					requireOK(t, <-done)
-				} else {
-					requireOK(t, send())
 				}
-				check := func(after time.Duration, start, other, sent int64) {
+				requireOK(t, <-done)
+				if clockReads != 2 || !atEnqueueUnderLock {
+					t.Fatalf("want one observed/enqueued timestamp pair ending inside the queue lock; reads=%d locked=%t", clockReads, atEnqueueUnderLock)
+				}
+				check := func(after time.Duration, ingress, start, other, sent int64) {
 					t.Helper()
 					time.Sleep(after)
 					synctest.Wait()
 					var w record
 					requireOK(t, json.Unmarshal(out.Bytes(), &w))
 					out.Reset()
+					checkControlIngress(t, w, ingress)
 					checkControlStartDelay(t, w, float64(start))
 					for _, stat := range []string{"avg", "median", "p95", "max"} {
 						if w["queue_enqueue_to_queue_dequeue_"+stat+"_ms"] != float64(other) {
@@ -459,8 +578,8 @@ func TestControlSummaryDequeueToSendStart(t *testing.T) {
 						t.Fatalf("unexpected control summary: %v", w)
 					}
 				}
-				check(2*time.Second-tc.delay, tc.delay.Milliseconds(), 0, 1)
-				check(2*time.Second, -1, -1, 0)
+				check(2*time.Second-assemblyDelay-tc.admissionDelay, tc.queueLockDelay.Milliseconds(), tc.admissionDelay.Milliseconds(), 0, 1)
+				check(2*time.Second, -1, -1, -1, 0)
 				if !slices.Equal(lane.destinations, []string{"loopback.fixture"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], payload) || diag.Len() != 0 {
 					t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
 				}

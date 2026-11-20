@@ -181,6 +181,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             var records = summaries.ToArray();
             Assert.Equal(number, records.Length);
             var r = records[^1];
+            AssertControlFrameToEnqueue(r, number <= 2 ? 0 : -1); // Head, then followers enqueue; neither later handoff is a new frame.
             Assert.Equal((age, depth, sent, 0, 2000),
                 (r.GetProperty("oldest_queued_age_ms").GetInt32(), r.GetProperty("queue_depth").GetInt32(),
                  r.GetProperty("frames_sent").GetInt32(), r.GetProperty("send_failures").GetInt32(),
@@ -235,6 +236,12 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(expected, w.GetProperty($"queue_dequeue_to_control_send_started_{stat}_ms").GetInt32());
     }
 
+    private static void AssertControlFrameToEnqueue(JsonElement w, int expected)
+    {
+        foreach (var stat in new[] { "avg", "median", "p95", "max" })
+            Assert.Equal(expected, w.GetProperty($"binary_send_frame_observed_to_queue_enqueue_{stat}_ms").GetInt32());
+    }
+
     [Fact]
     public async Task NodeControlSummary_ImmediateSendHasZeroStartDelay()
     {
@@ -253,6 +260,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             await child.TickControlClockAsync(2000);
             await child.WaitAsync(() => summaries.Count() >= window);
             var w = Assert.Single(summaries.Skip(window - 1));
+            AssertControlFrameToEnqueue(w, timing);
             AssertControlSendStartDelay(w, timing);
             AssertControlSendDuration(w, timing, timing);
             foreach (var stat in new[] { "avg", "median", "p95", "max" })

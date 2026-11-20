@@ -20,11 +20,12 @@ const controlSampleWindow = 2 * time.Second
 
 // Node samples control sends per bridge process, not per connection.
 type controlSendWindow struct {
-	mu                                        sync.Mutex
-	frames, bytes, failures, clears           int64
-	depth, inFlight                           int
-	queuedBytes, oldestQueuedAtMs             int64
-	queueWaitMs, startDelayMs, sendDurationMs []int64
+	ingressNow                                                  func() time.Time // Frame observation and enqueue timestamps for diagnostics, never send deadlines.
+	mu                                                          sync.Mutex
+	frames, bytes, failures, clears                             int64
+	depth, inFlight                                             int
+	queuedBytes, oldestQueuedAtMs                               int64
+	frameToEnqueueMs, queueWaitMs, startDelayMs, sendDurationMs []int64
 }
 
 // Gauges describe the current FIFO, not totals for the two-second window.
@@ -36,15 +37,20 @@ func (w *controlSendWindow) setFrontLocked(waiting []controlSend) {
 	}
 }
 
-func (w *controlSendWindow) enqueue(waiting []controlSend, payloadBytes int) {
+func (w *controlSendWindow) enqueue(waiting []controlSend, payloadBytes int, ingressMs int64) {
 	w.mu.Lock()
+	w.frameToEnqueueMs = append(w.frameToEnqueueMs, ingressMs)
 	w.setFrontLocked(waiting)
-	w.queuedBytes += int64(payloadBytes)
+	if len(waiting) == 0 { // An idle FIFO dispatches the accepted head immediately.
+		w.inFlight = 1
+		w.queueWaitMs = append(w.queueWaitMs, 0)
+	} else {
+		w.queuedBytes += int64(payloadBytes)
+	}
 	w.mu.Unlock()
 }
 
-// Node marks the send in flight at dequeue. The directly dispatched head
-// never waited in the FIFO or contributed queued bytes.
+// A follower leaving the FIFO is not a second frame enqueue.
 func (w *controlSendWindow) dispatch(waiting []controlSend, removedBytes int, waitMs int64) {
 	w.mu.Lock()
 	w.setFrontLocked(waiting)
@@ -88,9 +94,11 @@ func (w *controlSendWindow) take() record {
 		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears,
 		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight, "oldest_queued_age_ms": oldestAgeMs}
 	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
-	waits, starts, durations := w.queueWaitMs, w.startDelayMs, w.sendDurationMs
-	w.queueWaitMs, w.startDelayMs, w.sendDurationMs = nil, nil, nil
+	ingress, waits, starts, durations := w.frameToEnqueueMs, w.queueWaitMs, w.startDelayMs, w.sendDurationMs
+	w.frameToEnqueueMs, w.queueWaitMs, w.startDelayMs, w.sendDurationMs = nil, nil, nil, nil
 	w.mu.Unlock() // Sort the completed window without holding up control dispatch.
+	r["binary_send_frame_observed_to_queue_enqueue_avg_ms"], r["binary_send_frame_observed_to_queue_enqueue_median_ms"],
+		r["binary_send_frame_observed_to_queue_enqueue_p95_ms"], r["binary_send_frame_observed_to_queue_enqueue_max_ms"] = bulkDurationStats(ingress)
 	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],
 		r["queue_enqueue_to_queue_dequeue_p95_ms"], r["queue_enqueue_to_queue_dequeue_max_ms"] = bulkDurationStats(waits)
 	r["queue_dequeue_to_control_send_started_avg_ms"], r["queue_dequeue_to_control_send_started_median_ms"],
@@ -203,17 +211,20 @@ func (q *controlQueue) retireAdmissions(window *controlSendWindow) bool {
 }
 
 func (b *bridge) enqueueControl(s *session, dst string, payload []byte) error {
+	observedMs := b.controlWindow.ingressNow().UnixMilli() // readSend has validated the complete frame.
 	q := &s.control
 	q.mu.Lock()
+	enqueuedMs := b.controlWindow.ingressNow().UnixMilli()
+	ingressMs := max(0, enqueuedMs-observedMs)
 	if q.active {
-		q.waiting = append(q.waiting, controlSend{destination: dst, payload: payload, queuedAtMs: time.Now().UnixMilli()})
-		b.controlWindow.enqueue(q.waiting, len(payload))
+		q.waiting = append(q.waiting, controlSend{destination: dst, payload: payload, queuedAtMs: enqueuedMs})
+		b.controlWindow.enqueue(q.waiting, len(payload), ingressMs)
 		q.mu.Unlock()
 		return nil
 	}
 	q.active = true
 	dequeuedMs := time.Now().UnixMilli()
-	b.controlWindow.dispatch(nil, 0, 0)
+	b.controlWindow.enqueue(nil, len(payload), ingressMs)
 	if q.admission == nil {
 		q.admission = make(chan struct{}, 1)
 	}
