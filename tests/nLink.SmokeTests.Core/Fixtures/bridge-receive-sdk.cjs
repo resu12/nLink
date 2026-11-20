@@ -60,6 +60,10 @@ exports.MultiClient = class extends EventEmitter {
     const ready = () => { if (!this.closed) handler(); };
     if (delayBulkReady) setTimeout(ready, this.lane === 'bulk' ? 2500 : 0);
     else setImmediate(ready);
+    if (process.env.NLINK_FIXTURE_HEALTH_DISCONNECTS === '1' && this.lane !== 'bulk') {
+      const media = this.lane === 'media';
+      setTimeout(() => { if (!this.closed) this.emit(media ? 'disconnect' : 'close'); }, media ? 1000 : 3000);
+    }
   }
   onMessage(handler) {
     this.receive = handler;

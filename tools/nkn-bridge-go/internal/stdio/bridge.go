@@ -472,12 +472,12 @@ func (b *bridge) connect(c command) error {
 			}
 			defer b.unlockPublication()
 			s.addresses[i] = ""
-			if w := b.transportHealth; w != nil {
-				w.observeReadiness(s)
-			}
 			reason := "Disconnected"
 			if closed {
 				reason = "Closed"
+			}
+			if w := b.transportHealth; w != nil {
+				w.observeLaneLoss(i, reason)
 			}
 			if i != 0 {
 				b.queueLossLocked(channels[i], reason)

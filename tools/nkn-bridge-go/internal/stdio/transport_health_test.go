@@ -106,7 +106,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 19 {
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 21 {
 						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {
@@ -306,6 +306,92 @@ func TestFixtureTransportHealthReadinessAgeStartsWithLastLaneWithoutTraffic(t *t
 					if len(l.sent) != 0 {
 						t.Fatalf("unexpected SDK send on %s", l.id)
 					}
+				}
+			})
+		})
+	}
+}
+
+func TestFixtureTransportHealthOnlyControlLossCountsAndReasonSurvivesIdle(t *testing.T) {
+	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
+			synctest.Test(t, func(t *testing.T) {
+				reader, input := io.Pipe()
+				var out, diag bytes.Buffer
+				var lanes []*recordingLane
+				done := make(chan error, 1)
+				go func() {
+					done <- Run(reader, &out, bufferSink{&diag}, func(id string) Lane {
+						l := &recordingLane{id: id}
+						lanes = append(lanes, l)
+						return l
+					})
+				}()
+				defer func() { input.Close(); requireOK(t, <-done) }()
+				_, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n")
+				requireOK(t, err)
+				synctest.Wait()
+				for _, l := range lanes {
+					requireOK(t, l.ready(l.id))
+				}
+				var reasons []any
+				for i, want := range []struct {
+					count, control, events int
+					reason                 string
+				}{{0, 1, 0, "(none)"}, {1, 0, 1, "Closed"}, {0, 0, 1, "Closed"}} {
+					time.Sleep(time.Second)
+					switch i {
+					case 0:
+						requireOK(t, lanes[1].disconnected(false))
+					case 1:
+						requireOK(t, lanes[0].disconnected(true))
+					}
+					time.Sleep(time.Second)
+					synctest.Wait()
+					var summaries []record
+					for dec := json.NewDecoder(&out); ; {
+						var r record
+						err := dec.Decode(&r)
+						if err == io.EOF {
+							break
+						}
+						requireOK(t, err) // No binary payload may be published.
+						switch r["event"] {
+						case "disconnected":
+							reasons = append(reasons, r["reason"])
+						case "bridge_transport_health_summary":
+							summaries = append(summaries, r)
+						}
+					}
+					if len(reasons) != want.events || (want.events != 0 && reasons[0] != "Closed") {
+						t.Fatalf("tick %d: unexpected disconnect events %v", i+1, reasons)
+					}
+					if tc.optIn == "" {
+						if len(summaries) != 0 {
+							t.Fatal("default fixture emitted a health summary")
+						}
+						continue
+					}
+					if len(summaries) != 1 {
+						t.Fatalf("tick %d: got %d summaries", i+1, len(summaries))
+					}
+					fields := record{"disconnect_count_since_last": float64(want.count), "latest_disconnect_reason": want.reason,
+						"control_ready": float64(want.control), "media_ready": 0.0, "bulk_ready": 1.0, "sample_window_ms": 2000.0,
+						"frames_sent_since_last": 0.0, "total_messages_received_since_last": 0.0, "total_bytes_received_since_last": 0.0}
+					for field, value := range fields {
+						if got := summaries[0][field]; got != value {
+							t.Errorf("tick %d: %s = %v, want %v", i+1, field, got, value)
+						}
+					}
+				}
+				for _, l := range lanes {
+					if len(l.sent) != 0 {
+						t.Fatalf("unexpected SDK send on %s", l.id)
+					}
+				}
+				if got := diag.String(); got != "Ignoring media disconnect while control channel remains authoritative (Disconnected)\n" {
+					t.Fatalf("unexpected lane diagnostics: %q", got)
 				}
 			})
 		})

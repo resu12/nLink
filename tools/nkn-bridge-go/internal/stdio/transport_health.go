@@ -10,12 +10,14 @@ const transportHealthInterval = 2 * time.Second
 type transportReceiveCounts struct{ messages, bytes int64 }
 
 type transportHealthWindow struct {
-	mu           sync.Mutex
-	framesSent   int64
-	received     [len(channels)]transportReceiveCounts
-	lastReceived [len(channels)]time.Time // Process-wide; not cleared with the window's counts.
-	ready        [len(channels)]int
-	readyAt      time.Time // First ready event of the current session, not the first ready lane.
+	mu                   sync.Mutex
+	framesSent           int64
+	received             [len(channels)]transportReceiveCounts
+	lastReceived         [len(channels)]time.Time // Process-wide; not cleared with the window's counts.
+	ready                [len(channels)]int
+	readyAt              time.Time // First ready event of the current session, not the first ready lane.
+	disconnects          int64
+	lastDisconnectReason string // Persists across sampling windows, like Node.
 }
 
 // Called under publication after a current-session transition; the ticker never needs that lock to sample.
@@ -37,6 +39,16 @@ func (w *transportHealthWindow) observeReadiness(s *session) {
 	}
 }
 
+func (w *transportHealthWindow) observeLaneLoss(lane int, reason string) {
+	w.mu.Lock()
+	w.ready[lane] = 0
+	if lane == 0 { // Only the control lane reports a session disconnect.
+		w.disconnects++
+		w.lastDisconnectReason = reason
+	}
+	w.mu.Unlock()
+}
+
 func (w *transportHealthWindow) receive(lane, payloadBytes int, arrived time.Time) {
 	w.mu.Lock()
 	w.received[lane].messages++
@@ -52,6 +64,8 @@ func (w *transportHealthWindow) take() record {
 	nowMs := time.Now().UnixMilli()
 	sent, received, last := w.framesSent, w.received, w.lastReceived
 	ready, readyAt := w.ready, w.readyAt
+	disconnects, reason := w.disconnects, w.lastDisconnectReason
+	w.disconnects = 0
 	w.framesSent = 0
 	clear(w.received[:])
 	w.mu.Unlock()
@@ -60,8 +74,12 @@ func (w *transportHealthWindow) take() record {
 	if ready == [3]int{1, 1, 1} && !readyAt.IsZero() {
 		emitted, readyAge = 1, max(0, nowMs-readyAt.UnixMilli())
 	}
+	if reason == "" {
+		reason = "(none)"
+	}
 	r := record{"event": "bridge_transport_health_summary", "sample_window_ms": transportHealthInterval.Milliseconds(),
-		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge}
+		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge,
+		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason}
 	var total transportReceiveCounts
 	for i, lane := range channels {
 		r[lane+"_ready"] = ready[i]
