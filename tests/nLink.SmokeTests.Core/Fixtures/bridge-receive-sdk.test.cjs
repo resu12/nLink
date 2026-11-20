@@ -36,3 +36,17 @@ test('a control release and a media close affect only their own connection', asy
   await second;
   assert.deepEqual(next.frames, [['entered-media.fixture', 42], ['hold-media.fixture', 42]]);
 });
+
+test('releasing bulk does not release or close held media on the same connection', async () => {
+  const [control, media, bulk] = ['peer', 'peer-media', 'peer-bulk'].map(identifier => new MultiClient({ identifier }));
+  const seen = [];
+  for (const lane of [media, bulk]) lane.onMessage(({ src }) => seen.push(src));
+  const m = media.send('hold-media.fixture', Buffer.from([1]));
+  const b = bulk.send('hold-bulk.fixture', Buffer.from([2]));
+  control.send('release-bulk.fixture');
+  await b;
+  assert.deepEqual(seen, ['entered-media.fixture', 'entered-bulk.fixture', 'hold-bulk.fixture']);
+  control.send('release-media.fixture');
+  await m;
+  assert.equal(seen.at(-1), 'hold-media.fixture');
+});

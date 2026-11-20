@@ -162,6 +162,84 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         from signal in new[] { "disconnect", "close" }
         select new object[] { child[0], lane, signal };
 
+    [Fact]
+    public async Task NodeBulkQueue_WithBlockedSend_ReportsPressureWithoutEvictionAndKeepsControlResponsive()
+    {
+        await using var child = await FramingChild.StartAsync(NodeReference(receiveFixture: true));
+        const int queued = 193; // One beyond both severe thresholds at 64 KiB per waiting frame.
+        const int size = 64 * 1024;
+        byte[] Payload(int id) => Enumerable.Repeat((byte)id, size).ToArray();
+        Task Send(string dst, NknBridgeChannel lane, byte[] bytes) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, bytes, lane));
+        IEnumerable<JsonElement> States() => WithTextField(child.Output, "event", "bulk_queue_state");
+        BridgeBinaryFrame[] Frames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"setBulkSendPolicy\",\"id\":\"one-slot\",\"mode\":\"fanout\",\"concurrency\":1}\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "one-slot").Any());
+        await Send("hold-bulk.fixture", NknBridgeChannel.Bulk, Payload(0));
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-bulk.fixture"));
+        for (int i = 1; i <= queued; i++)
+            await Send("loopback.fixture", NknBridgeChannel.Bulk, Payload(i));
+
+        byte[] control = [0xff, 0, 10];
+        await Send("loopback.fixture", NknBridgeChannel.Control, control);
+        await child.WriteAsync(Ping("bulk-held"));
+        await child.WaitAsync(() => child.HasPong("bulk-held") && Frames().Any(f => f.Channel == NknBridgeChannel.Control));
+        var held = States().Last();
+        Assert.Equal(1, held.GetProperty("effectiveConcurrency").GetInt32());
+        Assert.Equal(1, held.GetProperty("inFlight").GetInt32());
+        Assert.Equal(size, held.GetProperty("inFlightBytes").GetInt32());
+        Assert.Equal(queued, held.GetProperty("queueDepth").GetInt32());
+        Assert.Equal(queued * size, held.GetProperty("queuedBytes").GetInt32());
+        Assert.True(held.GetProperty("congested").GetBoolean());
+        Assert.True(held.GetProperty("severe").GetBoolean());
+        foreach (var boundary in new[] { 64, 192 })
+            Assert.Contains(States(), s => s.GetProperty("queueDepth").GetInt32() == boundary &&
+                s.GetProperty("queuedBytes").GetInt32() == boundary * size);
+        var entered = Assert.Single(Frames(), f => f.Channel == NknBridgeChannel.Bulk);
+        Assert.Equal("entered-bulk.fixture", entered.PrimaryText);
+        Assert.True(entered.Payload.AsSpan().SequenceEqual(Payload(0)));
+        var echo = Assert.Single(Frames(), f => f.Channel == NknBridgeChannel.Control);
+        Assert.Equal("loopback.fixture", echo.PrimaryText);
+        Assert.Equal(control, echo.Payload);
+
+        await Send("release-bulk.fixture", NknBridgeChannel.Control, [1]);
+        await child.WaitAsync(() =>
+        {
+            var state = States().Last();
+            return state.GetProperty("queueDepth").GetInt32() == 0 && state.GetProperty("inFlight").GetInt32() == 0;
+        });
+        var drained = States().Last();
+        Assert.Equal(0, drained.GetProperty("queuedBytes").GetInt32());
+        Assert.Equal(0, drained.GetProperty("inFlightBytes").GetInt32());
+        Assert.False(drained.GetProperty("congested").GetBoolean());
+        Assert.False(drained.GetProperty("severe").GetBoolean());
+        await child.ShutdownAsync();
+        var frames = Frames();
+        Assert.Equal(queued + 3, frames.Length); // SDK entry, control echo, held send and all waiting sends.
+        Assert.Same(entered, frames[0]);
+        Assert.Same(echo, frames[1]);
+        for (int i = 0; i <= queued; i++)
+        {
+            var frame = frames[i + 2];
+            Assert.Equal(BridgeBinaryFrameKind.Message, frame.Kind);
+            Assert.Equal(NknBridgeChannel.Bulk, frame.Channel);
+            Assert.Equal(i == 0 ? "hold-bulk.fixture" : "loopback.fixture", frame.PrimaryText);
+            Assert.True(frame.Payload.AsSpan().SequenceEqual(Payload(i)), $"Bulk payload mismatch at position {i}.");
+        }
+        Assert.All(States(), s =>
+        {
+            var depth = s.GetProperty("queueDepth").GetInt32();
+            var bytes = s.GetProperty("queuedBytes").GetInt32();
+            var ageMs = s.GetProperty("oldestQueuedAgeMs").GetInt64();
+            Assert.Equal(depth >= 64 || bytes >= 4 * 1024 * 1024 || ageMs >= 250, s.GetProperty("congested").GetBoolean());
+            Assert.Equal(depth >= 192 || bytes >= 12 * 1024 * 1024 || ageMs >= 1000, s.GetProperty("severe").GetBoolean());
+            Assert.Equal(0, s.GetProperty("clearedSinceLast").GetInt32());
+        });
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
     public static IEnumerable<object[]> MediaPolicyCases()
     {
         foreach (var child in TranscriptChildren())
