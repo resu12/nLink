@@ -235,6 +235,34 @@ func newOverlapBulkTest(t *testing.T, output io.Writer, diag *bytes.Buffer) (*br
 	return b, lane
 }
 
+func TestConfiguredBulkQueueReportsQuietTicksButNotEmptyRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		b := newBridge(&out, bufferSink{&diag}, func(string) Lane { return &recordingLane{} })
+		requireOK(t, b.connect(command{Identifier: "quiet"}))
+		defer b.closeSession()
+		check := func(want int) {
+			t.Helper()
+			synctest.Wait()
+			if n := bytes.Count(out.Bytes(), []byte(`"event":"bridge_bulk_send_summary"`)); n != want {
+				t.Fatalf("got %d bulk summaries, want %d", n, want)
+			}
+		}
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 1, nil))
+		check(0)
+		for i := 1; i <= 2; i++ {
+			time.Sleep(1999 * time.Millisecond)
+			check(i - 1)
+			time.Sleep(time.Millisecond)
+			check(i)
+		}
+		requireOK(t, b.connect(command{Identifier: "unconfigured"}))
+		check(2) // No empty retirement flush.
+		time.Sleep(2 * time.Second)
+		check(2) // Neither the retired sampler nor an unconfigured successor emits.
+	})
+}
+
 func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

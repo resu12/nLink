@@ -327,11 +327,9 @@ func (b *bridge) connect(c command) error {
 	if err := b.closeSession(); err != nil {
 		return err
 	}
-	if retired != nil && retired.bulk != nil {
-		if summary := retired.bulk.takeSendSummary(); summary != nil {
-			if err := b.emit(summary); err != nil {
-				return err
-			}
+	if retired != nil && retired.bulk != nil && retired.bulk.counts != (bulkSendCounts{}) {
+		if err := b.emit(retired.bulk.takeSendSummary()); err != nil {
+			return err
 		}
 	}
 	base := trimJSWhitespace(c.Identifier)

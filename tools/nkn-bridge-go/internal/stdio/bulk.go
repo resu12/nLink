@@ -107,13 +107,10 @@ func (q *bulkQueue) retirementSnapshot(cleared int) record {
 	return r
 }
 
-// Consume a nonempty accounting window under publication, or after retirement
+// Consume an accounting window under publication, or after retirement
 // has joined the queue's sampler and workers.
 func (q *bulkQueue) takeSendSummary() record {
 	w := q.counts
-	if w == (bulkSendCounts{}) {
-		return nil
-	}
 	q.counts = bulkSendCounts{}
 	mode := "fanout"
 	if q.rotation != nil {
@@ -168,9 +165,7 @@ func (b *bridge) sampleBulkAge(s *session) {
 			if len(q.waiting) > 0 {
 				_ = b.emitLocked(q.snapshot(0)) // A failed protocol write interrupts Run.
 			}
-			if summary := q.takeSendSummary(); summary != nil {
-				_ = b.emitLocked(summary)
-			}
+			_ = b.emitLocked(q.takeSendSummary())
 			b.unlockPublication()
 		}
 	}

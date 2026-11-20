@@ -515,6 +515,44 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(0, Total("send_failures"));
     }
 
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkSummary_QuietTickPreservesHeldSendAndCountsReleaseOnce(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"held","mode":"fanout","concurrency":1}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "held").Any());
+        byte[] payload = [7, 0, 255];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("hold-bulk.fixture", payload, NknBridgeChannel.Bulk));
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        var fromEnqueue = summaries.SkipWhile(s => s.GetProperty("frames_enqueued").GetInt32() != 1);
+        await child.WaitAsync(() => fromEnqueue.Skip(1).Any(), TimeSpan.FromSeconds(8));
+        var held = fromEnqueue.Take(2).ToArray();
+        Assert.All(held, s =>
+        {
+            Assert.Equal(2000, s.GetProperty("sample_window_ms").GetInt32());
+            Assert.Equal(0, s.GetProperty("frames_sent").GetInt32());
+            Assert.Equal(0, s.GetProperty("payload_bytes_sent").GetInt32());
+            AssertBulkSummaryQueue(s, 0, 0, 1, payload.Length);
+        });
+        Assert.Equal(payload.Length, held[0].GetProperty("payload_bytes_enqueued").GetInt32());
+        Assert.Equal(0, held[1].GetProperty("frames_enqueued").GetInt32());
+        Assert.Equal(0, held[1].GetProperty("payload_bytes_enqueued").GetInt32());
+
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk.fixture", [1], NknBridgeChannel.Control));
+        var fromSend = fromEnqueue.SkipWhile(s => s.GetProperty("frames_sent").GetInt32() == 0);
+        await child.WaitAsync(() => fromSend.Skip(1).Any(), TimeSpan.FromSeconds(8));
+        var drained = fromSend.Take(2).ToArray();
+        Assert.All(drained, s => AssertBulkSummaryQueue(s, 0, 0, 0, 0));
+        Assert.Equal(0, drained[1].GetProperty("frames_sent").GetInt32());
+        await child.ShutdownAsync();
+        Assert.Equal(1, summaries.Sum(s => s.GetProperty("frames_enqueued").GetInt32()));
+        Assert.Equal(1, summaries.Sum(s => s.GetProperty("frames_sent").GetInt32()));
+        Assert.Equal(payload.Length, summaries.Sum(s => s.GetProperty("payload_bytes_sent").GetInt32()));
+        var echo = Assert.Single(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>(), f => f.PrimaryText == "hold-bulk.fixture");
+        Assert.Equal(payload, echo.Payload);
+    }
+
     private static async Task ConnectRoundRobinFixtureAsync(FramingChild child)
     {
         await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","id":"connect","identifier":"round-robin-fixture"}""" + "\n"));
