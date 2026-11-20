@@ -96,6 +96,7 @@ type bulkQueue struct {
 	inFlight         int
 	inFlightBytes    int
 	occupancy        bulkOccupancyWindow
+	drainWakes       int // Diagnostic only; does not trigger a retirement flush.
 	stop             chan struct{}
 	workers          sync.WaitGroup
 }
@@ -150,6 +151,8 @@ func (q *bulkQueue) takeSendSummary() record {
 	saturation := int(math.Round(float64(o.saturatedSamples) / float64(o.samples) * 100))
 	w := q.counts
 	q.counts = bulkSendCounts{}
+	drainWakes := q.drainWakes
+	q.drainWakes = 0
 	mode := "fanout"
 	if q.selection != nil {
 		mode = q.selection.mode
@@ -161,6 +164,7 @@ func (q *bulkQueue) takeSendSummary() record {
 		"in_flight": q.inFlight, "in_flight_bytes": q.inFlightBytes,
 		"in_flight_max": o.inFlightMax, "in_flight_bytes_max": o.inFlightBytesMax,
 		"worker_utilization_percent": utilization, "worker_idle_slot_samples": o.idleSlotSamples, "worker_saturation_percent": saturation,
+		"drain_wake_count":       drainWakes,
 		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
@@ -257,6 +261,7 @@ func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 
 func (b *bridge) fillBulkSlotsLocked(s *session) error {
 	q := s.bulk
+	q.drainWakes++ // Count checks even when all slots are occupied or the queue is empty.
 	if time.Now().Before(q.retryAt) {
 		b.armBulkRetryLocked(s)
 		return nil

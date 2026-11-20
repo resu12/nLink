@@ -877,6 +877,52 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
 
     [Theory]
     [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkSummary_OneSlotCountsDrainChecksEvenWhenNoSendStarts(string implementation)
+    {
+        var info = TranscriptStart(implementation, receiveFixture: true);
+        info.Environment.Remove("NLINK_NKN_BULK_SEND_MODE");
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","id":"connect","identifier":"receive-fixture","bulkSendConcurrency":1}""" + "\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        // Node's sampler is process-wide; Go starts its window with the first valid enqueue.
+        if (implementation == "node")
+            await child.WaitAsync(() => summaries.Any(s => s.GetProperty("effective_concurrency").GetInt32() == 1));
+
+        byte[] first = [7, 0, 255], second = [9, 10];
+        byte[] sends = [
+            .. BridgeBinaryProtocol.BuildSendFrame("hold-bulk.fixture", first, NknBridgeChannel.Bulk),
+            .. BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", second, NknBridgeChannel.Bulk)
+        ];
+        await child.WriteAsync(sends);
+        var states = WithTextField(child.Output, "event", "bulk_queue_state");
+        IEnumerable<BridgeBinaryFrame> Frames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-bulk.fixture") &&
+            states.Any(s => s.GetProperty("queueDepth").GetInt32() == 1 && s.GetProperty("inFlight").GetInt32() == 1));
+        Assert.DoesNotContain(Frames(), f => f.PrimaryText == "loopback.fixture");
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk.fixture", [1], NknBridgeChannel.Control));
+
+        var fromEnqueue = summaries.SkipWhile(s => s.GetProperty("frames_enqueued").GetInt32() == 0);
+        await child.WaitAsync(() => fromEnqueue.Skip(1).Any(), TimeSpan.FromSeconds(8));
+        var windows = fromEnqueue.Take(2).ToArray();
+        for (int i = 0; i < windows.Length; i++)
+        {
+            var s = windows[i];
+            Assert.Equal(1, s.GetProperty("effective_concurrency").GetInt32());
+            Assert.Equal(i == 0 ? 4 : 0, s.GetProperty("drain_wake_count").GetInt32());
+            Assert.Equal(i == 0 ? 2 : 0, s.GetProperty("frames_enqueued").GetInt32());
+            Assert.Equal(i == 0 ? 2 : 0, s.GetProperty("frames_sent").GetInt32());
+            AssertBulkSummaryQueue(s, 0, 0, 0, 0);
+        }
+        await child.ShutdownAsync();
+        Assert.Collection(Frames(),
+            f => { Assert.Equal("entered-bulk.fixture", f.PrimaryText); Assert.Equal(first, f.Payload); },
+            f => { Assert.Equal("hold-bulk.fixture", f.PrimaryText); Assert.Equal(first, f.Payload); },
+            f => { Assert.Equal("loopback.fixture", f.PrimaryText); Assert.Equal(second, f.Payload); });
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
     public async Task BulkSummary_DrainedOverlapReportsWindowPeaksThenIdleZeros(string implementation)
     {
         await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
