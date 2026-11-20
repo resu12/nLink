@@ -64,11 +64,17 @@ exports.MultiClient = class extends EventEmitter {
         if (!this.closed) for (const bytes of payloads[this.lane ?? 'control'])
           handler({ src: 'health-receive.fixture', data: Buffer.from(bytes) });
       });
+    } else if (process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === 'ages') {
+      const times = { control: [500, 3000], media: [1500], bulk: [2500] };
+      for (const ms of times[this.lane ?? 'control'])
+        setTimeout(() => { if (!this.closed) handler({ src: 'health-age.fixture', data: Buffer.from([1]) }); }, ms);
     }
   }
   subscribe(topic) {
     if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
-      retryClock.tick(2000); // Advance sampling without an SDK send or a receive callback.
+      // Step to each scheduled callback, so Date.now() is its arrival time, not the window end.
+      const step = process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === 'ages' ? 500 : 2000;
+      for (let elapsed = 0; elapsed < 2000; elapsed += step) retryClock.tick(step);
       return;
     }
     this.receive({ src: 'sender.fixture', topic, data: Buffer.from([0, 10, 13, 128, 255]) });

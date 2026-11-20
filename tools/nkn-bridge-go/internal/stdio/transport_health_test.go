@@ -106,11 +106,20 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 11 {
-						t.Fatalf("window %d: want 2000 ms, %d successful sends and eight receive fields; got %v", i+1, expected, windows)
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 14 {
+						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts and lane ages; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {
 						want := wantReceived[j]
+						if j < 3 {
+							age := -1
+							if want[0] != 0 { // All callbacks in this fixture arrive at time zero.
+								age = (i + 1) * 2000
+							}
+							if got := windows[i][lane+"_last_received_age_ms"]; got != float64(age) {
+								t.Fatalf("window %d: %s age %v, want %d", i+1, lane, got, age)
+							}
+						}
 						if i == 1 {
 							want = [2]int{}
 						}
@@ -135,4 +144,87 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 			})
 		})
 	}
+}
+
+func TestFixtureTransportHealthReceiveAgesUseArrivalAndSurviveIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lanes []*recordingLane
+		var windows []record
+		var published [3]int
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if p[0] == 0 {
+				published[p[3]]++
+			} else if bytes.Contains(p, []byte(`"event":"bridge_transport_health_summary"`)) {
+				var w record
+				if err := json.Unmarshal(p, &w); err != nil {
+					return 0, err
+				}
+				windows = append(windows, w)
+			}
+			return len(p), nil
+		}), bufferSink{io.Discard}, func(id string) Lane {
+			l := &recordingLane{id: id}
+			lanes = append(lanes, l)
+			return l
+		})
+		b.transportHealth = new(transportHealthWindow)
+		stop := b.startSummaryMonitor(transportHealthInterval, b.transportHealth.take)
+		defer stop()
+		requireOK(t, b.connect(command{Identifier: "peer"}))
+		defer b.closeSession()
+		advance := func(ms int) { time.Sleep(time.Duration(ms) * time.Millisecond); synctest.Wait() }
+		receive := func(lane int) error { return lanes[lane].message("health-age.fixture", "", []byte{1}) }
+		check := func(window int, ages [3]int, counts [4]int) {
+			t.Helper()
+			if len(windows) != window {
+				t.Fatalf("want %d windows, got %v", window, windows)
+			}
+			w := windows[window-1]
+			if w["sample_window_ms"] != float64(2000) || w["frames_sent_since_last"] != float64(0) {
+				t.Fatalf("unexpected window or sent count: %v", w)
+			}
+			for i, lane := range []string{"control", "media", "bulk", "total"} {
+				if i < 3 && w[lane+"_last_received_age_ms"] != float64(ages[i]) {
+					t.Errorf("window %d: %s age %v, want %d", window, lane, w[lane+"_last_received_age_ms"], ages[i])
+				}
+				if w[lane+"_messages_received_since_last"] != float64(counts[i]) || w[lane+"_bytes_received_since_last"] != float64(counts[i]) {
+					t.Errorf("window %d: want %d one-byte %s receives, got %v", window, counts[i], lane, w)
+				}
+			}
+		}
+		advance(500)
+		b.lockPublication()
+		done := make(chan error, 1)
+		go func() { done <- receive(0) }()
+		synctest.Wait() // Control arrived at 500 ms but cannot publish until 750 ms.
+		advance(250)
+		premature := published[0] != 0
+		b.unlockPublication()
+		requireOK(t, <-done)
+		if premature {
+			t.Fatal("callback bypassed the held publication gate")
+		}
+		advance(750)
+		requireOK(t, receive(1))
+		advance(500)
+		check(1, [3]int{1500, 500, -1}, [4]int{1, 1, 0, 2})
+		advance(500)
+		requireOK(t, receive(2))
+		advance(500)
+		requireOK(t, receive(0))
+		advance(1000)
+		check(2, [3]int{1000, 2500, 1500}, [4]int{1, 0, 1, 2})
+		requireOK(t, b.connect(command{Identifier: "replacement"}))
+		requireOK(t, receive(0)) // Retired callback: no frame, count, or fresh timestamp.
+		advance(2000)
+		check(3, [3]int{3000, 4500, 3500}, [4]int{})
+		if published != [3]int{2, 1, 1} {
+			t.Fatalf("published frames: %v", published)
+		}
+		for _, l := range lanes {
+			if len(l.sent) != 0 {
+				t.Fatalf("unexpected SDK send on %s", l.id)
+			}
+		}
+	})
 }

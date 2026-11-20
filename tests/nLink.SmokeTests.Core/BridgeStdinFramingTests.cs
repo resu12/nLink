@@ -120,6 +120,32 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Empty(child.Errors);
     }
 
+    [Fact]
+    public async Task NodeTransportHealth_ReceiveAgesPersistAcrossIdleWindows()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_FIXTURE_INJECT_HEALTH_RECEIVES"] = "ages";
+        await using var child = await FramingChild.StartAsync(info);
+        foreach (var (window, control, media, bulk, counts) in new[] {
+            (1, 1500, 500, -1, new[] { 1, 1, 0, 2 }), (2, 1000, 2500, 1500, new[] { 1, 0, 1, 2 }),
+            (3, 3000, 4500, 3500, new[] { 0, 0, 0, 0 }) })
+        {
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal((control, media, bulk), (w.GetProperty("control_last_received_age_ms").GetInt32(),
+                w.GetProperty("media_last_received_age_ms").GetInt32(), w.GetProperty("bulk_last_received_age_ms").GetInt32()));
+            Assert.Equal((2000, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32()));
+            foreach (var (lane, count) in new[] { "control", "media", "bulk", "total" }.Zip(counts))
+                Assert.Equal((count, count), (w.GetProperty($"{lane}_messages_received_since_last").GetInt32(),
+                    w.GetProperty($"{lane}_bytes_received_since_last").GetInt32()));
+        }
+        await child.ShutdownAsync();
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        Assert.Equal(new[] { NknBridgeChannel.Control, NknBridgeChannel.Media, NknBridgeChannel.Bulk, NknBridgeChannel.Control }, frames.Select(f => f.Channel));
+        Assert.All(frames, f => Assert.Equal("health-age.fixture", f.PrimaryText));
+        Assert.Empty(child.Errors);
+    }
+
     private static void AssertMediaSendDuration(JsonElement w, int avgMedian, int p95Max) =>
         Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
             (w.GetProperty("media_send_started_to_media_send_resolved_avg_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_median_ms").GetInt32(),

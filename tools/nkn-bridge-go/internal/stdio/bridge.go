@@ -443,16 +443,21 @@ func (b *bridge) connect(c command) error {
 			// before it will submit the first media frame to this session.
 			return b.mediaStateLocked(&s.media, 0)
 		}, func(source, topic string, data []byte) (bool, error) {
-			var observed int64
-			if i == 1 && topic == "" {
-				observed = time.Now().UnixMilli() // Callback arrival, not time spent waiting for stdout.
+			directMedia := i == 1 && topic == ""
+			var arrived time.Time
+			if b.transportHealth != nil || directMedia {
+				arrived = time.Now() // Callback arrival, before waiting for stdout.
 			}
 			if !b.lockSessionPublication(s) {
 				return false, nil
 			}
 			defer b.unlockPublication()
 			if w := b.transportHealth; w != nil {
-				w.receive(i, len(data))
+				w.receive(i, len(data), arrived)
+			}
+			var observed int64
+			if directMedia {
+				observed = arrived.UnixMilli()
 			}
 			err := writeMessage(&b.out, byte(i), source, topic, data, observed)
 			return err == nil, err
