@@ -194,6 +194,183 @@ func TestBulkCappedRetryDeadlinesAndExhaustion(t *testing.T) {
 	})
 }
 
+// Hold each SDK completion independently; only successful completions echo.
+type overlapBulkLane struct {
+	recordingLane
+	results map[string]chan error
+}
+
+func (l *overlapBulkLane) BeginSend(dst string, p []byte) (func() error, error) {
+	l.recordingLane.BeginSend(dst, p)
+	return func() error {
+		err, ok := <-l.results[dst]
+		if !ok {
+			return io.ErrClosedPipe
+		}
+		if err != nil {
+			return err
+		}
+		return l.message(dst, "", p)
+	}, nil
+}
+
+func newOverlapBulkTest(t *testing.T, output io.Writer, diag *bytes.Buffer) (*bridge, *overlapBulkLane) {
+	t.Helper()
+	lane := &overlapBulkLane{results: map[string]chan error{
+		"retry": make(chan error, 1), "success": make(chan error, 1), "follower": make(chan error, 1),
+	}}
+	lane.onClose = func() {
+		for _, ch := range lane.results {
+			close(ch)
+		}
+	}
+	b := newBridge(output, bufferSink{diag}, func(id string) Lane {
+		if id == "overlap-bulk" {
+			return lane
+		}
+		return &recordingLane{}
+	})
+	requireOK(t, b.connect(command{Identifier: "overlap"}))
+	requireOK(t, b.enableBulkQueue(b.current, command{}, 2))
+	return b, lane
+}
+
+func TestBulkOverlappingSuccessAdmitsRetryBeforeFollowerAndOldTimerDoesNotResend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events, echoes, diag bytes.Buffer
+		b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
+			if p[0] == 0 {
+				return echoes.Write(p)
+			}
+			return events.Write(p)
+		}), &diag)
+		defer b.closeSession()
+		s := b.current
+		retry, success, follower := []byte{0, 13, 255}, []byte{7}, []byte{10, 128}
+		requireOK(t, b.enqueueBulk(s, "retry", retry))
+		requireOK(t, b.enqueueBulk(s, "success", success))
+		requireOK(t, b.enqueueBulk(s, "follower", follower))
+		finish := func(dst string, outcome error) {
+			lane.results[dst] <- outcome
+			synctest.Wait()
+		}
+		events.Reset()
+		finish("retry", ErrBulkNotReady)
+		wantRetry, _ := json.Marshal(record{"event": "bulk_transient_not_ready", "attempt": 1, "backoff_ms": 100, "queue_depth": 2, "in_flight": 2})
+		if !bytes.HasPrefix(events.Bytes(), wantRetry) || !slices.Equal(lane.destinations, []string{"retry", "success"}) ||
+			len(s.bulk.waiting) != 2 || s.bulk.bytes != 5 || s.bulk.inFlight != 1 || s.bulk.inFlightBytes != 1 ||
+			time.Until(s.bulk.retryAt) != 100*time.Millisecond {
+			t.Fatalf("first rejection: SDK entries=%v, queue=%v, diagnostics=%q", lane.destinations, s.bulk.snapshot(0), diag.String())
+		}
+		finish("success", nil) // Still at the rejection instant.
+		if !slices.Equal(lane.destinations, []string{"retry", "success", "retry", "follower"}) ||
+			!slices.EqualFunc(lane.sent, [][]byte{retry, success, retry, follower}, bytes.Equal) ||
+			len(s.bulk.waiting) != 0 || s.bulk.bytes != 0 || s.bulk.inFlight != 2 || s.bulk.inFlightBytes != 5 ||
+			!s.bulk.retryAt.IsZero() || s.bulk.backoff != 0 {
+			t.Fatalf("overlapping success did not clear backoff and refill in order: %v / %v", lane.destinations, s.bulk.snapshot(0))
+		}
+		events.Reset()
+		time.Sleep(100*time.Millisecond - time.Nanosecond)
+		synctest.Wait()
+		if events.Len() != 0 {
+			t.Fatalf("early wake: %s", &events)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		wantWake, _ := json.Marshal(s.bulk.snapshot(0))
+		if !bytes.Equal(events.Bytes(), append(wantWake, '\n')) || len(lane.sent) != 4 {
+			t.Fatalf("old deadline: SDK entries=%v, output=%q", lane.destinations, &events)
+		}
+		finish("retry", nil)
+		finish("follower", nil)
+		var wantEchoes bytes.Buffer
+		requireOK(t, writeMessage(&wantEchoes, 2, "success", "", success, 0))
+		requireOK(t, writeMessage(&wantEchoes, 2, "retry", "", retry, 0))
+		requireOK(t, writeMessage(&wantEchoes, 2, "follower", "", follower, 0))
+		if !bytes.Equal(echoes.Bytes(), wantEchoes.Bytes()) || len(lane.sent) != 4 || len(s.bulk.waiting) != 0 ||
+			s.bulk.bytes != 0 || s.bulk.inFlight != 0 || s.bulk.inFlightBytes != 0 || diag.Len() != 0 {
+			t.Fatalf("wrong echoes or final queue: %x / %v / %q", echoes.Bytes(), s.bulk.snapshot(0), &diag)
+		}
+	})
+}
+
+func TestBulkRetryWakeSurvivesBlockedStdout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		blocked, resume := make(chan struct{}), make(chan struct{})
+		b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"event":"bulk_transient_not_ready"`)) {
+				close(blocked)
+				<-resume
+			}
+			return out.Write(p)
+		}), &diag)
+		defer b.closeSession()
+		unblock := sync.OnceFunc(func() { close(resume) })
+		defer unblock()
+		s := b.current
+		retry, held := []byte{0, 13, 255}, []byte{7}
+		requireOK(t, b.enqueueBulk(s, "retry", retry))
+		requireOK(t, b.enqueueBulk(s, "success", held))
+		out.Reset() // Exclude the original slot reservations.
+		lane.results["retry"] <- ErrBulkNotReady
+		synctest.Wait()
+		select {
+		case <-blocked:
+		default:
+			t.Fatal("retry publication did not reach the stdout gate")
+		}
+		time.Sleep(101 * time.Millisecond) // The writer still owns publication past the 100 ms deadline.
+		synctest.Wait()
+		if out.Len() != 0 || len(lane.sent) != 2 {
+			t.Fatal("a write or SDK entry bypassed the blocked retry publication")
+		}
+		unblock()
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, []string{"retry", "success", "retry"}) ||
+			!slices.EqualFunc(lane.sent, [][]byte{retry, held, retry}, bytes.Equal) || diag.Len() != 0 {
+			t.Fatalf("wrong SDK entries after unblock: %v / %v / %q", lane.destinations, lane.sent, &diag)
+		}
+		full, err := json.Marshal(s.bulk.snapshot(0))
+		requireOK(t, err)
+		if n := bytes.Count(out.Bytes(), append(full, '\n')); n != 2 {
+			t.Fatalf("got %d full-slot snapshots after unblock, want 2 (retry admission and separate timer wake)", n)
+		}
+	})
+}
+
+func TestBulkOldRetryWakeRespectsExtendedBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events, diag bytes.Buffer
+		b, lane := newOverlapBulkTest(t, &events, &diag)
+		defer b.closeSession()
+		s := b.current
+		requireOK(t, b.enqueueBulk(s, "retry", []byte{1}))
+		requireOK(t, b.enqueueBulk(s, "follower", []byte{2}))
+		lane.results["retry"] <- ErrBulkNotReady // Wake due at 100 ms.
+		synctest.Wait()
+		time.Sleep(50 * time.Millisecond)
+		lane.results["follower"] <- ErrBulkNotReady // Updated hold expires at 250 ms.
+		synctest.Wait()
+		events.Reset()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if !bytes.Contains(events.Bytes(), []byte(`"transientNotReadyRemainingMs":150`)) || len(lane.sent) != 2 {
+			t.Fatalf("old wake ignored or bypassed the updated hold: %v / %s", lane.destinations, &events)
+		}
+		time.Sleep(150*time.Millisecond - time.Nanosecond)
+		synctest.Wait()
+		if len(lane.sent) != 2 {
+			t.Fatalf("early retry: %v", lane.destinations)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, []string{"retry", "follower", "follower", "retry"}) || diag.Len() != 0 {
+			t.Fatalf("missing or duplicate retry at updated deadline: %v / %q", lane.destinations, &diag)
+		}
+	})
+}
+
 // Delay the first send before it claims the shared destination, not after.
 type contendedBulkLane struct {
 	recordingLane

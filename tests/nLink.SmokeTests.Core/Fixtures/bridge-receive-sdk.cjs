@@ -3,6 +3,9 @@
 const { registerHooks } = require('node:module');
 const { EventEmitter } = require('node:events');
 const { pathToFileURL } = require('node:url');
+// Only the overlap transcript advances time; the bridge still owns its timer and drain.
+const retryClock = process.env.NLINK_FIXTURE_RETRY_CLOCK === '1' ? require('node:test').mock.timers : null;
+retryClock?.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
 registerHooks({
   resolve(name, context, next) {
     return name === 'nkn-sdk'
@@ -38,6 +41,18 @@ exports.MultiClient = class extends EventEmitter {
     // A key identifies a synthetic send, not a scheduler slot. All four named
     // bulk sends can enter the SDK; the real bridge decides which ones may start.
     const gateCommand = /^(hold|release)-(media|bulk(?:-[1-4])?)\.fixture$/.exec(destination);
+    if (this.releaseGates && destination === 'not-ready-bulk-1.fixture') {
+      const held = this.releaseGates.bulk.get('bulk-1');
+      if (!held) throw new Error('bulk gate not occupied');
+      this.releaseGates.bulk.delete('bulk-1');
+      held.reject(new Error('Client not ready.'));
+      return;
+    }
+    if (this.releaseGates && retryClock && destination === 'tick-retry-clock.fixture') {
+      retryClock.tick(data[0]);
+      this.receive({ src: destination, data });
+      return;
+    }
     const key = gateCommand?.[2];
     const lane = key === 'media' ? 'media' : 'bulk';
     if (gateCommand?.[1] === 'hold') {

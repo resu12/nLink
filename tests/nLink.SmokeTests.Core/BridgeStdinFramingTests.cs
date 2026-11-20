@@ -425,6 +425,71 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
     }
 
+    [Fact]
+    public async Task NodeBulkTransient_OverlappingSuccessAdmitsRetryBeforeFollowerAndOldTimerDoesNotResend()
+    {
+        await using var child = await FramingChild.StartAsync(NodeReference(receiveFixture: true, retryClock: true));
+        byte[] retry = [0, 13, 255], success = [7], follower = [10, 128];
+        Task Send(string dst, byte[] data, NknBridgeChannel lane = NknBridgeChannel.Bulk) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, data, lane));
+        Task Control(string dst) => Send(dst, [1], NknBridgeChannel.Control);
+        JsonElement[] States() => WithTextField(child.Output, "event", "bulk_queue_state").ToArray();
+        bool Queue(int depth, int bytes, int active, int activeBytes, int remaining)
+        {
+            var s = States().Last();
+            return s.GetProperty("queueDepth").GetInt32() == depth && s.GetProperty("queuedBytes").GetInt32() == bytes &&
+                s.GetProperty("inFlight").GetInt32() == active && s.GetProperty("inFlightBytes").GetInt32() == activeBytes &&
+                s.GetProperty("transientNotReady").GetBoolean() == (remaining > 0) &&
+                s.GetProperty("transientNotReadyRemainingMs").GetInt32() == remaining;
+        }
+        async Task Tick(byte ms)
+        {
+            await Send("tick-retry-clock.fixture", [ms], NknBridgeChannel.Control);
+            await child.WaitAsync(() => child.Transcript.Any(e => e.Frame is { Channel: NknBridgeChannel.Control } f &&
+                f.PrimaryText == "tick-retry-clock.fixture" && f.Payload.AsSpan().SequenceEqual(new byte[] { ms })));
+        }
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"setBulkSendPolicy\",\"id\":\"two-slots\",\"mode\":\"fanout\",\"concurrency\":2}\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "two-slots").Any());
+        await Send("hold-bulk-1.fixture", retry);
+        await Send("hold-bulk-2.fixture", success);
+        await Send("hold-bulk-3.fixture", follower);
+        await child.WaitAsync(() => Queue(1, follower.Length, 2, retry.Length + success.Length, 0));
+        await Control("not-ready-bulk-1.fixture");
+        await child.WaitAsync(() => Queue(2, retry.Length + follower.Length, 1, success.Length, 100));
+        var backoff = Assert.Single(WithTextField(child.Output, "event", "bulk_transient_not_ready"));
+        Assert.Equal(1, backoff.GetProperty("attempt").GetInt32());
+        Assert.Equal(100, backoff.GetProperty("backoff_ms").GetInt32());
+        Assert.Equal(2, backoff.GetProperty("queue_depth").GetInt32());
+        Assert.Equal(2, backoff.GetProperty("in_flight").GetInt32());
+
+        await Control("release-bulk-2.fixture");
+        await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "entered-bulk-3.fixture") &&
+            Queue(0, 0, 2, retry.Length + follower.Length, 0));
+        var beforeTimer = States().Length;
+        await Tick(99);
+        Assert.Equal(beforeTimer, States().Length);
+        await Tick(1);
+        Assert.Equal(beforeTimer + 1, States().Length); // The still-pending timer published its snapshot.
+        Assert.True(Queue(0, 0, 2, retry.Length + follower.Length, 0));
+        await Control("release-bulk-1.fixture");
+        await child.WaitAsync(() => Queue(0, 0, 1, follower.Length, 0));
+        await Control("release-bulk-3.fixture");
+        await child.WaitAsync(() => Queue(0, 0, 0, 0, 0));
+        await child.ShutdownAsync();
+
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>()
+            .Where(f => f.Channel == NknBridgeChannel.Bulk).ToArray();
+        Assert.Equal(new[] { "entered-bulk-1.fixture", "entered-bulk-2.fixture", "hold-bulk-2.fixture",
+            "entered-bulk-1.fixture", "entered-bulk-3.fixture", "hold-bulk-1.fixture", "hold-bulk-3.fixture" },
+            frames.Select(f => f.PrimaryText));
+        byte[][] expected = [retry, success, success, retry, follower, retry, follower];
+        for (int i = 0; i < frames.Length; i++) Assert.Equal(expected[i], frames[i].Payload);
+        Assert.Single(WithTextField(child.Output, "event", "bulk_transient_not_ready"));
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
     public static IEnumerable<object[]> BulkTwoCases() =>
         from child in TranscriptChildren()
         from value in new[] { 1, 2 }
@@ -1229,7 +1294,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         return frame;
     }
 
-    private static ProcessStartInfo NodeReference(int controlDelayMs = 0, bool receiveFixture = false)
+    private static ProcessStartInfo NodeReference(int controlDelayMs = 0, bool receiveFixture = false, bool retryClock = false)
     {
         var bundle = ResolveBridgeRuntimeDirectoryForHealthCheck(out _, out _);
         Assert.NotNull(bundle);
@@ -1238,6 +1303,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         var info = new ProcessStartInfo(Path.Combine(bundle, "node.exe"));
         info.Environment.Remove("NODE_OPTIONS");
         info.Environment.Remove("NODE_PATH");
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = retryClock ? "1" : "0";
         info.Environment["NLINK_BRIDGE_FAKE_NKN_RUNTIME"] = receiveFixture ? "0" : "1";
         info.Environment["NLINK_BRIDGE_FAKE_CONTROL_SEND_DELAY_MS"] = controlDelayMs.ToString();
         if (receiveFixture)

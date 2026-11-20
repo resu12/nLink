@@ -29,18 +29,19 @@ type bulkStart struct {
 
 // Unlike media, bulk congestion is not an eviction policy.
 type bulkQueue struct {
-	concurrency   int
-	waiting       []bulkItem
-	retryAt       time.Time
-	backoff       time.Duration
-	reserved      chan bulkStart
-	lastEntry     <-chan struct{}
-	starterDone   chan struct{}
-	bytes         int
-	inFlight      int
-	inFlightBytes int
-	stop          chan struct{}
-	workers       sync.WaitGroup
+	concurrency      int
+	waiting          []bulkItem
+	retryAt          time.Time
+	retryWakePending bool
+	backoff          time.Duration
+	reserved         chan bulkStart
+	lastEntry        <-chan struct{}
+	starterDone      chan struct{}
+	bytes            int
+	inFlight         int
+	inFlightBytes    int
+	stop             chan struct{}
+	workers          sync.WaitGroup
 }
 
 func (q *bulkQueue) snapshot(cleared int) record {
@@ -143,6 +144,7 @@ func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 func (b *bridge) fillBulkSlotsLocked(s *session) error {
 	q := s.bulk
 	if time.Now().Before(q.retryAt) {
+		b.armBulkRetryLocked(s)
 		return nil
 	}
 	q.retryAt = time.Time{}
@@ -188,7 +190,16 @@ func (b *bridge) startBulkInOrder(s *session) {
 	}
 }
 
-// The timer belongs to this queue. A later enqueue may have already drained it.
+// Node keeps one wake pending even if another send succeeds or extends the hold.
+func (b *bridge) armBulkRetryLocked(s *session) {
+	q := s.bulk
+	if !q.retryWakePending {
+		q.retryWakePending = true
+		q.workers.Add(1)
+		go b.wakeBulkRetry(s, q.retryAt)
+	}
+}
+
 func (b *bridge) wakeBulkRetry(s *session, deadline time.Time) {
 	q := s.bulk
 	defer q.workers.Done()
@@ -203,7 +214,8 @@ func (b *bridge) wakeBulkRetry(s *session, deadline time.Time) {
 	}
 	b.lockPublication()
 	defer b.unlockPublication()
-	if b.current == s && b.out.failure() == nil && q.retryAt == deadline {
+	if b.current == s && b.out.failure() == nil {
+		q.retryWakePending = false
 		if b.emitLocked(q.snapshot(0)) == nil {
 			_ = b.fillBulkSlotsLocked(s)
 		}
@@ -218,8 +230,9 @@ func (b *bridge) finishBulk(s *session, item bulkItem, sendErr error) {
 		return
 	}
 	if sendErr == nil {
+		q.retryAt = time.Time{}
 		q.backoff = 0
-	} else if errors.Is(sendErr, ErrBulkNotReady) && item.retries < maxBulkRetries && q.concurrency == 1 && q.inFlight == 1 {
+	} else if errors.Is(sendErr, ErrBulkNotReady) && item.retries < maxBulkRetries {
 		item.retries++
 		q.waiting = slices.Insert(q.waiting, 0, item)
 		q.bytes += len(item.payload)
@@ -229,12 +242,11 @@ func (b *bridge) finishBulk(s *session, item bulkItem, sendErr error) {
 			q.backoff = min(2*q.backoff, maxBulkBackoff)
 		}
 		q.retryAt = time.Now().Add(q.backoff)
+		b.armBulkRetryLocked(s) // stdout may block past retryAt while publishing the rejection.
 		if b.emitLocked(record{"event": "bulk_transient_not_ready", "attempt": item.retries, "backoff_ms": q.backoff.Milliseconds(),
 			"queue_depth": len(q.waiting), "in_flight": q.inFlight}) != nil || b.emitLocked(q.snapshot(0)) != nil {
 			return
 		}
-		q.workers.Add(1)
-		go b.wakeBulkRetry(s, q.retryAt)
 	} else {
 		b.unlockPublication()
 		_ = b.diagnostic("Bulk queue send failed: send rejected.\n")
