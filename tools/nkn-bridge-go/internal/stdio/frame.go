@@ -51,6 +51,7 @@ func (b *bridge) readSend(r *bufio.Reader) error {
 		// Its length fields are not trustworthy. Drop only bytes we already
 		// read alongside the header; do not pull the next write off the pipe.
 		_, _ = r.Discard(r.Buffered())
+		b.input.discardBuffered(false) // A bad binary header has no trustworthy boundary.
 		return b.diagnostic("Invalid binary stdin frame header: Unsupported binary frame protocol: %d\n", h[1])
 	}
 	dst := int(binary.LittleEndian.Uint16(h[6:]))

@@ -27,6 +27,9 @@ func (l *countedLane) Close() { l.closes++; l.fixtureLane.Close() }
 
 func TestNoUnsubscribeFixtureStillSupportsPublish(t *testing.T) {
 	lane := newFixtureLanes()("no-unsubscribe-fixture")
+	if _, ok := lane.(stdio.DirectSender); !ok {
+		t.Fatal("disabling unsubscribe also hid direct send")
+	}
 	if _, ok := lane.(stdio.Publisher); !ok {
 		t.Fatal("disabling unsubscribe also hid publish")
 	}

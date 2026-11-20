@@ -262,6 +262,158 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
     }
 
+    private static byte[] JsonSendCommand(string destination, string payloadBase64, string id, object? channel = null)
+    {
+        var fields = new Dictionary<string, object> {
+            ["cmd"] = "send", ["id"] = id, ["destination"] = destination, ["payloadBase64"] = payloadBase64
+        };
+        if (channel is not null) fields.Add("channel", channel);
+        return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fields) + "\n");
+    }
+
+    public static IEnumerable<object?[]> JsonSendOutcomes() =>
+        from child in TranscriptChildren()
+        from row in new (object? Channel, string Lane, bool Reject)[] {
+            (null, "Control", false), (" \uFEFFMeDiA ", "Media", false), (" BuLk ", "Bulk", false),
+            ("unknown", "Control", false), (7, "Control", false), ("bulk", "Bulk", true),
+            ("MED\u0130A", "Control", false) }
+        select new object?[] { child[0], row.Channel, row.Lane, row.Reject };
+
+    [Theory]
+    [MemberData(nameof(JsonSendOutcomes))]
+    public async Task JsonSend_UsesSelectedSdkLaneAndWaitsForOutcome(string implementation, object? channel, string expectedLane, bool reject)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var destination = reject ? "json-send-reject.fixture" : "json-send.fixture";
+        byte[] pattern = [0, 10, 13, 127, 128, 255];
+        var payload = expectedLane == "Bulk" && !reject
+            ? Enumerable.Range(0, 64 * 1024).Select(i => pattern[i % pattern.Length]).ToArray()
+            : pattern;
+        var offset = child.Transcript.Count;
+        await child.WriteAsync(JsonSendCommand($" \uFEFF{destination} ", Convert.ToBase64String(payload), "send-ref", channel)
+            .Concat(Ping("after-json-send")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-json-send"));
+        await child.ShutdownAsync();
+
+        var records = child.Transcript.Skip(offset).Where(e => e.Frame is not null ||
+            e.Json is { } r && (r.TryGetProperty("type", out var t) && t.ValueEquals("pong") ||
+                r.TryGetProperty("event", out var ev) && (ev.ValueEquals("ok") || ev.ValueEquals("error")))).ToArray();
+        Assert.Collection(records,
+            entry => {
+                var frame = Assert.IsType<BridgeBinaryFrame>(entry.Frame);
+                Assert.Equal(expectedLane, frame.Channel.ToString());
+                Assert.Equal("json-send-enter.fixture", frame.PrimaryText);
+                using var metadata = JsonDocument.Parse(frame.Payload);
+                var args = metadata.RootElement;
+                Assert.Equal(3, args.GetArrayLength());
+                Assert.Equal(destination, args[0].GetString());
+                Assert.True(args[1].GetBoolean());
+                var option = Assert.Single(args[2].EnumerateObject());
+                Assert.Equal("noReply", option.Name);
+                Assert.True(option.Value.GetBoolean());
+            },
+            entry => {
+                var frame = Assert.IsType<BridgeBinaryFrame>(entry.Frame);
+                Assert.Equal(expectedLane, frame.Channel.ToString());
+                Assert.Equal(reject ? "json-send-rejected.fixture" : "json-send-return.fixture", frame.PrimaryText);
+                Assert.Equal(payload, frame.Payload);
+            },
+            entry => {
+                var reply = entry.Json!.Value;
+                Assert.Equal("send", reply.GetProperty("cmd").GetString());
+                Assert.Equal("send-ref", reply.GetProperty("id").GetString());
+                Assert.Equal(reject ? "error" : "ok", reply.GetProperty("event").GetString());
+                if (reject) Assert.Equal(implementation == "node" ? "Fixture send refused." : "send failed.",
+                    reply.GetProperty("reason").GetString());
+            },
+            entry => {
+                Assert.Equal("pong", entry.Json!.Value.GetProperty("type").GetString());
+                Assert.Equal("after-json-send", entry.Json.Value.GetProperty("id").GetString());
+            });
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task JsonSend_RejectsDisconnectedBlankEmptyAndOversized(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        const string dst = "json-send.fixture";
+        await child.WriteAsync(JsonSendCommand(dst, "AA==", "offline")
+            .Concat(Encoding.UTF8.GetBytes("""{"cmd":"connect","id":"connect","connectId":"attempt-1","identifier":"framing-regression"}""" + "\n")).ToArray());
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        await child.WriteAsync(JsonSendCommand(" \uFEFF", "AA==", "blank")
+            .Concat(JsonSendCommand(dst, "", "empty"))
+            .Concat(JsonSendCommand(dst, Convert.ToBase64String(new byte[64 * 1024 + 1]), "oversized", "media"))
+            .Concat(Ping("after-send-guards")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-send-guards"));
+        await child.ShutdownAsync();
+        var replies = WithTextField(child.Output, "cmd", "send").ToArray();
+        Assert.All(replies, r => Assert.Equal("error", r.GetProperty("event").GetString()));
+        Assert.Equal(new[] { ("offline", "Not connected."), ("blank", "destination is required."),
+            ("empty", "payloadBase64 is required."), ("oversized", "payload too large") },
+            replies.Select(r => (r.GetProperty("id").GetString(), r.GetProperty("reason").GetString())));
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+    }
+
+    public static IEnumerable<object[]> JsonSendEofCases() =>
+        from child in TranscriptChildren()
+        from waitForEntry in new[] { false, true }
+        select new object[] { child[0], waitForEntry };
+
+    [Theory]
+    [MemberData(nameof(JsonSendEofCases))]
+    public async Task JsonSend_StdinEofRetiresPendingMediaSend(string implementation, bool waitForEntry)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(JsonSendCommand("hold-media.fixture", "AQ==", "held", "media"));
+        if (waitForEntry)
+            await child.WaitAsync(() => child.Transcript.Any(e => e.Frame is { PrimaryText: "entered-media.fixture", Channel: NknBridgeChannel.Media }));
+        child.CloseInput(); // No shutdown command or SDK release; keep stdout readable.
+        await child.WaitForExitAsync();
+        Assert.Single(child.Transcript.Where(e => e.Frame is { PrimaryText: "entered-media.fixture", Channel: NknBridgeChannel.Media }));
+        Assert.Equal("shutdown", Assert.Single(WithTextField(child.Output, "event", "disconnected")).GetProperty("reason").GetString());
+        Assert.Empty(WithTextField(WithTextField(child.Output, "event", "ok"), "id", "held"));
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame?.PrimaryText == "hold-media.fixture");
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task JsonSend_BypassesOccupiedBinaryBulkSlot(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"policy","mode":"fanout","concurrency":1}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "policy").Any());
+        byte[] held = [1, 2], waiting = [3], direct = [4, 5, 6];
+        bool QueueMatches(int active, int activeBytes, int depth, int bytes) =>
+            WithTextField(child.Output, "event", "bulk_queue_state").LastOrDefault() is { ValueKind: JsonValueKind.Object } s &&
+            s.GetProperty("inFlight").GetInt32() == active && s.GetProperty("inFlightBytes").GetInt32() == activeBytes &&
+            s.GetProperty("queueDepth").GetInt32() == depth && s.GetProperty("queuedBytes").GetInt32() == bytes;
+        BridgeBinaryFrame[] Frames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("hold-bulk.fixture", held, NknBridgeChannel.Bulk)
+            .Concat(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", waiting, NknBridgeChannel.Bulk)).ToArray());
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-bulk.fixture") && QueueMatches(1, 2, 1, 1));
+
+        await child.WriteAsync(JsonSendCommand("json-send.fixture", Convert.ToBase64String(direct), "direct", "bulk")
+            .Concat(Ping("still-held")).ToArray());
+        await child.WaitAsync(() => child.HasPong("still-held"));
+        var ack = Assert.Single(WithTextField(child.Output, "id", "direct"));
+        Assert.Equal("ok", ack.GetProperty("event").GetString());
+        Assert.Equal("send", ack.GetProperty("cmd").GetString());
+        var beforeRelease = Frames();
+        Assert.Equal(new[] { "entered-bulk.fixture", "json-send-enter.fixture", "json-send-return.fixture" },
+            beforeRelease.Select(f => f.PrimaryText));
+        Assert.Equal(direct, beforeRelease[2].Payload);
+        Assert.True(QueueMatches(1, 2, 1, 1));
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk.fixture", [0], NknBridgeChannel.Control));
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "loopback.fixture") && QueueMatches(0, 0, 0, 0));
+        await child.ShutdownAsync();
+        var frames = Frames();
+        Assert.All(frames, f => Assert.Equal(NknBridgeChannel.Bulk, f.Channel));
+        Assert.Equal(new[] { "hold-bulk.fixture", "loopback.fixture" }, frames.Skip(3).Select(f => f.PrimaryText));
+        Assert.Equal(held, frames[3].Payload);
+        Assert.Equal(waiting, frames[4].Payload);
+    }
+
     private static byte[] PublishCommand(string topic, string payloadBase64, string id) =>
         Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { cmd = "publish", id, topic, payloadBase64 }) + "\n");
 

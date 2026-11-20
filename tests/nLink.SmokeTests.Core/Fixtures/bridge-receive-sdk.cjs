@@ -53,8 +53,17 @@ exports.MultiClient = class extends EventEmitter {
     this.receive({ src: reject ? 'publish-reject.fixture' : 'publish-return.fixture', data: payload });
     if (reject) throw new Error('Fixture publish refused.');
   }
-  send(destination, data) {
+  send(destination, data, ...options) {
     if (this.closed) throw new Error('fixture lane closed');
+    if (destination === 'json-send.fixture' || destination === 'json-send-reject.fixture') {
+      const args = Buffer.from(JSON.stringify([destination, Buffer.isBuffer(data), ...options]));
+      this.receive({ src: 'json-send-enter.fixture', data: args });
+      return new Promise(resolve => setImmediate(resolve)).then(() => {
+        const reject = destination === 'json-send-reject.fixture';
+        this.receive({ src: reject ? 'json-send-rejected.fixture' : 'json-send-return.fixture', data });
+        if (reject) throw new Error('Fixture send refused.');
+      });
+    }
     // A key identifies a synthetic send, not a scheduler slot. All four named
     // bulk sends can enter the SDK; the real bridge decides which ones may start.
     const gateCommand = /^(hold|release)-(media|bulk(?:-[1-4])?)\.fixture$/.exec(destination);

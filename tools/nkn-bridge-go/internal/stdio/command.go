@@ -18,24 +18,12 @@ import (
 func selectCommand(fields map[string]json.RawMessage) (string, any, error) {
 	for _, key := range [...]string{"cmd", "command", "type"} {
 		raw := fields[key]
-		if raw == nil {
-			continue
-		}
-		var value any
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		if err := dec.Decode(&value); err != nil {
+		value, err := truthyJSONValue(raw)
+		if err != nil {
 			return "", nil, err
 		}
-		switch v := value.(type) {
-		case nil, bool, string:
-			if v == nil || v == false || v == "" {
-				continue
-			}
-		case json.Number:
-			if n, _ := v.Float64(); n == 0 {
-				continue
-			}
+		if value == nil {
+			continue
 		}
 		var label any
 		if key != "type" {
@@ -45,6 +33,30 @@ func selectCommand(fields map[string]json.RawMessage) (string, any, error) {
 		return trimJSWhitespace(name), label, err
 	}
 	return "", nil, nil
+}
+
+// Implements the JSON portion of JavaScript's value || fallback.
+func truthyJSONValue(raw json.RawMessage) (any, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	switch v := value.(type) {
+	case bool, string:
+		if v == false || v == "" {
+			return nil, nil
+		}
+	case json.Number:
+		if n, _ := v.Float64(); n == 0 {
+			return nil, nil
+		}
+	}
+	return value, nil
 }
 
 // Build the reply from the already-validated label. Keep string tokens raw:

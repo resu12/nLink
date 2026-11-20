@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/stdio"
@@ -19,8 +20,8 @@ type fixtureLane struct {
 	stopped            chan struct{}
 	heldLane           string
 	gates              map[string]chan func() error
-	transientAttempted bool
-	sequenceEntries    int
+	transientAttempted atomic.Bool
+	sequenceEntries    atomic.Uint64
 }
 
 // connect constructs control, media, bulk in that order. Give each triplet
@@ -47,7 +48,8 @@ func newFixtureLanes() func(string) stdio.Lane {
 			return struct {
 				stdio.Lane
 				stdio.Publisher
-			}{l, l} // Hide only unsubscribe, as in the Node fixture.
+				stdio.DirectSender
+			}{l, l, l} // Hide only unsubscribe, as in the Node fixture.
 		}
 		return l
 	}
@@ -78,6 +80,38 @@ func (l *fixtureLane) Publish(topic string, payload []byte, txPool bool) error {
 		return errors.New("Fixture publish refused.")
 	}
 	return l.receive("publish-return.fixture", "", payload)
+}
+
+func (l *fixtureLane) BeginDirectSend(dst string, data []byte, noReply bool) (func() error, error) {
+	if dst != "json-send.fixture" && dst != "json-send-reject.fixture" {
+		return l.BeginSend(dst, data)
+	}
+	select {
+	case <-l.stopped:
+		return nil, errors.New("fixture lane closed")
+	default:
+	}
+	args, err := json.Marshal([]any{dst, data != nil, map[string]bool{"noReply": noReply}})
+	if err != nil {
+		return nil, err
+	}
+	if err := l.receive("json-send-enter.fixture", "", args); err != nil {
+		return nil, err
+	}
+	return func() error {
+		select {
+		case <-l.stopped:
+			return errors.New("fixture lane closed")
+		default:
+		}
+		if dst == "json-send-reject.fixture" {
+			if err := l.receive("json-send-rejected.fixture", "", data); err != nil {
+				return err
+			}
+			return errors.New("Fixture send refused.")
+		}
+		return l.receive("json-send-return.fixture", "", data)
+	}, nil
 }
 
 func (l *fixtureLane) Unsubscribe(topic, identifier string) error {
@@ -190,11 +224,10 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 	if l.heldLane == "bulk" && (destination == "transient-once.fixture" || destination == "transient-sequence.fixture") {
 		var notReady bool
 		if destination == "transient-once.fixture" {
-			notReady = !l.transientAttempted
-			l.transientAttempted = true
+			notReady = !l.transientAttempted.Swap(true)
 		} else {
-			l.sequenceEntries++
-			notReady = l.sequenceEntries == 1 || l.sequenceEntries == 2 || l.sequenceEntries == 4
+			n := l.sequenceEntries.Add(1)
+			notReady = n == 1 || n == 2 || n == 4
 		}
 		if notReady {
 			if err := l.receive("attempted-transient.fixture", "", data); err != nil {

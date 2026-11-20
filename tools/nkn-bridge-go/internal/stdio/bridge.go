@@ -60,6 +60,7 @@ type bridge struct {
 	losses               chan string // Only current callbacks enqueue, under publication.
 	lossesDone           chan struct{}
 	newLane              func(identifier string) Lane
+	input                *sendInput
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
 }
 
@@ -169,6 +170,9 @@ func (b *bridge) readCommand(r *bufio.Reader) (bool, error) {
 		line = append(line, chunk[:min(end, left)]...)
 		_, _ = r.Discard(consume)
 		if end > left {
+			if !terminated {
+				b.input.discardBuffered(true) // LF may be in a later, already buffered chunk.
+			}
 			return false, b.emit(oversizedLineError(line))
 		}
 		if terminated {
@@ -406,10 +410,14 @@ type UnsubscribeRejection string
 
 func (e UnsubscribeRejection) Error() string { return string(e) }
 
-func benignUnsubscribeError(err error) bool {
+func jsLowerForASCIIKeywords(text string) string {
 	// JavaScript lowercases İ to i + combining dot; Go's simple lowercase would
 	// turn it into plain i and falsely match the ASCII subscription phrases.
-	msg := strings.ToLower(strings.ReplaceAll(err.Error(), "\u0130", "i\u0307"))
+	return strings.ToLower(strings.ReplaceAll(text, "\u0130", "i\u0307"))
+}
+
+func benignUnsubscribeError(err error) bool {
+	msg := jsLowerForASCIIKeywords(err.Error())
 	return strings.Contains(msg, "duplicate subscription exist in block") ||
 		strings.Contains(msg, "subscription does not exist") ||
 		(strings.Contains(msg, "subscription") && strings.Contains(msg, "doesn't exist")) ||
@@ -438,9 +446,9 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	if operation == "" {
 		return false, reject("Missing cmd.")
 	}
-	// Keep legacy typed validation for non-publish commands. This decode cannot
+	// Keep legacy typed validation for commands not parsed by exact key. It cannot
 	// overwrite the exact selector or correlation ID.
-	if operation != "publish" && json.Unmarshal(line, &c) != nil {
+	if operation != "publish" && operation != "send" && json.Unmarshal(line, &c) != nil {
 		return false, invalidJSON()
 	}
 	switch operation {
@@ -475,6 +483,8 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 			return false, reject("Invalid screen share policy.")
 		}
 		return false, b.setMediaPolicy(c, strings.EqualFold(strings.TrimSpace(policy.Mode), "catch_up_only"), policy.Generation, policy.FlushQueued)
+	case "send":
+		return false, b.directSend(c, fields, reject)
 	case "publish":
 		var topic string
 		if raw := fields["topic"]; raw != nil && json.Unmarshal(raw, &topic) != nil {
@@ -484,7 +494,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		if topic == "" {
 			return false, reject("topic is required.")
 		}
-		payload, reason := decodePublishPayload(fields["payloadBase64"])
+		payload, reason := decodeBase64Payload(fields["payloadBase64"])
 		if reason != "" {
 			return false, reject(reason)
 		}
@@ -539,6 +549,8 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) (runErr error) {
 	b := newBridge(out, diagnostics, newLane)
 	b.out.interruptInput = in
+	b.input = &sendInput{source: in}
+	defer b.input.join()
 	defer func() {
 		b.closeSession()
 		b.finishLosses()
@@ -546,7 +558,7 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 			runErr = err // Preserve the stdout cause, not an interrupted stdin read.
 		}
 	}()
-	r := bufio.NewReaderSize(in, 64*1024)
+	r := bufio.NewReaderSize(b.input, stdinChunkSize)
 	for {
 		first, err := r.Peek(1)
 		if outputErr := b.out.failure(); outputErr != nil {

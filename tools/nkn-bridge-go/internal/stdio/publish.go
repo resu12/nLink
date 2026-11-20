@@ -10,7 +10,7 @@ import (
 
 // raw is an already-validated JSON token. Keep the token rather than a Go
 // string: even an escaped, unpaired surrogate has a low byte in JavaScript.
-func decodePublishPayload(raw json.RawMessage) ([]byte, string) {
+func decodeBase64Payload(raw json.RawMessage) ([]byte, string) {
 	if len(raw) <= 2 || raw[0] != '"' {
 		return nil, "payloadBase64 is required."
 	}

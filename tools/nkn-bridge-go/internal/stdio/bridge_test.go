@@ -688,13 +688,13 @@ func TestPublishBase64UsesJSCodeUnitsAndJSONEscapes(t *testing.T) {
 		{`"\/w=="`, "\xff"},                  // Escaped slash is an alphabet digit.
 		{`"\\u0041Q=="`, "\xbb\x4d\x38\xd5"}, // Literal backslash does not introduce a Unicode escape.
 	} {
-		payload, reason := decodePublishPayload(json.RawMessage(tc.raw))
+		payload, reason := decodeBase64Payload(json.RawMessage(tc.raw))
 		if reason != "" || payload == nil || string(payload) != tc.want {
 			t.Errorf("%s: got %x / %q, want %x", tc.raw, payload, reason, tc.want)
 		}
 	}
 	for _, raw := range []string{"", "null", "123", "[]", `""`} {
-		if data, reason := decodePublishPayload(json.RawMessage(raw)); data != nil || reason != "payloadBase64 is required." {
+		if data, reason := decodeBase64Payload(json.RawMessage(raw)); data != nil || reason != "payloadBase64 is required." {
 			t.Errorf("%q: accepted empty or non-string publish payload", raw)
 		}
 	}
