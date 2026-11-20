@@ -915,6 +915,10 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(bytes, s.GetProperty("payload_bytes_sent").GetInt32());
             Assert.Equal(frames, s.GetProperty("in_flight_max").GetInt32());
             Assert.Equal(bytes, s.GetProperty("in_flight_bytes_max").GetInt32());
+            // Active window: entry 1, entry 2, completion 1, completion 0, tick 0. Idle window: tick 0.
+            Assert.Equal(i == 0 ? 40 : 0, s.GetProperty("worker_utilization_percent").GetInt32());
+            Assert.Equal(i == 0 ? 6 : 2, s.GetProperty("worker_idle_slot_samples").GetInt32());
+            Assert.Equal(i == 0 ? 20 : 0, s.GetProperty("worker_saturation_percent").GetInt32());
         }
         await child.ShutdownAsync();
         Assert.Equal(4, Frames().Count()); // Two SDK entries and two completions.

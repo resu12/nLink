@@ -246,7 +246,7 @@ func TestBulkWindowPeaksFollowHeldSendsAcrossTicks(t *testing.T) {
 			return len(p), nil
 		}), &diag)
 		defer b.closeSession()
-		nextWindow := func(current, currentBytes, peak, peakBytes float64) {
+		nextWindow := func(current, currentBytes, peak, peakBytes, utilization, idleSlots, saturation float64) {
 			t.Helper()
 			synctest.Wait()
 			time.Sleep(bulkSampleWindow)
@@ -255,19 +255,27 @@ func TestBulkWindowPeaksFollowHeldSendsAcrossTicks(t *testing.T) {
 			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
 			windows.Reset()
 			if w["in_flight"] != current || w["in_flight_bytes"] != currentBytes ||
-				w["in_flight_max"] != peak || w["in_flight_bytes_max"] != peakBytes {
-				t.Fatalf("unexpected occupancy or peaks: %v", w)
+				w["in_flight_max"] != peak || w["in_flight_bytes_max"] != peakBytes ||
+				w["worker_utilization_percent"] != utilization || w["worker_idle_slot_samples"] != idleSlots ||
+				w["worker_saturation_percent"] != saturation {
+				t.Fatalf("unexpected occupancy window: %v", w)
 			}
 		}
 		requireOK(t, b.enqueueBulk(b.current, "success", []byte{1, 2, 3}))
 		requireOK(t, b.enqueueBulk(b.current, "retry", []byte{4, 5, 6, 7, 8}))
-		nextWindow(2, 8, 2, 8)
-		nextWindow(2, 8, 2, 8) // No transitions; Node samples current occupancy at the tick.
+		nextWindow(2, 8, 2, 8, 83, 1, 67)   // Sample occupancies: 1, 2, 2.
+		nextWindow(2, 8, 2, 8, 100, 0, 100) // No transitions; Node samples current occupancy at the tick.
 		lane.results["success"] <- nil
 		synctest.Wait()
 		lane.results["retry"] <- nil
-		nextWindow(0, 0, 1, 5) // First observed transition in this window left the five-byte send held.
-		nextWindow(0, 0, 0, 0)
+		nextWindow(0, 0, 1, 5, 17, 5, 0) // First observed transition in this window left the five-byte send held.
+		nextWindow(0, 0, 0, 0, 0, 2, 0)
+
+		requireOK(t, b.enqueueBulk(b.current, "success", []byte{1, 2, 3}))
+		requireOK(t, b.enqueueBulk(b.current, "retry", []byte{4, 5, 6, 7, 8}))
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 1, nil))
+		// Slots at each observation: 2, 2, 1. Utilization uses the final limit and is capped at 100%.
+		nextWindow(2, 8, 2, 8, 100, 1, 67)
 	})
 }
 

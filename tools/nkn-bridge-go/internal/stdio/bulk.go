@@ -74,6 +74,12 @@ type bulkSendCounts struct {
 	payloadBytesEnqueued, payloadBytesSent                                       int64
 }
 
+// Occupancy observations alone do not trigger a retirement flush.
+type bulkOccupancyWindow struct {
+	inFlightMax, inFlightBytesMax                           int
+	samples, inFlightSum, idleSlotSamples, saturatedSamples int
+}
+
 // Unlike media, bulk congestion is not an eviction policy.
 type bulkQueue struct {
 	concurrency      int
@@ -89,8 +95,7 @@ type bulkQueue struct {
 	bytes            int
 	inFlight         int
 	inFlightBytes    int
-	inFlightMax      int // Window observations, not activity that triggers a retirement flush.
-	inFlightBytesMax int
+	occupancy        bulkOccupancyWindow
 	stop             chan struct{}
 	workers          sync.WaitGroup
 }
@@ -123,16 +128,26 @@ func (q *bulkQueue) retirementSnapshot(cleared int) record {
 }
 
 func (q *bulkQueue) observeInFlight() {
-	q.inFlightMax = max(q.inFlightMax, q.inFlight)
-	q.inFlightBytesMax = max(q.inFlightBytesMax, q.inFlightBytes)
+	o := &q.occupancy
+	o.inFlightMax = max(o.inFlightMax, q.inFlight)
+	o.inFlightBytesMax = max(o.inFlightBytesMax, q.inFlightBytes)
+	o.samples++
+	o.inFlightSum += q.inFlight
+	o.idleSlotSamples += max(0, q.concurrency-q.inFlight)
+	if q.inFlight >= q.concurrency {
+		o.saturatedSamples++
+	}
 }
 
 // Consume an accounting window under publication, or after retirement
 // has joined the queue's sampler and workers.
 func (q *bulkQueue) takeSendSummary() record {
 	q.observeInFlight()
-	peak, peakBytes := q.inFlightMax, q.inFlightBytesMax
-	q.inFlightMax, q.inFlightBytesMax = 0, 0
+	o := q.occupancy
+	q.occupancy = bulkOccupancyWindow{}
+	// Node uses the limit at emission for utilization, but the limit at each sample for idle slots and saturation.
+	utilization := min(100, int(math.Round(float64(o.inFlightSum)/float64(o.samples*q.concurrency)*100)))
+	saturation := int(math.Round(float64(o.saturatedSamples) / float64(o.samples) * 100))
 	w := q.counts
 	q.counts = bulkSendCounts{}
 	mode := "fanout"
@@ -144,7 +159,8 @@ func (q *bulkQueue) takeSendSummary() record {
 	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
 		"queue_depth": len(q.waiting), "queued_bytes": q.bytes, "oldest_queued_age_ms": q.oldestQueuedAgeMs(),
 		"in_flight": q.inFlight, "in_flight_bytes": q.inFlightBytes,
-		"in_flight_max": peak, "in_flight_bytes_max": peakBytes,
+		"in_flight_max": o.inFlightMax, "in_flight_bytes_max": o.inFlightBytesMax,
+		"worker_utilization_percent": utilization, "worker_idle_slot_samples": o.idleSlotSamples, "worker_saturation_percent": saturation,
 		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
