@@ -5,16 +5,18 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Lane callbacks in the offline driver are delivered on the command loop.
-// A future concurrent SDK adapter must marshal callbacks onto that same owner.
+// Lanes may call back synchronously from a method or from another goroutine.
 type Lane interface {
-	Start(ready func(address string) error, message func(source, topic string, data []byte) error) error
+	Start(ready func(address string) error, message func(source, topic string, data []byte) error, disconnected func(closed bool) error) error
 	Subscribe(topic string) error
 	Send(destination string, data []byte) error
 	Close()
@@ -23,16 +25,61 @@ type Lane interface {
 var channels = [...]string{"control", "media", "bulk"}
 
 type session struct {
-	lanes     [3]Lane
-	addresses [3]string
-	ready     bool
+	lanes        [3]Lane
+	addresses    [3]string
+	readyEmitted bool
 }
 
 type bridge struct {
-	out     io.Writer
-	newLane func(identifier string) Lane
-	current *session
+	// Hold through an entire record or a change of owner, never across lane methods or stdin reads.
+	publication          chan struct{}
+	out                  protocolOutput
+	diagnosticMu         sync.Mutex
+	diagnostics          io.WriteCloser
+	diagnosticsAbandoned atomic.Bool
+	losses               chan string // Only current callbacks enqueue, under publication.
+	lossesDone           chan struct{}
+	newLane              func(identifier string) Lane
+	current              *session // Only the command loop replaces it; callbacks check it under publication.
 }
+
+// Writes are serialized by publication. The command reader can check failure
+// without waiting for a healthy but backpressured stdout.
+type protocolOutput struct {
+	writer         io.Writer
+	firstErr       atomic.Value
+	interruptInput io.Closer
+}
+
+func (o *protocolOutput) failure() error {
+	err, _ := o.firstErr.Load().(error)
+	return err
+}
+
+func (o *protocolOutput) Write(p []byte) (int, error) {
+	if err := o.failure(); err != nil {
+		return 0, err
+	}
+	n, err := o.writer.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		err = fmt.Errorf("write bridge stdout: %w", err)
+		o.firstErr.Store(err)
+		if o.interruptInput != nil {
+			_ = o.interruptInput.Close()
+		}
+	}
+	return n, err
+}
+
+func newBridge(out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) *bridge {
+	return &bridge{publication: make(chan struct{}, 1), out: protocolOutput{writer: out}, diagnostics: diagnostics, newLane: newLane}
+}
+
+func (b *bridge) lockPublication()   { b.publication <- struct{}{} }
+func (b *bridge) unlockPublication() { <-b.publication }
 
 type command struct {
 	Cmd, Identifier, ConnectID, Topic string
@@ -106,11 +153,93 @@ func (b *bridge) readCommand(r *bufio.Reader) (bool, error) {
 	}
 }
 
-func (b *bridge) emit(r record) error { return json.NewEncoder(b.out).Encode(r) }
+func (b *bridge) emitLocked(r record) error { return json.NewEncoder(&b.out).Encode(r) }
+
+func (b *bridge) emit(r record) error {
+	b.lockPublication()
+	defer b.unlockPublication()
+	return b.emitLocked(r)
+}
+
+// DiagnosticWriteTimeout bounds stderr backpressure, not protocol writes.
+const DiagnosticWriteTimeout = 250 * time.Millisecond
+
+func (b *bridge) abandonDiagnostics() {
+	if b.diagnosticsAbandoned.CompareAndSwap(false, true) {
+		_ = b.diagnostics.Close() // Interrupt the writer without acquiring diagnosticMu.
+	}
+}
+
+func (b *bridge) writeDiagnostic(format string, args ...any) error {
+	b.diagnosticMu.Lock()
+	defer b.diagnosticMu.Unlock()
+	if b.diagnosticsAbandoned.Load() {
+		return nil
+	}
+	_, err := fmt.Fprintf(b.diagnostics, format, args...)
+	return err
+}
+
+// A command rejection is reported synchronously on a healthy pipe. The same
+// deadline covers both a previous loss notice holding the lock and our own I/O.
+func (b *bridge) diagnostic(format string, args ...any) error {
+	if b.diagnosticsAbandoned.Load() {
+		return nil
+	}
+	closed := make(chan struct{})
+	timer := time.AfterFunc(DiagnosticWriteTimeout, func() {
+		b.abandonDiagnostics()
+		close(closed)
+	})
+	err := b.writeDiagnostic(format, args...)
+	if !timer.Stop() {
+		<-closed
+		return nil // The pipe was deliberately abandoned; the command was still rejected.
+	}
+	return err
+}
+
+// Loss of an optional lane is informational. Never stall an inline callback
+// or start one goroutine per event if the parent stops draining stderr.
+func (b *bridge) queueLossLocked(lane, reason string) {
+	if b.diagnosticsAbandoned.Load() {
+		return
+	}
+	if b.losses == nil {
+		b.losses = make(chan string, 16)
+		b.lossesDone = make(chan struct{})
+		go func() {
+			defer close(b.lossesDone)
+			for line := range b.losses {
+				_ = b.writeDiagnostic("%s", line)
+			}
+		}()
+	}
+	select {
+	case b.losses <- fmt.Sprintf("Ignoring %s disconnect while control channel remains authoritative (%s)\n", lane, reason):
+	default: // Drop excess optional observations, never protocol records.
+	}
+}
+
+// Called only after the last session is retired: no callback can enqueue again.
+func (b *bridge) finishLosses() {
+	if b.losses == nil {
+		return
+	}
+	close(b.losses)
+	select {
+	case <-b.lossesDone:
+	case <-time.After(DiagnosticWriteTimeout):
+		b.abandonDiagnostics()
+		<-b.lossesDone
+	}
+}
 
 func (b *bridge) closeSession() {
+	b.lockPublication()
 	s := b.current
 	b.current = nil // Invalidate before Close: a retiring lane can still call back.
+	b.unlockPublication()
 	if s != nil {
 		for _, lane := range s.lanes {
 			lane.Close()
@@ -121,7 +250,6 @@ func (b *bridge) closeSession() {
 func (b *bridge) connect(c command) error {
 	b.closeSession()
 	s := new(session)
-	b.current = s
 	base := strings.TrimSpace(c.Identifier)
 	for i, name := range channels {
 		id := base
@@ -137,33 +265,64 @@ func (b *bridge) connect(c command) error {
 		}
 		s.lanes[i] = b.newLane(id)
 	}
-	if err := b.emit(ack(c)); err != nil {
+	b.lockPublication()
+	b.current = s
+	err := b.emitLocked(ack(c))
+	b.unlockPublication()
+	if err != nil {
 		return err
 	}
 	for i, lane := range s.lanes {
 		err := lane.Start(func(address string) error {
-			if b.current != s || s.ready || address == "" {
+			b.lockPublication()
+			defer b.unlockPublication()
+			if b.current != s || address == "" {
 				return nil
 			}
 			s.addresses[i] = address
+			if s.readyEmitted {
+				return nil
+			}
 			for _, a := range s.addresses {
 				if a == "" {
 					return nil
 				}
 			}
-			s.ready = true
+			s.readyEmitted = true
 			r := record{"event": "ready", "protocol": 2, "channels": channels,
 				"address": s.addresses[0], "controlAddress": s.addresses[0],
 				"mediaAddress": s.addresses[1], "bulkAddress": s.addresses[2]}
 			if c.ConnectID != "" {
 				r["connectId"] = c.ConnectID
 			}
-			return b.emit(r)
+			return b.emitLocked(r)
 		}, func(source, topic string, data []byte) error {
+			var observed int64
+			if i == 1 && topic == "" {
+				observed = time.Now().UnixMilli() // Callback arrival, not time spent waiting for stdout.
+			}
+			b.lockPublication()
+			defer b.unlockPublication()
 			if b.current != s {
 				return nil
 			}
-			return writeMessage(b.out, byte(i), source, topic, data)
+			return writeMessage(&b.out, byte(i), source, topic, data, observed)
+		}, func(closed bool) error {
+			b.lockPublication()
+			defer b.unlockPublication()
+			if b.current != s {
+				return nil
+			}
+			s.addresses[i] = ""
+			reason := "Disconnected"
+			if closed {
+				reason = "Closed"
+			}
+			if i != 0 {
+				b.queueLossLocked(channels[i], reason)
+				return nil
+			}
+			return b.emitLocked(record{"event": "disconnected", "reason": reason})
 		})
 		if err != nil {
 			return err
@@ -175,6 +334,9 @@ func (b *bridge) connect(c command) error {
 func ack(c command) record { return record{"event": "ok", "id": c.ID, "cmd": c.Cmd} }
 
 func (b *bridge) dispatch(line []byte) (stop bool, err error) {
+	if err := b.out.failure(); err != nil {
+		return false, err
+	}
 	var c command
 	if err := json.Unmarshal(line, &c); err != nil {
 		return false, b.emit(record{"event": "error", "id": nil, "cmd": nil, "reason": "Invalid JSON"})
@@ -211,14 +373,24 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	}
 }
 
-// Run owns stdin and stdout until shutdown or EOF. An incomplete final record
-// is not a command. No credentials or real SDK are used by the fixture.
-func Run(in io.Reader, out, diagnostics io.Writer, newLane func(string) Lane) error {
-	b := &bridge{out: out, newLane: newLane}
-	defer b.closeSession()
+// Run owns the child pipes. Closing stdin or stderr must interrupt a blocked
+// Read or Write, respectively. An incomplete final record is not a command.
+func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) (runErr error) {
+	b := newBridge(out, diagnostics, newLane)
+	b.out.interruptInput = in
+	defer func() {
+		b.closeSession()
+		b.finishLosses()
+		if err := b.out.failure(); err != nil {
+			runErr = err // Preserve the stdout cause, not an interrupted stdin read.
+		}
+	}()
 	r := bufio.NewReaderSize(in, 64*1024)
 	for {
 		first, err := r.Peek(1)
+		if outputErr := b.out.failure(); outputErr != nil {
+			return outputErr // A callback may have lost stdout while the command loop was reading.
+		}
 		if err == io.EOF {
 			break
 		}
@@ -227,7 +399,7 @@ func Run(in io.Reader, out, diagnostics io.Writer, newLane func(string) Lane) er
 		}
 		switch first[0] {
 		case 0:
-			if err := b.readSend(r, diagnostics); err != nil {
+			if err := b.readSend(r); err != nil {
 				if err == io.EOF || err == io.ErrUnexpectedEOF {
 					break
 				}

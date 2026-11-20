@@ -6,25 +6,36 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
 )
 
 type recordingLane struct {
 	id           string
 	ready        func(string) error
 	message      func(string, string, []byte) error
+	disconnected func(bool) error
 	closed       int
+	onClose      func()
 	sent         [][]byte
 	destinations []string
 }
 
-func (l *recordingLane) Start(r func(string) error, m func(string, string, []byte) error) error {
-	l.ready, l.message = r, m
+func (l *recordingLane) Start(r func(string) error, m func(string, string, []byte) error, d func(bool) error) error {
+	l.ready, l.message, l.disconnected = r, m, d
 	return nil
 }
-func (l *recordingLane) Close()                 { l.closed++ }
+func (l *recordingLane) Close() {
+	l.closed++
+	if l.onClose != nil {
+		l.onClose()
+	}
+}
 func (l *recordingLane) Subscribe(string) error { return nil }
 func (l *recordingLane) Send(dst string, data []byte) error {
 	l.destinations = append(l.destinations, dst)
@@ -40,13 +51,13 @@ func requireOK(t *testing.T, err error) {
 }
 
 func TestReadinessBelongsToThreeLanesOfCurrentAttempt(t *testing.T) {
-	var out bytes.Buffer
+	var out, diagnostics bytes.Buffer
 	var lanes []*recordingLane
-	b := bridge{out: &out, newLane: func(id string) Lane {
+	b := newBridge(&out, bufferSink{&diagnostics}, func(id string) Lane {
 		l := &recordingLane{id: id}
 		lanes = append(lanes, l)
 		return l
-	}}
+	})
 	c := command{Cmd: "connect", ID: json.RawMessage("12345678901234567890"), Identifier: "alpha", ConnectID: "same-id"}
 	requireOK(t, b.connect(c))
 	requireOK(t, lanes[0].ready("old-control"))
@@ -58,12 +69,25 @@ func TestReadinessBelongsToThreeLanesOfCurrentAttempt(t *testing.T) {
 		}
 		requireOK(t, old.ready("stale"))
 		requireOK(t, old.message("stale", "topic", []byte{1}))
+		requireOK(t, old.disconnected(true))
 	}
 	requireOK(t, lanes[5].ready("b"))
+	requireOK(t, lanes[5].disconnected(false))
 	requireOK(t, lanes[3].ready("c"))
 	requireOK(t, lanes[3].ready("c"))
 	requireOK(t, lanes[4].ready("m"))
 	requireOK(t, lanes[4].ready("m"))
+	if b.current.readyEmitted {
+		t.Fatal("emitted ready using the disconnected bulk lane")
+	}
+	requireOK(t, lanes[5].ready("b2"))
+	requireOK(t, lanes[4].disconnected(true))
+	requireOK(t, lanes[4].ready("m2")) // Rejoining must not emit another ready for the same attempt.
+	b.closeSession()
+	b.finishLosses()
+	if got := diagnostics.String(); got != "Ignoring bulk disconnect while control channel remains authoritative (Disconnected)\nIgnoring media disconnect while control channel remains authoritative (Closed)\n" {
+		t.Fatalf("unexpected disconnect diagnostics: %q", got)
+	}
 	dec := json.NewDecoder(&out)
 	for range 2 {
 		var r map[string]json.RawMessage
@@ -75,7 +99,7 @@ func TestReadinessBelongsToThreeLanesOfCurrentAttempt(t *testing.T) {
 	var ready map[string]any
 	requireOK(t, dec.Decode(&ready))
 	if ready["event"] != "ready" || ready["connectId"] != "same-id" || ready["controlAddress"] != "c" ||
-		ready["mediaAddress"] != "m" || ready["bulkAddress"] != "b" {
+		ready["mediaAddress"] != "m" || ready["bulkAddress"] != "b2" {
 		t.Fatalf("wrong ready: %v", ready)
 	}
 	if err := dec.Decode(&ready); err != io.EOF {
@@ -85,6 +109,126 @@ func TestReadinessBelongsToThreeLanesOfCurrentAttempt(t *testing.T) {
 
 func sendFrame(payload []byte) []byte {
 	return sendFrameTo("peer", payload)
+}
+
+// Pause a bulk callback after the consumer can see seven bytes of its header.
+// The test inspects the buffer only at synchronization barriers.
+type splitOutput struct {
+	bytes.Buffer
+	entered, resume chan struct{}
+}
+
+func (w *splitOutput) Write(p []byte) (int, error) {
+	if len(p) >= 16 && p[0] == 0 && p[3] == 2 {
+		w.Buffer.Write(p[:7])
+		close(w.entered)
+		<-w.resume
+		w.Buffer.Write(p[7:])
+		return len(p), nil
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestCallbackPublicationDuringOverlap(t *testing.T) {
+	for _, next := range []string{"media", "ping", "replace"} {
+		t.Run(next, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				out := &splitOutput{entered: make(chan struct{}), resume: make(chan struct{})}
+				var diag bytes.Buffer
+				var lanes []*recordingLane
+				b := newBridge(out, bufferSink{&diag}, func(id string) Lane {
+					l := &recordingLane{id: id}
+					lanes = append(lanes, l)
+					return l
+				})
+				c := command{Cmd: "connect", ID: json.RawMessage(`"attempt-1"`), ConnectID: "same"}
+				requireOK(t, b.connect(c))
+				out.Reset()
+				payload := []byte{0xff, 0, '\n', 4}
+				first := sendFrameTo("old", payload)
+				first[2] = 2 // Expected bulk MESSAGE, not a SEND.
+				firstDone, nextDone := make(chan error, 1), make(chan error, 1)
+				old := lanes[0]
+				var closeErr error
+				old.onClose = func() {
+					closeErr = errors.Join(old.ready("closing"), old.message("closing", "", payload), old.disconnected(true))
+				}
+				go func() { firstDone <- lanes[2].message("old", "", payload) }()
+				<-out.entered
+				observed := time.Now().UnixMilli()
+				go func() {
+					switch next {
+					case "media":
+						nextDone <- lanes[1].message("media", "", payload)
+					case "ping":
+						_, err := b.dispatch([]byte(`{"cmd":"ping","id":"interleaved"}`))
+						nextDone <- err
+					case "replace":
+						c.ID = json.RawMessage(`"attempt-2"`)
+						nextDone <- b.connect(c)
+					}
+				}()
+				synctest.Wait()
+				var retiredDone chan error
+				if next == "replace" {
+					// Replacement is already waiting; these callbacks arrive before the original write finishes.
+					retiredDone = make(chan error, 1)
+					go func() {
+						retiredDone <- errors.Join(old.message("queued-old", "", payload), old.disconnected(false))
+					}()
+					synctest.Wait()
+				}
+				if !bytes.Equal(out.Bytes(), first[:7]) || old.closed != 0 {
+					t.Errorf("%s wrote or retired the owner during its incomplete frame", next)
+				}
+				time.Sleep(time.Second) // Virtual time: the waiting media callback has already arrived.
+				close(out.resume)
+				requireOK(t, <-firstDone)
+				requireOK(t, <-nextDone)
+				if retiredDone != nil {
+					requireOK(t, <-retiredDone)
+				}
+				requireOK(t, closeErr)
+				if !bytes.HasPrefix(out.Bytes(), first) {
+					t.Fatal("first binary record was split or altered")
+				}
+				tail := out.Bytes()[len(first):]
+				switch next {
+				case "media":
+					secondary := "ver=4;b=" + strconv.FormatInt(observed, 10)
+					want := sendFrameTo("media"+secondary, payload)
+					want[2], want[3] = 2, 1
+					binary.LittleEndian.PutUint16(want[6:], 5)
+					binary.LittleEndian.PutUint16(want[8:], uint16(len(secondary)))
+					if !bytes.Equal(tail, want) {
+						t.Fatal("wrong media frame, callback timestamp, or extra output")
+					}
+				case "ping", "replace":
+					var r map[string]any
+					requireOK(t, json.Unmarshal(tail, &r)) // Exactly one JSON record after the complete frame.
+					if next == "ping" {
+						if r["type"] != "pong" || r["id"] != "interleaved" {
+							t.Fatal(r)
+						}
+						return
+					}
+					if r["event"] != "ok" || r["cmd"] != "connect" || r["id"] != "attempt-2" || old.closed != 1 {
+						t.Fatal(r)
+					}
+					out.Reset()
+					requireOK(t, old.message("late", "", payload))
+					requireOK(t, old.disconnected(false))
+					requireOK(t, lanes[1].disconnected(false))
+					requireOK(t, lanes[3].message("new", "", payload))
+					want := sendFrameTo("new", payload)
+					want[2], want[3] = 2, 0
+					if !bytes.Equal(out.Bytes(), want) || diag.Len() != 0 {
+						t.Fatal("replacement output was lost or contaminated")
+					}
+				}
+			})
+		})
+	}
 }
 
 func sendFrameTo(destination string, payload []byte) []byte {
@@ -102,7 +246,7 @@ func TestBinarySendUsesNodeDestinationWhitespace(t *testing.T) {
 		in.Write(sendFrameTo(dst, []byte{1}))
 	}
 	var bulk recordingLane
-	requireOK(t, Run(&in, &out, &diag, func(id string) Lane {
+	requireOK(t, runBuffered(&in, &out, &diag, func(id string) Lane {
 		if id == "trim-bulk" {
 			return &bulk
 		}
@@ -125,7 +269,7 @@ func TestBinarySendBoundaryPreservesNextCommandAndDestination(t *testing.T) {
 	in.Write(sendFrame(append(bytes.Clone(payload), 1)))
 	in.WriteString("{\"cmd\":\"ping\",\"id\":\"after\"}\n")
 	var lanes []*recordingLane
-	requireOK(t, Run(&in, &out, &diagnostics, func(id string) Lane {
+	requireOK(t, runBuffered(&in, &out, &diagnostics, func(id string) Lane {
 		l := &recordingLane{id: id}
 		lanes = append(lanes, l)
 		return l
@@ -143,7 +287,7 @@ func TestPartialEOFDoesNotDispatch(t *testing.T) {
 	frame := sendFrame([]byte{1, 2, 3})
 	for _, partial := range [][]byte{[]byte(`{"cmd":"ping"}`), frame[:1], frame[:15], frame[:len(frame)-1]} {
 		var out, diagnostics bytes.Buffer
-		requireOK(t, Run(bytes.NewReader(partial), &out, &diagnostics, nil))
+		requireOK(t, runBuffered(bytes.NewReader(partial), &out, &diagnostics, nil))
 		if strings.TrimSpace(out.String()) != `{"event":"disconnected","reason":"shutdown"}` || diagnostics.Len() != 0 {
 			t.Fatalf("partial input dispatched: %s / %s", out.String(), diagnostics.String())
 		}
@@ -167,7 +311,7 @@ func TestMixedFramesWithKnownReadBoundaries(t *testing.T) {
 			}
 			var bulk recordingLane
 			var out, diag bytes.Buffer
-			requireOK(t, Run(input, &out, &diag, func(id string) Lane {
+			requireOK(t, runBuffered(input, &out, &diag, func(id string) Lane {
 				if id == "split-bulk" {
 					return &bulk
 				}
@@ -197,7 +341,7 @@ func TestInvalidHeaderDropsOnlyBufferedInput(t *testing.T) {
 	binary.LittleEndian.PutUint32(header[10:], 1<<30) // The version is invalid; never drain this length.
 	first := append(header, []byte("{\"cmd\":\"ping\",\"id\":\"discarded\"}\n")...)
 	var out, diag bytes.Buffer
-	requireOK(t, Run(io.MultiReader(bytes.NewReader(first), strings.NewReader("{\"cmd\":\"ping\",\"id\":\"next\"}\n")), &out, &diag, nil))
+	requireOK(t, runBuffered(io.MultiReader(bytes.NewReader(first), strings.NewReader("{\"cmd\":\"ping\",\"id\":\"next\"}\n")), &out, &diag, nil))
 	if !strings.Contains(diag.String(), "Unsupported binary frame protocol: 99") ||
 		strings.Contains(out.String(), "discarded") || !strings.Contains(out.String(), `"id":"next"`) {
 		t.Fatalf("unexpected recovery: %s / %s", &out, &diag)
@@ -223,7 +367,7 @@ func TestJSONLimitKeepsOnlyTheNextRecord(t *testing.T) {
 				input = strings.NewReader(line + next)
 			}
 			var out, diag bytes.Buffer
-			requireOK(t, Run(input, &out, &diag, nil))
+			requireOK(t, runBuffered(input, &out, &diag, nil))
 			dec := json.NewDecoder(&out)
 			var first, pong, end map[string]any
 			requireOK(t, dec.Decode(&first))
@@ -246,6 +390,257 @@ func TestJSONLimitKeepsOnlyTheNextRecord(t *testing.T) {
 	}
 }
 
+type writeFunc func([]byte) (int, error)
+
+func (f writeFunc) Write(p []byte) (int, error) { return f(p) }
+
+type bufferSink struct{ io.Writer }
+
+func (bufferSink) Close() error { return nil }
+
+func runBuffered(in io.Reader, out, diag io.Writer, lane func(string) Lane) error {
+	return Run(io.NopCloser(in), out, bufferSink{diag}, lane)
+}
+
+// A cancelled read is allowed to return bytes already in flight.
+type inputWithTail struct {
+	io.ReadCloser
+	tail []byte
+}
+
+func (in *inputWithTail) Read(p []byte) (int, error) {
+	n, err := in.ReadCloser.Read(p)
+	if n == 0 && err != nil && len(in.tail) > 0 {
+		n = copy(p, in.tail)
+		in.tail = in.tail[n:]
+		return n, nil
+	}
+	return n, err
+}
+
+func TestAsyncStdoutFailureWakesInput(t *testing.T) {
+	frame := sendFrame([]byte{1, 2, 3})
+	for _, tc := range []struct {
+		name         string
+		prefix, tail []byte
+	}{
+		{"idle", nil, nil},
+		{"partial-send", frame[:len(frame)-1], nil},
+		{"send-completes-on-interrupt", frame[:len(frame)-1], frame[len(frame)-1:]},
+		{"connect-completes-on-interrupt", []byte(`{"cmd":"connect"}`), []byte{'\n'}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, input := io.Pipe()
+				defer input.Close()
+				in := &inputWithTail{r, tc.tail}
+				var lanes []*recordingLane
+				writes := 0
+				out := writeFunc(func(p []byte) (int, error) {
+					writes++
+					if p[0] == 0 {
+						return 7, io.ErrClosedPipe
+					}
+					return len(p), nil
+				})
+				done := make(chan error, 1)
+				go func() {
+					done <- Run(in, out, bufferSink{io.Discard}, func(string) Lane {
+						l := &recordingLane{}
+						lanes = append(lanes, l)
+						return l
+					})
+				}()
+				_, err := input.Write(append([]byte("{\"cmd\":\"connect\"}\n"), tc.prefix...))
+				requireOK(t, err)
+				synctest.Wait()
+				if len(lanes) != 3 {
+					t.Fatal("connect did not start its three lanes")
+				}
+				failed := lanes[1].message("peer", "", []byte{1})
+				if !errors.Is(failed, io.ErrClosedPipe) {
+					t.Fatal(failed)
+				}
+				synctest.Wait()
+				select {
+				case err = <-done:
+				default:
+					t.Error("Run did not return while the parent kept stdin open")
+					input.Close()
+					err = <-done
+				}
+				if err != failed || writes != 2 || len(lanes) != 3 {
+					t.Errorf("wanted original callback error, 2 writes and 3 lanes; got %v, %d, %d", err, writes, len(lanes))
+				}
+				for _, l := range lanes {
+					if l.closed != 1 || len(l.sent) != 0 {
+						t.Fatalf("closed=%d sent=%d", l.closed, len(l.sent))
+					}
+				}
+			})
+		})
+	}
+}
+
+// Exercise the same OS pipe Close used for the child process, not only io.Pipe.
+func TestAsyncStdoutFailureClosesOSInputPipe(t *testing.T) {
+	in, input, err := os.Pipe()
+	requireOK(t, err)
+	defer input.Close()
+	defer in.Close()
+	staged := make(chan func(string, string, []byte) error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(in, writeFunc(func(p []byte) (int, error) {
+			if p[0] == 0 {
+				return 7, io.ErrClosedPipe
+			}
+			return len(p), nil
+		}), bufferSink{io.Discard}, func(string) Lane { return &callbackLane{staged: staged} })
+	}()
+	_, err = io.WriteString(input, "{\"cmd\":\"connect\"}\n")
+	requireOK(t, err)
+	var message func(string, string, []byte) error
+	for range 3 {
+		message = <-staged
+	}
+	failed := make(chan error, 1)
+	go func() { failed <- message("peer", "", []byte{1}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrClosedPipe) || err != <-failed {
+			t.Fatal("original stdout failure not returned")
+		}
+	case <-time.After(5 * time.Second):
+		input.Close() // Rescue a broken implementation, not a prerequisite for success.
+		t.Fatal("still blocked with parent stdin open")
+	}
+}
+
+type callbackLane struct {
+	recordingLane
+	staged chan<- func(string, string, []byte) error
+}
+
+func (l *callbackLane) Start(_ func(string) error, m func(string, string, []byte) error, _ func(bool) error) error {
+	l.staged <- m
+	return nil
+}
+
+func TestBlockedOptionalDiagnosticAllowsPongAndReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		entered, resume := make(chan struct{}), make(chan struct{})
+		var lanes []*recordingLane
+		b := newBridge(&out, bufferSink{writeFunc(func(p []byte) (int, error) {
+			close(entered)
+			<-resume
+			return diag.Write(p)
+		})}, func(string) Lane {
+			l := &recordingLane{}
+			lanes = append(lanes, l)
+			return l
+		})
+		requireOK(t, b.connect(command{Cmd: "connect"}))
+		out.Reset()
+		loss := make(chan error, 1)
+		go func() { loss <- lanes[1].disconnected(false) }()
+		<-entered
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.dispatch([]byte(`{"cmd":"ping","id":"p"}`))
+			if err == nil {
+				err = b.connect(command{Cmd: "connect", ID: json.RawMessage(`"new"`)})
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			requireOK(t, err)
+			if !strings.Contains(out.String(), `"type":"pong"`) || !strings.Contains(out.String(), `"id":"new"`) || lanes[0].closed != 1 {
+				t.Errorf("missing pong or replacement while stderr was blocked: %q", out.String())
+			}
+		default:
+			t.Error("blocked stderr stalled protocol publication or replacement")
+		}
+		close(resume)
+		requireOK(t, <-loss)
+		b.closeSession()
+		b.finishLosses()
+		if diag.String() != "Ignoring media disconnect while control channel remains authoritative (Disconnected)\n" {
+			t.Fatalf("lost or altered diagnostic: %q", diag.String())
+		}
+	})
+}
+
+type loopbackLane struct{ recordingLane }
+
+func (l *loopbackLane) Send(dst string, p []byte) error { return l.message(dst, "", p) }
+func (l *loopbackLane) Subscribe(topic string) error    { return l.message("peer", topic, []byte{1}) }
+
+func TestLoopbackPartialStdoutIsTerminal(t *testing.T) {
+	for _, via := range []string{"send", "subscribe"} {
+		t.Run(via, func(t *testing.T) {
+			var in, diag bytes.Buffer
+			in.WriteString("{\"cmd\":\"connect\"}\n")
+			if via == "send" {
+				in.Write(sendFrame([]byte{1}))
+			} else {
+				in.WriteString("{\"cmd\":\"subscribe\",\"topic\":\"t\"}\n")
+			}
+			in.WriteString("{\"cmd\":\"ping\"}\n{\"cmd\":\"shutdown\"}\n")
+			failed, laterWrites := false, 0
+			out := writeFunc(func(p []byte) (int, error) {
+				if failed {
+					laterWrites++
+				} else if p[0] == 0 {
+					failed = true
+					return 7, io.ErrClosedPipe
+				}
+				return len(p), nil
+			})
+			var lanes []*loopbackLane
+			err := runBuffered(&in, out, &diag, func(string) Lane {
+				l := &loopbackLane{}
+				lanes = append(lanes, l)
+				return l
+			})
+			if !failed || !errors.Is(err, io.ErrClosedPipe) || laterWrites != 0 || diag.Len() != 0 {
+				t.Fatalf("failed=%t run error=%v subsequent writes=%d diagnostics=%q", failed, err, laterWrites, diag.String())
+			}
+			for _, l := range lanes {
+				if l.closed != 1 {
+					t.Fatal("lane not closed exactly once")
+				}
+			}
+		})
+	}
+}
+
+func TestShortJSONWriteStopsLaterCallbackAndReply(t *testing.T) {
+	writes := 0
+	var lanes []*recordingLane
+	b := newBridge(writeFunc(func(p []byte) (int, error) {
+		writes++
+		if writes == 2 { // First connect ACK succeeds; the next record is torn.
+			return 3, nil
+		}
+		return len(p), nil
+	}), bufferSink{io.Discard}, func(string) Lane {
+		l := &recordingLane{}
+		lanes = append(lanes, l)
+		return l
+	})
+	requireOK(t, b.connect(command{Cmd: "connect"}))
+	_, first := b.dispatch([]byte(`{"cmd":"ping"}`))
+	second := lanes[0].message("peer", "", []byte{1})
+	_, third := b.dispatch([]byte(`{"cmd":"ping"}`))
+	if !errors.Is(first, io.ErrShortWrite) || second != first || third != first || writes != 2 {
+		t.Fatalf("errors=%v/%v/%v underlying writes=%d", first, second, third, writes)
+	}
+}
+
 type rejectingLane struct{ recordingLane }
 
 func (*rejectingLane) Subscribe(string) error    { return errors.New("private SDK detail") }
@@ -256,7 +651,7 @@ func TestLaneRejectionLeavesCommandLoopAlive(t *testing.T) {
 	in.WriteString("{\"cmd\":\"connect\"}\n{\"cmd\":\"subscribe\",\"topic\":\"test\",\"id\":7}\n")
 	in.Write(sendFrame([]byte{1}))
 	in.WriteString("{\"cmd\":\"ping\",\"id\":8}\n")
-	requireOK(t, Run(&in, &out, &diag, func(string) Lane { return &rejectingLane{} }))
+	requireOK(t, runBuffered(&in, &out, &diag, func(string) Lane { return &rejectingLane{} }))
 	dec := json.NewDecoder(&out)
 	var ack, failure, pong, end map[string]any
 	for _, r := range []*map[string]any{&ack, &failure, &pong, &end} {

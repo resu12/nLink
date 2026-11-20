@@ -151,6 +151,131 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         from eof in new[] { false, true }
         select new object[] { child[0], cut.Kind, cut.Offset, eof };
 
+    public static IEnumerable<object[]> MediaCallbacks() =>
+        from child in TranscriptChildren()
+        from topic in new[] { false, true }
+        select new object[] { child[0], topic };
+
+    public static IEnumerable<object[]> LaneLossCases() =>
+        from child in TranscriptChildren()
+        from lane in new[] { "control", "media", "bulk" }
+        from signal in new[] { "disconnect", "close" }
+        select new object[] { child[0], lane, signal };
+
+    [Theory]
+    [MemberData(nameof(LaneLossCases))]
+    public async Task LaneLoss_OnlyControlSignalsAdapterDisconnect(string implementation, string lane, string signal)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var channel = Enum.Parse<NknBridgeChannel>(lane, ignoreCase: true);
+        var controlLost = channel == NknBridgeChannel.Control;
+        var reason = signal == "close" ? "Closed" : "Disconnected";
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(signal + ".fixture", new byte[] { 1 }, channel));
+        await child.WaitAsync(() => !child.Errors.IsEmpty || child.CountEvent("disconnected") > 0 || !child.LaneLossDiagnostics.IsEmpty);
+        Assert.Empty(child.Errors);
+        Assert.Equal(controlLost ? 1 : 0, child.CountEvent("disconnected"));
+        if (controlLost) Assert.Empty(child.LaneLossDiagnostics);
+        else Assert.EndsWith($"Ignoring {lane} disconnect while control channel remains authoritative ({reason})",
+            Assert.Single(child.LaneLossDiagnostics));
+
+        byte[] payload = [0, 0xff, 10];
+        if (!controlLost)
+        {
+            await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", payload, NknBridgeChannel.Control));
+            await child.WaitAsync(() => child.Transcript.Any(entry => entry.Frame is not null));
+        }
+        await child.WriteAsync(Ping("after-loss"));
+        await child.WaitAsync(() => child.HasPong("after-loss"));
+        await child.ShutdownAsync();
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Equal(1, child.CountEvent("ready"));
+        Assert.Equal(controlLost ? new[] { reason, "shutdown" } : new[] { "shutdown" },
+            WithTextField(child.Output, "event", "disconnected").Select(r => r.GetProperty("reason").GetString()));
+
+        var identity = new NknIdentity("lane-loss", "lane-loss.fixture");
+        var options = LoadNknOptionsWithOverrides(Path.Combine(Path.GetTempPath(), $"nlink-{Guid.NewGuid():N}", "id.json"), identity.Identifier);
+        using var adapter = new RealNknClientAdapter(identity, options);
+        var lost = 0;
+        var messages = new List<NknIncomingMessage>();
+        adapter.Disconnected += (_, _) => lost++;
+        adapter.MessageReceived += (_, msg) => messages.Add(msg);
+        foreach (var (json, frame) in child.Transcript)
+        {
+            if (frame is not null) adapter.HandleBinaryBridgeFrameForTests(frame);
+            else
+            {
+                var record = json!.Value;
+                if (record.TryGetProperty("event", out var e) && e.ValueEquals("disconnected") &&
+                    record.GetProperty("reason").ValueEquals("shutdown")) break;
+                adapter.HandleStdoutJsonLineForTests(record.GetRawText());
+            }
+        }
+        Assert.Equal(controlLost ? 1 : 0, lost);
+        if (controlLost) Assert.Empty(messages);
+        else
+        {
+            var message = Assert.Single(messages);
+            Assert.Equal(NknBridgeChannel.Control, message.Channel);
+            Assert.Equal("loopback.fixture", message.Source);
+            Assert.Equal(payload, message.Payload);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(MediaCallbacks))]
+    public async Task MediaCallback_PreservesBytesAndSeparatesObservationFromTopic(string implementation, bool isTopic)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var source = isTopic ? "topic-loopback.fixture" : "loopback.fixture";
+        byte[] payload = [0, 10, 13, 0x80, 0xff];
+        await child.WriteAsync(Ping("before-media"));
+        await child.WaitAsync(() => child.HasPong("before-media"));
+        var beforeSend = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(source, payload, NknBridgeChannel.Media));
+        await child.WaitAsync(() => child.Transcript.Any(entry => entry.Frame is not null));
+        await child.WriteAsync(Ping("after-media"));
+        await child.WaitAsync(() => child.HasPong("after-media"));
+        await child.ShutdownAsync();
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+        var frame = Assert.Single(child.Transcript.Select(entry => entry.Frame).OfType<BridgeBinaryFrame>());
+        Assert.Equal(BridgeBinaryFrameKind.Message, frame.Kind);
+        Assert.Equal(isTopic ? BridgeBinaryProtocol.IsTopicFlag : (byte)0, frame.Flags);
+
+        var identity = new NknIdentity("media-framing", "media-framing.fixture");
+        var options = LoadNknOptionsWithOverrides(Path.Combine(Path.GetTempPath(), $"nlink-{Guid.NewGuid():N}", "id.json"), identity.Identifier);
+        using var adapter = new RealNknClientAdapter(identity, options); // Receive only: do not start its supervisor.
+        var messages = new List<NknIncomingMessage>();
+        adapter.MessageReceived += (_, message) => messages.Add(message);
+        adapter.HandleBinaryBridgeFrameForTests(frame);
+        var message = Assert.Single(messages);
+        Assert.Equal(NknBridgeChannel.Media, message.Channel);
+        Assert.Equal(source, message.Source);
+        Assert.Equal(payload, message.Payload);
+        Assert.Equal(isTopic, message.IsTopic);
+        Assert.Equal(frame.BinaryFrameDecodedUtcMs, message.BinaryFrameDecodedUtcMs);
+        Assert.InRange(message.BinaryFrameDecodedUtcMs, beforeSend, message.BridgeIngressObservedUtcMs);
+        if (isTopic)
+        {
+            Assert.Equal("ver=4;b=123", frame.SecondaryText);
+            Assert.Equal(frame.SecondaryText, message.Topic);
+            Assert.Equal(0, message.BridgeMessageObservedUtcMs);
+        }
+        else
+        {
+            Assert.Null(message.Topic);
+            // Bound b with the child's own clock, not the .NET reader's clock.
+            long PongTime(string id) => Assert.Single(WithTextField(WithTextField(child.Output, "type", "pong"), "id", id))
+                .GetProperty("ts").GetInt64();
+            Assert.InRange(message.BridgeMessageObservedUtcMs, PongTime("before-media"), PongTime("after-media"));
+            Assert.Equal(FormattableString.Invariant($"ver=4;b={message.BridgeMessageObservedUtcMs}"), frame.SecondaryText);
+        }
+        Assert.All(new[] { message.SocketDataEventEmittedUtcMs, message.WsReceiverWriteEnteredUtcMs,
+            message.WsMessageEmittedUtcMs, message.SdkHandleMsgEnteredUtcMs, message.ClientMessageDispatchUtcMs,
+            message.MultiClientMessageDispatchUtcMs }, stamp => Assert.Equal(0, stamp));
+    }
+
     [Theory]
     [MemberData(nameof(ValidFrameCuts))]
     public async Task ValidFrames_CompleteOnceOrDiscardAtEof(string implementation, string kind, int cut, bool eof)
@@ -407,12 +532,15 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         public ConcurrentQueue<(JsonElement? Json, BridgeBinaryFrame? Frame)> Transcript { get; } = new();
         public IEnumerable<JsonElement> Output => Transcript.Where(entry => entry.Json.HasValue).Select(entry => entry.Json!.Value);
         public ConcurrentQueue<string> Errors { get; } = new();
+        public ConcurrentQueue<string> LaneLossDiagnostics { get; } = new();
 
         private FramingChild(Process process)
         {
             this.process = process;
             process.ErrorDataReceived += (_, e) =>
             {
+                if (e.Data is { } loss && loss.Contains(" disconnect while control channel remains authoritative (", StringComparison.Ordinal))
+                    LaneLossDiagnostics.Enqueue(loss);
                 if (e.Data is { } line && (line.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains("Invalid", StringComparison.OrdinalIgnoreCase))) Errors.Enqueue(line);
             };
