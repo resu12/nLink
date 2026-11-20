@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -44,9 +45,9 @@ func TestControlReleasePublishesOnlyItsHeldEchoBeforeReturning(t *testing.T) {
 	_ = makeLane("peer-media")
 	bulk := makeLane("peer-bulk")
 	var seen []string
-	err := bulk.Start(func(string) error { return nil }, func(src, _ string, data []byte) error {
+	err := bulk.Start(func(string) error { return nil }, func(src, _ string, data []byte) (bool, error) {
 		seen = append(seen, src+":"+string(data))
-		return nil
+		return true, nil
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -75,19 +76,226 @@ func TestControlReleasePublishesOnlyItsHeldEchoBeforeReturning(t *testing.T) {
 	}
 }
 
+func TestFanoutFailedAdmissionPreservesNotReadyOnce(t *testing.T) {
+	for _, failure := range []string{"occupied", "oversized-marker"} {
+		t.Run(failure, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Connect the fixture to the real marker encoder, including its 64 KiB limit.
+				in, input := io.Pipe()
+				stderr, diagnostic := io.Pipe()
+				defer stderr.Close()
+				var out bytes.Buffer
+				var control stdio.Lane
+				var bulk *roundRobinLane
+				done := make(chan error, 1)
+				lanes := newFixtureLanes()
+				go func() {
+					done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
+						l := lanes(id)
+						switch id {
+						case "round-robin-fixture":
+							control = l
+						case "round-robin-fixture-bulk":
+							bulk = l.(*roundRobinLane)
+						}
+						return l
+					})
+				}()
+				defer func() {
+					input.Close()
+					if err := <-done; err != nil {
+						t.Error(err)
+					}
+				}()
+				if _, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"round-robin-fixture\"}\n"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				const once = "rr-fanout-not-ready-once.fixture"
+				payload := []byte{0, 255, 10, 13, 128}
+				release := func() error {
+					_, err := control.BeginSend("release-bulk-fanout.fixture", nil)
+					return err
+				}
+				if failure == "occupied" {
+					owner, err := bulk.BeginDirectSend("rr-fanout-refused.fixture", payload, true)
+					if owner == nil || err != nil {
+						t.Fatalf("first hold: %v", err)
+					}
+					if wait, err := bulk.BeginDirectSend(once, payload, true); wait != nil || err == nil || err.Error() != "fanout gate already occupied" {
+						t.Fatalf("busy admission: wait=%t err=%v", wait != nil, err)
+					}
+					if bytes.Count(out.Bytes(), []byte("bulk-fanout-call.fixture")) != 2 {
+						t.Error("the busy SDK call did not publish its marker")
+					}
+					if err := release(); err != nil {
+						t.Fatal(err)
+					}
+					if err := owner(); err == nil || err.Error() != "Fixture fanout refused." {
+						t.Fatalf("wrong owner's release: %v", err)
+					}
+				} else {
+					if wait, err := bulk.BeginDirectSend(once, make([]byte, 64<<10), true); wait != nil || err == nil || err.Error() != "message exceeds protocol v2 limits" {
+						t.Fatalf("oversized marker: wait=%t err=%v", wait != nil, err)
+					}
+					if err := release(); err == nil {
+						t.Error("failed marker left a releasable gate")
+					}
+				}
+				wait, err := bulk.BeginDirectSend(once, payload, true)
+				if wait == nil || err != nil {
+					t.Fatalf("first admitted not-ready outcome lost: wait=%t err=%v", wait != nil, err)
+				}
+				if err := release(); err != nil {
+					t.Fatal(err)
+				}
+				if err := wait(); !errors.Is(err, stdio.ErrBulkNotReady) {
+					t.Fatalf("not-ready release: %v", err)
+				}
+				if wait, err := bulk.BeginDirectSend(once, payload, true); wait != nil || err != nil {
+					t.Fatalf("outcome was not one-shot: wait=%t err=%v", wait != nil, err)
+				}
+			})
+		})
+	}
+}
+
+func TestReconnectRejectsFanoutRetryWaitingForAdmission(t *testing.T) {
+	checkFanoutRetryAtReconnect(t, "admission")
+}
+
+func TestReconnectCountsFanoutRetryOnlyIfMarkerPublished(t *testing.T) {
+	for _, boundary := range []string{"before-publication", "after-publication"} {
+		t.Run(boundary, func(t *testing.T) { checkFanoutRetryAtReconnect(t, boundary) })
+	}
+}
+
+func checkFanoutRetryAtReconnect(t *testing.T, boundary string) {
+	synctest.Test(t, func(t *testing.T) {
+		in, input := io.Pipe()
+		stderr, diagnostic := io.Pipe()
+		defer stderr.Close()
+		go io.Copy(io.Discard, stderr)
+		var out bytes.Buffer
+		var old *roundRobinLane
+		done := make(chan error, 1)
+		lanes := newFixtureLanes()
+		go func() {
+			done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
+				l := lanes(id)
+				if id == "round-robin-fixture-bulk" {
+					old = l.(*roundRobinLane)
+				}
+				return l
+			})
+		}()
+		defer func() {
+			input.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		write := func(frame []byte) {
+			t.Helper()
+			if _, err := input.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		send := func(lane byte, dst string) {
+			h := make([]byte, 16)
+			h[1], h[2], h[3] = 2, 1, lane
+			binary.LittleEndian.PutUint16(h[6:], uint16(len(dst)))
+			binary.LittleEndian.PutUint32(h[10:], 1)
+			write(append(append(h, dst...), 42))
+		}
+		write([]byte("{\"cmd\":\"connect\",\"identifier\":\"round-robin-fixture\"}\n{\"cmd\":\"setBulkSendPolicy\",\"mode\":\"round_robin\",\"concurrency\":4}\n"))
+		send(2, "rr-reject-all.fixture") // An independent fanout really succeeded.
+		send(2, "rr-fanout-not-ready-once.fixture")
+		send(0, "release-bulk-fanout.fixture")
+		if old == nil {
+			t.Fatal("round-robin bulk lane did not start")
+		}
+		var release func()
+		var atMarker bool
+		if boundary == "admission" {
+			old.fanout.lock()
+			release = old.fanout.unlock
+		} else {
+			allow := make(chan struct{})
+			release = func() { close(allow) }
+			publish := old.message
+			old.message = func(src, topic string, data []byte) (bool, error) {
+				if src != "bulk-fanout-call.fixture" {
+					return publish(src, topic, data)
+				}
+				atMarker = true
+				if boundary == "before-publication" {
+					<-allow
+				}
+				published, err := publish(src, topic, data)
+				if boundary == "after-publication" {
+					<-allow
+				}
+				return published, err
+			}
+		}
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+		time.Sleep(100 * time.Millisecond) // Virtual first retry backoff.
+		synctest.Wait()
+		wantSent, wantMarkers := 1, 2
+		if boundary == "after-publication" {
+			wantSent, wantMarkers = 2, 3
+		}
+		if atMarker != (boundary != "admission") || bytes.Count(out.Bytes(), []byte("bulk-subclient-call.fixture")) != 9 ||
+			bytes.Count(out.Bytes(), []byte("bulk-fanout-call.fixture")) != wantMarkers {
+			t.Fatalf("retry did not reach %s after its three subclient rejections", boundary)
+		}
+		write([]byte("{\"cmd\":\"connect\",\"id\":71,\"identifier\":\"replacement\"}\n"))
+		select {
+		case <-old.stopped:
+		default:
+			t.Fatal("old lane was not closed while the retry waited")
+		}
+		if bytes.Contains(out.Bytes(), []byte(`"id":71`)) {
+			t.Fatal("replacement connected before the retired worker drained")
+		}
+		release()
+		release = nil
+		synctest.Wait()
+		begin := bytes.Index(out.Bytes(), []byte(`"event":"bridge_bulk_send_summary"`))
+		ack := bytes.Index(out.Bytes(), []byte(`"id":71`))
+		if begin < 0 || ack < begin {
+			t.Fatal("missing retirement summary before replacement acknowledgment")
+		}
+		summary := out.Bytes()[begin:ack]
+		if !bytes.Contains(summary, []byte(fmt.Sprintf(`"frames_enqueued":2,"frames_sent":%d`, wantSent))) ||
+			!bytes.Contains(summary, []byte(fmt.Sprintf(`"send_mode_fanout_frames":%d`, wantSent))) {
+			t.Fatalf("want %d settled fanouts at %s: %s", wantSent, boundary, summary)
+		}
+		if bytes.Count(out.Bytes(), []byte("bulk-fanout-call.fixture")) != wantMarkers {
+			t.Fatal("the retired retry published a fanout marker")
+		}
+	})
+}
+
 func TestControlReleaseDoesNotOvertakeMediaEntryPublication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		makeLane := newFixtureLanes()
 		control, media := makeLane("peer"), makeLane("peer-media")
 		entered, allow := make(chan struct{}), make(chan struct{})
 		var seen []string
-		err := media.Start(func(string) error { return nil }, func(src, _ string, _ []byte) error {
+		err := media.Start(func(string) error { return nil }, func(src, _ string, _ []byte) (bool, error) {
 			if src == "entered-media.fixture" {
 				close(entered)
 				<-allow
 			}
 			seen = append(seen, src)
-			return nil
+			return true, nil
 		}, nil)
 		if err != nil {
 			t.Fatal(err)

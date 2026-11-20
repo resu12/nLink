@@ -15,10 +15,20 @@ import (
 	"time"
 )
 
+// MessageCallback reports whether an incoming message was written to stdout.
+// A retired session's callback returns (false, nil); this is not a send receipt.
+type MessageCallback func(source, topic string, data []byte) (published bool, err error)
+
+// Observe ignores retired messages but preserves publication errors.
+func (m MessageCallback) Observe(source, topic string, data []byte) error {
+	_, err := m(source, topic, data)
+	return err
+}
+
 // Lanes may call back synchronously or from another goroutine. On queued lanes,
 // Close must interrupt pending sends and reject sends after closure.
 type Lane interface {
-	Start(ready func(address string) error, message func(source, topic string, data []byte) error, disconnected func(closed bool) error) error
+	Start(ready func(address string) error, message MessageCallback, disconnected func(closed bool) error) error
 	Subscribe(topic string) error
 	// BeginSend performs the actual lane admission before returning. A nil wait
 	// means the send completed inline; otherwise wait finishes that same send.
@@ -376,7 +386,7 @@ func (b *bridge) connect(c command) error {
 			// A same-process reconnect must clear the adapter's old backpressure
 			// before it will submit the first media frame to this session.
 			return b.mediaStateLocked(&s.media, 0)
-		}, func(source, topic string, data []byte) error {
+		}, func(source, topic string, data []byte) (bool, error) {
 			var observed int64
 			if i == 1 && topic == "" {
 				observed = time.Now().UnixMilli() // Callback arrival, not time spent waiting for stdout.
@@ -384,9 +394,10 @@ func (b *bridge) connect(c command) error {
 			b.lockPublication()
 			defer b.unlockPublication()
 			if b.current != s {
-				return nil
+				return false, nil
 			}
-			return writeMessage(&b.out, byte(i), source, topic, data, observed)
+			err := writeMessage(&b.out, byte(i), source, topic, data, observed)
+			return err == nil, err
 		}, func(closed bool) error {
 			b.lockPublication()
 			defer b.unlockPublication()

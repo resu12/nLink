@@ -303,13 +303,13 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(0, Total(field));
     }
 
-    public static IEnumerable<object[]> BulkSubclientRejections() =>
+    public static IEnumerable<object[]> BulkRejectionCases() =>
         from child in TranscriptChildren()
-        from rejectAll in new[] { false, true }
-        select new object[] { child[0], rejectAll };
+        from variant in new[] { false, true }
+        select new object[] { child[0], variant };
 
     [Theory]
-    [MemberData(nameof(BulkSubclientRejections))]
+    [MemberData(nameof(BulkRejectionCases))]
     public async Task BulkRoundRobin_SubclientRejectionTriesNextAndFallsBackOnlyAfterExhaustion(string implementation, bool rejectAll)
     {
         await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
@@ -339,11 +339,10 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task NodeBulkRoundRobin_FanoutRejectionIsTerminalOrRetriesTheWholeFrame(bool notReadyOnce)
+    [MemberData(nameof(BulkRejectionCases))]
+    public async Task BulkRoundRobin_FanoutRejectionIsTerminalOrRetriesTheWholeFrame(string implementation, bool notReadyOnce)
     {
-        await using var child = await FramingChild.StartAsync(NodeReference(receiveFixture: true), connect: false);
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
         await ConfigureBulkRoundRobinAsync(child);
         string dst = notReadyOnce ? "rr-fanout-not-ready-once.fixture" : "rr-fanout-refused.fixture";
         byte[] payload = [0, 255, 10, 13, 128];
@@ -353,17 +352,31 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         // Observe a fresh sample from the bridge while the SDK promise is still pending.
         await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "bulk-fanout-call.fixture") &&
             Total("send_mode_fallback_frames") > 0);
-        var pending = summaries.First(s => s.GetProperty("send_mode_fallback_frames").GetInt32() > 0);
-        Assert.Equal(1, pending.GetProperty("in_flight").GetInt32());
-        Assert.Equal(payload.Length, pending.GetProperty("in_flight_bytes").GetInt32());
-        Assert.Equal(0, pending.GetProperty("queue_depth").GetInt32());
+        var queueStates = WithTextField(child.Output, "event", "bulk_queue_state");
+        var held = queueStates.Last();
+        Assert.Equal(1, held.GetProperty("inFlight").GetInt32());
+        Assert.Equal(payload.Length, held.GetProperty("inFlightBytes").GetInt32());
+        Assert.Equal(0, held.GetProperty("queueDepth").GetInt32());
+        Assert.Equal(0, held.GetProperty("queuedBytes").GetInt32());
+        if (implementation == "node") // Go emits these gauges in queue-state records only.
+        {
+            var pending = summaries.First(s => s.GetProperty("send_mode_fallback_frames").GetInt32() > 0);
+            Assert.Equal(1, pending.GetProperty("in_flight").GetInt32());
+            Assert.Equal(payload.Length, pending.GetProperty("in_flight_bytes").GetInt32());
+            Assert.Equal(0, pending.GetProperty("queue_depth").GetInt32());
+        }
+        Assert.Equal(1, Total("send_mode_fallback_frames"));
         Assert.Equal(0, Total("frames_sent"));
         Assert.Equal(0, Total("send_mode_fanout_frames"));
         Assert.Equal(0, Total("send_failures"));
         Assert.Equal(0, child.CountEvent("bulk_transient_not_ready"));
 
+        int beforeRelease = queueStates.Count();
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk-fanout.fixture", [1], NknBridgeChannel.Control));
-        await child.WaitAsync(() => Total("frames_sent") + Total("send_failures") > 0);
+        await child.WaitAsync(() => Total("frames_sent") + Total("send_failures") > 0 &&
+            queueStates.Skip(beforeRelease).LastOrDefault() is { ValueKind: JsonValueKind.Object } q &&
+            q.GetProperty("queueDepth").GetInt32() == 0 && q.GetProperty("queuedBytes").GetInt32() == 0 &&
+            q.GetProperty("inFlight").GetInt32() == 0 && q.GetProperty("inFlightBytes").GetInt32() == 0);
         AssertBulkQueueDrained(child);
         await child.ShutdownAsync();
 
@@ -375,13 +388,16 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         for (int i = 0; i < calls.Length; i++)
             AssertBulkSdkCall(calls[i], expected[i], dst, payload);
         Assert.Equal(1, Total("frames_enqueued"));
-        Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
         Assert.Equal(notReadyOnce ? 2 : 1, Total("send_mode_fallback_frames")); // Attempts, not successes.
         Assert.Equal(0, Total("send_mode_round_robin_frames"));
         Assert.Equal(notReadyOnce ? 1 : 0, Total("send_mode_fanout_frames"));
         Assert.Equal(notReadyOnce ? 1 : 0, Total("frames_sent"));
-        Assert.Equal(notReadyOnce ? payload.Length : 0, Total("payload_bytes_sent"));
         Assert.Equal(notReadyOnce ? 0 : 1, Total("send_failures"));
+        if (implementation == "node") // Cumulative byte totals are Node-specific telemetry.
+        {
+            Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
+            Assert.Equal(notReadyOnce ? payload.Length : 0, Total("payload_bytes_sent"));
+        }
 
         var terminal = child.Errors.Where(line => line.Contains("Bulk queue send failed:", StringComparison.Ordinal));
         Assert.Equal(notReadyOnce ? 1 : 0, child.CountEvent("bulk_transient_not_ready"));
@@ -398,7 +414,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
                 q.GetProperty("inFlight").GetInt32() == 0 && q.GetProperty("inFlightBytes").GetInt32() == 0);
         }
         else
-            Assert.EndsWith("Bulk queue send failed: Fixture fanout refused.", Assert.Single(terminal));
+            Assert.EndsWith(implementation == "node" ? "Bulk queue send failed: Fixture fanout refused." :
+                "Bulk queue send failed: send rejected.", Assert.Single(terminal));
         Assert.Equal(0, child.CountEvent("error"));
     }
 

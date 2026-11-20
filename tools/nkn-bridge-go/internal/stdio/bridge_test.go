@@ -26,8 +26,8 @@ type recordingLane struct {
 	destinations []string
 }
 
-func (l *recordingLane) Start(r func(string) error, m func(string, string, []byte) error, d func(bool) error) error {
-	l.ready, l.message, l.disconnected = r, m, d
+func (l *recordingLane) Start(r func(string) error, m MessageCallback, d func(bool) error) error {
+	l.ready, l.message, l.disconnected = r, m.Observe, d
 	return nil
 }
 func (l *recordingLane) Close() {
@@ -540,8 +540,8 @@ type callbackLane struct {
 	staged chan<- func(string, string, []byte) error
 }
 
-func (l *callbackLane) Start(_ func(string) error, m func(string, string, []byte) error, _ func(bool) error) error {
-	l.staged <- m
+func (l *callbackLane) Start(_ func(string) error, m MessageCallback, _ func(bool) error) error {
+	l.staged <- m.Observe
 	return nil
 }
 

@@ -15,11 +15,12 @@ import (
 
 type fixtureLane struct {
 	id                 string
-	receive            func(string, string, []byte) error
+	message            stdio.MessageCallback
 	disconnected       func(bool) error
 	stopped            chan struct{}
 	heldLane           string
 	gates              map[string]chan func() error
+	fanout             *fixtureFanoutGate
 	transientAttempted atomic.Bool
 	sequenceEntries    atomic.Uint64
 }
@@ -29,10 +30,12 @@ type fixtureLane struct {
 func newFixtureLanes() func(string) stdio.Lane {
 	next := 0
 	var gates map[string]chan func() error
+	var control *fixtureLane
 	return func(id string) stdio.Lane {
 		l := &fixtureLane{id: id, stopped: make(chan struct{})}
 		switch next {
 		case 0:
+			control = l
 			gates = make(map[string]chan func() error)
 			for _, key := range []string{"media", "bulk", "bulk-1", "bulk-2", "bulk-3", "bulk-4"} {
 				gates[key] = make(chan func() error, 1)
@@ -45,7 +48,9 @@ func newFixtureLanes() func(string) stdio.Lane {
 		l.gates = gates
 		next = (next + 1) % 3
 		if l.heldLane == "bulk" && id == "round-robin-fixture-bulk" {
-			return roundRobinLane{l}
+			l.fanout = &fixtureFanoutGate{admission: make(chan struct{}, 1)}
+			control.fanout = l.fanout
+			return &roundRobinLane{fixtureLane: l}
 		}
 		if id == "no-unsubscribe-fixture" && l.heldLane == "" {
 			return struct {
@@ -58,16 +63,41 @@ func newFixtureLanes() func(string) stdio.Lane {
 	}
 }
 
-func (l *fixtureLane) Start(ready func(string) error, receive func(string, string, []byte) error, disconnected func(bool) error) error {
-	l.receive, l.disconnected = receive, disconnected
+func (l *fixtureLane) Start(ready func(string) error, message stdio.MessageCallback, disconnected func(bool) error) error {
+	l.message, l.disconnected = message, disconnected
 	return ready(l.id + ".fixture")
 }
 
+func (l *fixtureLane) receive(source, topic string, data []byte) error {
+	return l.message.Observe(source, topic, data)
+}
+
+type fixtureFanoutGate struct {
+	admission         chan struct{} // Serialize marker publication and admission with control release.
+	pending           chan struct{}
+	notReadyAttempted bool
+}
+
+func (g *fixtureFanoutGate) lock()   { g.admission <- struct{}{} }
+func (g *fixtureFanoutGate) unlock() { <-g.admission }
+
 type roundRobinLane struct{ *fixtureLane }
 
-func (l roundRobinLane) ReadyClientIDs() []string { return []string{"sub-2", "", "sub-10"} }
+func (l *roundRobinLane) ReadyClientIDs() []string { return []string{"sub-2", "", "sub-10"} }
 
-func (l roundRobinLane) BeginSendWithClient(id, dst string, data []byte, noReply bool) (func() error, error) {
+func (l *roundRobinLane) publishCall(source string, args []byte) error {
+	published, err := l.message(source, "", args)
+	if err == nil && !published {
+		return errors.New("fixture lane closed")
+	}
+	return err
+}
+
+func rejectAllSubclients(dst string) bool {
+	return dst == "rr-reject-all.fixture" || dst == "rr-fanout-refused.fixture" || dst == "rr-fanout-not-ready-once.fixture"
+}
+
+func (l *roundRobinLane) BeginSendWithClient(id, dst string, data []byte, noReply bool) (func() error, error) {
 	select {
 	case <-l.stopped:
 		return nil, errors.New("fixture lane closed")
@@ -77,17 +107,17 @@ func (l roundRobinLane) BeginSendWithClient(id, dst string, data []byte, noReply
 	if err != nil {
 		return nil, err
 	}
-	if err := l.receive("bulk-subclient-call.fixture", "", args); err != nil {
+	if err := l.publishCall("bulk-subclient-call.fixture", args); err != nil {
 		return nil, err
 	}
-	if dst == "rr-reject-all.fixture" || (dst == "rr-reject-original.fixture" && id == "") {
+	if rejectAllSubclients(dst) || (dst == "rr-reject-original.fixture" && id == "") {
 		return func() error { return errors.New("fixture subclient refused") }, nil
 	}
 	return nil, nil
 }
 
-func (l roundRobinLane) BeginDirectSend(dst string, data []byte, noReply bool) (func() error, error) {
-	if dst != "rr-reject-all.fixture" && dst != "rr-reject-original.fixture" {
+func (l *roundRobinLane) BeginDirectSend(dst string, data []byte, noReply bool) (func() error, error) {
+	if !rejectAllSubclients(dst) && dst != "rr-reject-original.fixture" {
 		return l.fixtureLane.BeginDirectSend(dst, data, noReply)
 	}
 	select {
@@ -99,7 +129,49 @@ func (l roundRobinLane) BeginDirectSend(dst string, data []byte, noReply bool) (
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.receive("bulk-fanout-call.fixture", "", args)
+	refused := dst == "rr-fanout-refused.fixture"
+	if !refused && dst != "rr-fanout-not-ready-once.fixture" {
+		return nil, l.publishCall("bulk-fanout-call.fixture", args)
+	}
+	g := l.fanout
+	g.lock()
+	defer g.unlock()
+	// Reconnect may have retired this lane while the call waited for admission.
+	select {
+	case <-l.stopped:
+		return nil, errors.New("fixture lane closed")
+	default:
+	}
+	if err := l.publishCall("bulk-fanout-call.fixture", args); err != nil {
+		return nil, err
+	}
+	if !refused && g.notReadyAttempted {
+		return nil, nil
+	}
+	if g.pending != nil {
+		return nil, errors.New("fanout gate already occupied")
+	}
+	released := make(chan struct{})
+	g.pending = released
+	reject := stdio.ErrBulkNotReady
+	if refused {
+		reject = errors.New("Fixture fanout refused.")
+	} else {
+		g.notReadyAttempted = true
+	}
+	return func() error {
+		select {
+		case <-released:
+			return reject
+		case <-l.stopped:
+			select {
+			case <-released:
+				return reject
+			default:
+				return errors.New("fixture lane closed")
+			}
+		}
+	}, nil
 }
 
 func (l *fixtureLane) Subscribe(topic string) error {
@@ -184,6 +256,20 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 	case <-l.stopped:
 		return nil, errors.New("fixture lane closed")
 	default:
+	}
+	if destination == "release-bulk-fanout.fixture" && l.fanout != nil {
+		if l.heldLane != "" {
+			return nil, errors.New("wrong fixture lane")
+		}
+		g := l.fanout
+		g.lock()
+		defer g.unlock()
+		if g.pending == nil {
+			return nil, errors.New("no held fixture send")
+		}
+		close(g.pending)
+		g.pending = nil
+		return nil, nil
 	}
 	name, fixture := strings.CutSuffix(destination, ".fixture")
 	action, key, _ := strings.Cut(name, "-")
