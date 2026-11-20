@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using NLink.Infra.Nkn;
 
 namespace NLink.SmokeTests;
 
@@ -10,6 +11,95 @@ namespace NLink.SmokeTests;
 [Trait("Area", "Core")]
 public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
 {
+    public static IEnumerable<object[]> TranscriptChildren()
+    {
+        yield return new object[] { "node" };
+        // Opt-in until the Go fixture is part of the development toolchain.
+        // Never let a missing Go executable silently run the Node case instead.
+        switch (Environment.GetEnvironmentVariable("NLINK_TEST_GO_STDIO"))
+        {
+            case null or "" or "0": yield break;
+            case "1": yield return new object[] { "go-fixture" }; break;
+            default: throw new InvalidOperationException("NLINK_TEST_GO_STDIO must be 0 or 1.");
+        }
+    }
+
+    private static ProcessStartInfo TranscriptStart(string implementation, bool receiveFixture = false) =>
+        implementation switch
+        {
+            "node" => NodeReference(receiveFixture: receiveFixture),
+            "go-fixture" => new ProcessStartInfo(ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", "stdio-fixture.exe"))),
+            _ => throw new ArgumentOutOfRangeException(nameof(implementation)),
+        };
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task ReferenceTranscript_ReportsHandshakeErrorsAndDeliversSdkBytesBetweenCommands(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(Encoding.UTF8.GetBytes(
+            "{\"cmd\":\"hello\",\"id\":\"bad-version\",\"protocol\":1}\n" +
+            "{\"cmd\":\"subscribe\",\"id\":\"subscription\",\"topic\":\"fixture-topic\"}\n")
+            .Concat(Ping("after-receive")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-receive"));
+        await child.ShutdownAsync();
+
+        var replies = new List<string>();
+        foreach (var (json, frame) in child.Transcript)
+        {
+            if (frame is not null)
+            {
+                Assert.Equal(BridgeBinaryFrameKind.Message, frame.Kind);
+                Assert.Equal(NknBridgeChannel.Control, frame.Channel);
+                Assert.Equal(BridgeBinaryProtocol.IsTopicFlag, frame.Flags);
+                Assert.Equal("sender.fixture", frame.PrimaryText);
+                Assert.Equal("fixture-topic", frame.SecondaryText);
+                Assert.Equal(new byte[] { 0, 10, 13, 128, 255 }, frame.Payload);
+                replies.Add("binary-message");
+                continue;
+            }
+
+            var record = json!.Value;
+            string? Field(string key) => record.TryGetProperty(key, out var value) ? value.GetString() : null;
+            var kind = Field("event") ?? Field("type");
+            switch (kind)
+            {
+                case "hello_ok":
+                case "ready":
+                    Assert.Equal(2, record.GetProperty("protocol").GetInt32());
+                    Assert.Equal(new[] { "control", "media", "bulk" },
+                        record.GetProperty("channels").EnumerateArray().Select(c => c.GetString()));
+                    if (kind == "ready")
+                    {
+                        Assert.Equal("framing-regression.fixture", Field("address"));
+                        Assert.Equal(Field("address"), Field("controlAddress"));
+                        Assert.Equal("framing-regression-media.fixture", Field("mediaAddress"));
+                        Assert.Equal("framing-regression-bulk.fixture", Field("bulkAddress"));
+                    }
+                    replies.Add($"{kind}:{Field("id") ?? Field("connectId")}");
+                    break;
+                case "pong":
+                    Assert.True(record.GetProperty("ts").GetInt64() > 0);
+                    replies.Add($"pong:{Field("id")}");
+                    break;
+                case "ok":
+                case "error":
+                    replies.Add($"{kind}:{Field("cmd")}:{Field("id")}:{Field("reason")}");
+                    break;
+                case "disconnected":
+                    replies.Add($"disconnected:{Field("reason")}");
+                    break;
+            }
+        }
+
+        Assert.Equal(new[]
+        {
+            "hello_ok:hello", "pong:baseline", "ok:connect:connect:", "ready:attempt-1",
+            "error:hello:bad-version:Unsupported protocol: 1", "binary-message",
+            "ok:subscribe:subscription:", "pong:after-receive", "disconnected:shutdown",
+        }, replies);
+    }
+
     [Theory]
     [InlineData("json", 1)]
     [InlineData("json", -1)]
@@ -50,6 +140,128 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await child.ShutdownAsync();
     }
 
+    public static IEnumerable<object[]> ValidFrameCuts() =>
+        from child in TranscriptChildren()
+        from cut in new (string Kind, int Offset)[]
+        {
+            ("json", Encoding.UTF8.GetByteCount("{\"cmd\":\"ping\",\"id\":\"part-") + 1), // Inside the fish's UTF-8 bytes.
+            ("json", -1), // Valid JSON, but no LF yet.
+            ("binary", 1), ("binary", 7), ("binary", 15), ("binary", 16), ("binary", 20), ("binary", -1),
+        }
+        from eof in new[] { false, true }
+        select new object[] { child[0], cut.Kind, cut.Offset, eof };
+
+    [Theory]
+    [MemberData(nameof(ValidFrameCuts))]
+    public async Task ValidFrames_CompleteOnceOrDiscardAtEof(string implementation, string kind, int cut, bool eof)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        const string peer = "loopback.fixture";
+        const string id = "part-🐟";
+        byte[] bulk = [0x42, 0, 10, 13, 0x80, 0xff];
+        byte[] first = [0, 10, 0xff], second = [0x80, 13, 0];
+        var frame = kind == "json" ? Ping(id) : BridgeBinaryProtocol.BuildSendFrame(peer, bulk, NknBridgeChannel.Bulk);
+        if (cut < 0) cut += frame.Length;
+        Assert.InRange(cut, 1, frame.Length - 1);
+
+        // Wait for a preceding command before the next write; a pipe write isn't a guaranteed OS read boundary.
+        await child.WriteAsync(Ping("before").Concat(frame.Take(cut)).ToArray());
+        await child.WaitAsync(() => child.HasPong("before"));
+        Assert.False(child.HasPong(id));
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        if (eof)
+        {
+            child.CloseInput(); // Do not send shutdown or finish the partial record.
+            await child.WaitForExitAsync();
+        }
+        else
+        {
+            await child.WriteAsync(frame.Skip(cut)
+                .Concat(BridgeBinaryProtocol.BuildSendFrame(peer, first, NknBridgeChannel.Control))
+                .Concat(BridgeBinaryProtocol.BuildSendFrame(peer, second, NknBridgeChannel.Control))
+                .Concat(Ping("after")).ToArray());
+            var expectedFrames = kind == "binary" ? 3 : 2;
+            await child.WaitAsync(() => child.HasPong("after") && child.Transcript.Count(entry => entry.Frame is not null) >= expectedFrames);
+            await child.ShutdownAsync();
+        }
+
+        Assert.Equal(eof ? new[] { "baseline", "before" } : kind == "json"
+            ? new[] { "baseline", "before", id, "after" } : new[] { "baseline", "before", "after" }, child.PongIds());
+        Assert.Equal(1, child.CountEvent("ok")); // Connect only; binary sends have no command ACK.
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+        var disconnect = Assert.Single(WithTextField(child.Output, "event", "disconnected"));
+        Assert.Equal("shutdown", disconnect.GetProperty("reason").GetString());
+
+        var messages = child.Transcript.Select(entry => entry.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        if (eof) { Assert.Empty(messages); return; }
+        Assert.Equal(kind == "binary" ? 3 : 2, messages.Length);
+        Assert.All(messages, message =>
+        {
+            Assert.Equal(BridgeBinaryFrameKind.Message, message.Kind);
+            Assert.Equal(peer, message.PrimaryText);
+            Assert.Equal((byte)0, message.Flags);
+            Assert.Null(message.SecondaryText);
+        });
+        // Compare FIFO within control, not an artificial ordering between control and bulk.
+        Assert.Collection(messages.Where(m => m.Channel == NknBridgeChannel.Control),
+            m => Assert.Equal(first, m.Payload), m => Assert.Equal(second, m.Payload));
+        if (kind == "binary") Assert.Equal(bulk, Assert.Single(messages.Where(m => m.Channel == NknBridgeChannel.Bulk)).Payload);
+    }
+
+    [Fact]
+    public void TranscriptFields_MatchSpacedJsonButNotNestedFields()
+    {
+        var output = new[]
+        {
+            """{"id": "before", "type": "pong"}""",
+            """{"event": "bridge_bulk_send_summary", "frames_enqueued": 3}""",
+            """{"detail":{"type":"pong","id":"delayed","event":"bridge_bulk_send_summary"}}""",
+        }.Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+        Assert.Equal("before", Assert.Single(WithTextField(output, "type", "pong")).GetProperty("id").GetString());
+        Assert.Equal(3, Assert.Single(WithTextField(output, "event", "bridge_bulk_send_summary")).GetProperty("frames_enqueued").GetInt32());
+        Assert.Single(WithTextField(output, "id", "before"));
+        Assert.Empty(WithTextField(output, "id", "delayed"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BinarySend_TrimsPaddedDestinationAndRejectsBlankWithoutLosingNextCommand(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        byte[] payload = [0, 10, 0xff];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(" \tloopback.fixture\uFEFF", payload, NknBridgeChannel.Control)
+            .Concat(BridgeBinaryProtocol.BuildSendFrame("\uFEFF\t", new byte[] { 9 }, NknBridgeChannel.Control))
+            .Concat(Ping("after-destinations")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-destinations") &&
+            child.Transcript.Any(entry => entry.Frame is not null) && !child.Errors.IsEmpty);
+        await child.ShutdownAsync();
+
+        var message = Assert.Single(child.Transcript.Select(entry => entry.Frame).OfType<BridgeBinaryFrame>());
+        Assert.Equal(BridgeBinaryFrameKind.Message, message.Kind);
+        Assert.Equal(NknBridgeChannel.Control, message.Channel);
+        Assert.Equal("loopback.fixture", message.PrimaryText);
+        Assert.Equal(payload, message.Payload);
+        Assert.Contains("binary send destination is required", Assert.Single(child.Errors), StringComparison.Ordinal);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BinarySend_BlankDestinationBeforeConnectReportsMissingDestination(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation), connect: false);
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("\uFEFF\t", new byte[] { 9 }, NknBridgeChannel.Control)
+            .Concat(Ping("after-blank")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-blank") && !child.Errors.IsEmpty);
+        await child.ShutdownAsync();
+
+        Assert.EndsWith("Binary frame failed (1): binary send destination is required.", Assert.Single(child.Errors));
+        Assert.Equal(new[] { "baseline", "after-blank" }, child.PongIds());
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
     [Fact]
     public async Task InputDuringAwaitedCommand_IsDrainedOnceInOrder()
     {
@@ -62,31 +274,76 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await child.WriteAsync(Ping("partial").AsMemory(1));
         await child.WriteAsync(Ping("last"));
         await child.WaitAsync(() => child.HasPong("last"));
-        Assert.Equal(new[] { "baseline", "during-await", "partial", "last" }, child.PongIds());
-        Assert.Single(child.Output.Where(line => line.Contains("\"id\":\"delayed\"", StringComparison.Ordinal)));
-        Assert.Empty(child.Errors);
         await child.ShutdownAsync();
+        Assert.Equal(new[] { "baseline", "during-await", "partial", "last" }, child.PongIds());
+        var replies = child.Output.Where(r => r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String &&
+            (id.ValueEquals("delayed") || id.ValueEquals("during-await")));
+        Assert.Collection(replies,
+            ack =>
+            {
+                Assert.Equal("delayed", ack.GetProperty("id").GetString());
+                Assert.Equal("ok", ack.GetProperty("event").GetString());
+                Assert.Equal("send", ack.GetProperty("cmd").GetString());
+            },
+            pong =>
+            {
+                Assert.Equal("during-await", pong.GetProperty("id").GetString());
+                Assert.Equal("pong", pong.GetProperty("type").GetString());
+            });
+        Assert.Empty(child.Errors);
     }
 
+    public static IEnumerable<object[]> InvalidInputs() =>
+        from child in TranscriptChildren()
+        from kind in new[] { "header", "json", "oversized", "oversized-id", "oversized-binary" }
+        select new object[] { child[0], kind };
+
     [Theory]
-    [InlineData("header")]
-    [InlineData("json")]
-    [InlineData("oversized")]
-    public async Task InvalidInput_PreservesErrorAndNextInputHandling(string kind)
+    [MemberData(nameof(InvalidInputs))]
+    public async Task InvalidInput_PreservesErrorAndNextInputHandling(string implementation, string kind)
     {
-        await using var child = await FramingChild.StartAsync();
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation));
         byte[] invalid;
         if (kind == "header")
         {
             invalid = BinarySend();
             invalid[1] = 99;
         }
-        else invalid = Encoding.UTF8.GetBytes(kind == "json" ? "{invalid}\n" : new string('x', 256 * 1024 + 1));
+        else if (kind == "oversized-binary")
+        {
+            invalid = BinarySend();
+            Array.Resize(ref invalid, invalid.Length - 32 + 65537);
+            BinaryPrimitives.WriteUInt32LittleEndian(invalid.AsSpan(10), 65537);
+        }
+        else if (kind == "json") invalid = "{invalid}\n"u8.ToArray();
+        else
+        {
+            var prefix = kind == "oversized-id" ? "{\"command\":\"ping\",\"id\":-42,\"padding\":\"" : "";
+            invalid = Encoding.UTF8.GetBytes(prefix.PadRight(256 * 1024 + 1, 'x')); // Deliberately no LF.
+        }
         await child.WriteAsync(invalid);
         await child.WaitAsync(() => child.Errors.Count > 0 || child.CountEvent("error") > 0);
+        // A separate write after rejection, with no extra delimiter to rescue the parser.
         await child.WriteAsync(Ping("after-error"));
         await child.WaitAsync(() => child.HasPong("after-error"));
         await child.ShutdownAsync();
+        Assert.Equal(new[] { "baseline", "after-error" }, child.PongIds());
+        var errors = WithTextField(child.Output, "event", "error").ToArray();
+        if (kind is "header" or "oversized-binary")
+        {
+            Assert.Empty(errors);
+            Assert.Contains(kind == "header" ? "Unsupported binary frame protocol: 99" : "binary send payload too large",
+                Assert.Single(child.Errors), StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Empty(child.Errors);
+            var error = Assert.Single(errors);
+            Assert.Equal(kind switch { "json" => null, "oversized-id" => "-42", _ => "" }, error.GetProperty("id").GetString());
+            Assert.Equal(kind switch { "json" => null, "oversized-id" => "ping", _ => "<unknown>" }, error.GetProperty("cmd").GetString());
+            if (kind == "json") Assert.StartsWith("Invalid JSON", error.GetProperty("reason").GetString());
+            else Assert.Equal("line too large", error.GetProperty("reason").GetString());
+        }
     }
 
     [Theory]
@@ -117,16 +374,43 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         return frame;
     }
 
+    private static ProcessStartInfo NodeReference(int controlDelayMs = 0, bool receiveFixture = false)
+    {
+        var bundle = ResolveBridgeRuntimeDirectoryForHealthCheck(out _, out _);
+        Assert.NotNull(bundle);
+        var source = FindFileUpwards(Path.Combine("tools", "nkn-bridge", "index.js"));
+        Assert.NotNull(source);
+        var info = new ProcessStartInfo(Path.Combine(bundle, "node.exe"));
+        info.Environment.Remove("NODE_OPTIONS");
+        info.Environment.Remove("NODE_PATH");
+        info.Environment["NLINK_BRIDGE_FAKE_NKN_RUNTIME"] = receiveFixture ? "0" : "1";
+        info.Environment["NLINK_BRIDGE_FAKE_CONTROL_SEND_DELAY_MS"] = controlDelayMs.ToString();
+        if (receiveFixture)
+        {
+            var stub = FindFileUpwards(Path.Combine("tests", "nLink.SmokeTests.Core", "Fixtures", "bridge-receive-sdk.cjs"));
+            Assert.NotNull(stub);
+            info.ArgumentList.Add("--require");
+            info.ArgumentList.Add(stub);
+        }
+        info.ArgumentList.Add(source);
+        return info;
+    }
+
+    private static IEnumerable<JsonElement> WithTextField(IEnumerable<JsonElement> records, string field, string value) =>
+        records.Where(record => record.TryGetProperty(field, out var property) &&
+            property.ValueKind == JsonValueKind.String && property.ValueEquals(value));
+
     private sealed class FramingChild : IAsyncDisposable
     {
         private readonly Process process;
-        public ConcurrentQueue<string> Output { get; } = new();
+        private Task readStdout = Task.CompletedTask;
+        public ConcurrentQueue<(JsonElement? Json, BridgeBinaryFrame? Frame)> Transcript { get; } = new();
+        public IEnumerable<JsonElement> Output => Transcript.Where(entry => entry.Json.HasValue).Select(entry => entry.Json!.Value);
         public ConcurrentQueue<string> Errors { get; } = new();
 
         private FramingChild(Process process)
         {
             this.process = process;
-            process.OutputDataReceived += (_, e) => { if (e.Data is { } line) Output.Enqueue(line); };
             process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data is { } line && (line.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
@@ -134,31 +418,28 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             };
         }
 
-        public static async Task<FramingChild> StartAsync(int controlDelayMs = 0)
+        public static Task<FramingChild> StartAsync(int controlDelayMs = 0) => StartAsync(NodeReference(controlDelayMs));
+
+        public static async Task<FramingChild> StartAsync(ProcessStartInfo info, bool connect = true)
         {
-            var bundle = TryFindBridgeBundleDirectory();
-            Assert.NotNull(bundle);
-            var source = FindFileUpwards(Path.Combine("tools", "nkn-bridge", "index.js"));
-            Assert.NotNull(source);
-            var process = new Process { StartInfo = new ProcessStartInfo(Path.Combine(bundle!, "node.exe"))
-            {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            }};
-            process.StartInfo.ArgumentList.Add(source!);
-            process.StartInfo.Environment["NLINK_BRIDGE_FAKE_NKN_RUNTIME"] = "1";
-            process.StartInfo.Environment["NLINK_BRIDGE_FAKE_CONTROL_SEND_DELAY_MS"] = controlDelayMs.ToString();
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardInput = info.RedirectStandardOutput = info.RedirectStandardError = true;
+            var process = Process.Start(info) ?? throw new InvalidOperationException("Bridge child did not start.");
             var child = new FramingChild(process);
             try
             {
-                Assert.True(process.Start());
-                process.BeginOutputReadLine();
+                child.readStdout = new BridgeMixedStreamReader().ReadAsync(process.StandardOutput.BaseStream,
+                    (line, _) => { child.Transcript.Enqueue((JsonSerializer.Deserialize<JsonElement>(line), null)); return Task.CompletedTask; },
+                    (frame, _) => { child.Transcript.Enqueue((null, frame)); return Task.CompletedTask; },
+                    CancellationToken.None);
                 process.BeginErrorReadLine();
                 await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"hello\",\"id\":\"hello\",\"protocol\":2}\n"));
                 await child.WaitAsync(() => child.CountEvent("hello_ok") == 1);
                 await child.WriteAsync(Ping("baseline"));
                 await child.WaitAsync(() => child.HasPong("baseline"));
-                await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"connect\",\"identifier\":\"framing-regression\"}\n"));
+                if (!connect) return child;
+                await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"connect\",\"connectId\":\"attempt-1\",\"identifier\":\"framing-regression\"}\n"));
                 await child.WaitAsync(() => child.CountEvent("ready") > 0);
                 return child;
             }
@@ -171,19 +452,20 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             await process.StandardInput.BaseStream.FlushAsync().WaitAsync(TimeSpan.FromSeconds(3));
         }
 
-        public int CountEvent(string name) => Output.Count(line => line.Contains($"\"event\":\"{name}\"", StringComparison.Ordinal));
+        public int CountEvent(string name) => WithTextField(Output, "event", name).Count();
         public bool HasPong(string id) => PongIds().Contains(id);
-        public string[] PongIds() => Output.Where(line => line.Contains("\"type\":\"pong\"", StringComparison.Ordinal))
-            .Select(line => { using var json = JsonDocument.Parse(line); return json.RootElement.GetProperty("id").GetString()!; }).ToArray();
-        public long BulkEnqueuedCount() => Output.Where(line => line.Contains("\"event\":\"bridge_bulk_send_summary\"", StringComparison.Ordinal))
-            .Sum(line => { using var json = JsonDocument.Parse(line); return json.RootElement.GetProperty("frames_enqueued").GetInt64(); });
+        public string[] PongIds() => WithTextField(Output, "type", "pong")
+            .Select(record => record.GetProperty("id").GetString()!).ToArray();
+        public long BulkEnqueuedCount() => WithTextField(Output, "event", "bridge_bulk_send_summary")
+            .Sum(record => record.GetProperty("frames_enqueued").GetInt64());
 
         public async Task WaitAsync(Func<bool> condition)
         {
             var watch = Stopwatch.StartNew();
             while (!condition())
             {
-                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), string.Join(Environment.NewLine, Output.Concat(Errors)));
+                if (readStdout.IsFaulted) await readStdout;
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), string.Join(Environment.NewLine, Output.Select(record => record.GetRawText()).Concat(Errors)));
                 await Task.Delay(20);
             }
         }
@@ -197,13 +479,15 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         public async Task WaitForExitAsync()
         {
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+            await readStdout.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(0, process.ExitCode);
         }
         public async ValueTask DisposeAsync()
         {
             if (!process.HasExited) process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
-            process.Dispose();
+            try { await readStdout.WaitAsync(TimeSpan.FromSeconds(3)); }
+            finally { process.Dispose(); }
         }
     }
 }

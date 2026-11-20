@@ -18,6 +18,7 @@ For Windows downloads, use [0.7.0 hotfix revision 2](https://github.com/resu12/n
 
 ## Release And Validation
 
+- [0.8.0 Go bridge migration plan](bridge-go-migration-0.8.0.md): proposed implementation order, compatibility gates and rollback; not a released runtime.
 - [Published hotfix-1 notes](releases/0.7.0-hotfix.1.md) and [original 0.7.0 notes](releases/0.7.0.md).
 - [Published hotfix-2 record](ReleaseRunbook.md#published-070-hotfix-revision-2-2026-11-17) and [historical hotfix-2 review notes](releases/0.7.0-hotfix.2.md).
 - [README screenshot provenance](images/README.md): captured version, privacy masks and pending replacements.

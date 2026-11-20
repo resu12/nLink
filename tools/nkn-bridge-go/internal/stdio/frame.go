@@ -1,0 +1,79 @@
+package stdio
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"unicode"
+)
+
+const maxPayload = 64 * 1024
+
+func writeMessage(w io.Writer, lane byte, source, topic string, payload []byte) error {
+	if len(source) > 65535 || len(topic) > 65535 || len(payload) > maxPayload {
+		return errors.New("message exceeds protocol v2 limits")
+	}
+	frame := make([]byte, 16+len(source)+len(topic)+len(payload))
+	frame[1], frame[2], frame[3] = 2, 2, lane
+	if topic != "" {
+		frame[4] = 1
+	}
+	binary.LittleEndian.PutUint16(frame[6:], uint16(len(source)))
+	binary.LittleEndian.PutUint16(frame[8:], uint16(len(topic)))
+	binary.LittleEndian.PutUint32(frame[10:], uint32(len(payload)))
+	pos := 16 + copy(frame[16:], source)
+	pos += copy(frame[pos:], topic)
+	copy(frame[pos:], payload)
+	_, err := w.Write(frame)
+	return err
+}
+
+func (b *bridge) readSend(r *bufio.Reader, diagnostics io.Writer) error {
+	var h [16]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return err
+	}
+	if h[1] != 2 {
+		// Its length fields are not trustworthy. Drop only bytes we already
+		// read alongside the header; do not pull the next write off the pipe.
+		_, _ = r.Discard(r.Buffered())
+		_, err := fmt.Fprintf(diagnostics, "Invalid binary stdin frame header: Unsupported binary frame protocol: %d\n", h[1])
+		return err
+	}
+	dst := int(binary.LittleEndian.Uint16(h[6:]))
+	offset := dst + int(binary.LittleEndian.Uint16(h[8:]))
+	size := binary.LittleEndian.Uint32(h[10:])
+	if size > maxPayload {
+		// Discard the declared body without allocating it, then resume at a frame boundary.
+		if _, err := io.CopyN(io.Discard, r, int64(offset)+int64(size)); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(diagnostics, "Binary frame failed: binary send payload too large.")
+		return err
+	}
+	body := make([]byte, offset+int(size))
+	if _, err := io.ReadFull(r, body); err != nil {
+		return err
+	}
+	destination := strings.TrimFunc(string(body[:dst]), func(r rune) bool {
+		// JavaScript String.trim includes BOM but excludes NEXT LINE.
+		return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r))
+	})
+	if h[2] == 1 && destination == "" {
+		_, err := fmt.Fprintln(diagnostics, "Binary frame failed (1): binary send destination is required.")
+		return err
+	}
+	if h[2] != 1 || h[3] >= byte(len(channels)) || b.current == nil {
+		_, err := fmt.Fprintln(diagnostics, "Binary frame failed: invalid or unconnected send.")
+		return err
+	}
+	if err := b.current.lanes[h[3]].Send(destination, body[offset:]); err != nil {
+		// A rejected binary send is diagnostic, not delivery or a session disconnect.
+		_, err = fmt.Fprintln(diagnostics, "Binary frame failed: send rejected.")
+		return err
+	}
+	return nil
+}
