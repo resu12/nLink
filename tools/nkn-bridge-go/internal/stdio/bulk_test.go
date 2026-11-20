@@ -13,12 +13,15 @@ import (
 	"time"
 )
 
-type notReadyBulkLane struct{ recordingLane }
+type notReadyBulkLane struct {
+	recordingLane
+	outcomes []error
+}
 
 func (l *notReadyBulkLane) BeginSend(dst string, data []byte) (func() error, error) {
 	l.recordingLane.BeginSend(dst, data)
-	if dst == "retry" {
-		return nil, ErrBulkNotReady
+	if dst == "retry" && len(l.sent) <= len(l.outcomes) {
+		return nil, l.outcomes[len(l.sent)-1]
 	}
 	return nil, nil
 }
@@ -30,7 +33,7 @@ func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 				var lanes []*notReadyBulkLane
 				var out, diag bytes.Buffer
 				b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
-					l := &notReadyBulkLane{}
+					l := &notReadyBulkLane{outcomes: []error{ErrBulkNotReady, errors.New("permanent rejection")}}
 					lanes = append(lanes, l)
 					return l
 				})
@@ -82,7 +85,7 @@ func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 				}
 				time.Sleep(time.Nanosecond)
 				synctest.Wait()
-				// A second not-ready is outside the first-retry slice; don't loop or lose the follower.
+				// A permanent rejection on retry must not loop or lose the follower.
 				if !slices.Equal(lanes[2].destinations, []string{"retry", "retry", "follower"}) ||
 					!bytes.Equal(lanes[2].sent[0], lanes[2].sent[1]) || old.bulk.inFlight != 0 || old.bulk.bytes != 0 ||
 					strings.Count(diag.String(), "Bulk queue send failed:") != 1 {
@@ -91,6 +94,45 @@ func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestBulkSuccessiveRetriesResetBackoffAfterSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lane := &notReadyBulkLane{outcomes: []error{ErrBulkNotReady, ErrBulkNotReady, nil, ErrBulkNotReady}}
+		var diag bytes.Buffer
+		b := newBridge(io.Discard, bufferSink{&diag}, func(id string) Lane {
+			if id == "sequence-bulk" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "sequence"}))
+		defer b.closeSession()
+		s := b.current
+		requireOK(t, b.enableBulkQueue(s, command{}, 1))
+		first, follower := []byte{0, 13, 255}, []byte{10, 128}
+		requireOK(t, b.enqueueBulk(s, "retry", first))
+		requireOK(t, b.enqueueBulk(s, "retry", follower))
+		for _, step := range []struct {
+			delay         time.Duration
+			before, after int
+		}{{100 * time.Millisecond, 1, 2}, {200 * time.Millisecond, 2, 4}, {100 * time.Millisecond, 4, 5}} {
+			time.Sleep(step.delay - time.Nanosecond)
+			synctest.Wait()
+			if len(lane.sent) != step.before {
+				t.Fatalf("before %s deadline: got %d entries, want %d", step.delay, len(lane.sent), step.before)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if len(lane.sent) != step.after {
+				t.Fatalf("at %s deadline: got %d entries, want %d; payloads %v", step.delay, len(lane.sent), step.after, lane.sent)
+			}
+		}
+		if !slices.EqualFunc(lane.sent, [][]byte{first, first, first, follower, follower}, bytes.Equal) ||
+			len(s.bulk.waiting) != 0 || s.bulk.bytes != 0 || s.bulk.inFlight != 0 || s.bulk.inFlightBytes != 0 || diag.Len() != 0 {
+			t.Fatalf("wrong retry sequence or final state: %v / %v / %q", lane.sent, s.bulk.snapshot(0), diag.String())
+		}
+	})
 }
 
 // Delay the first send before it claims the shared destination, not after.

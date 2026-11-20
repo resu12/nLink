@@ -7,15 +7,19 @@ import (
 	"time"
 )
 
-const maxBulkSlots = 2
-const firstBulkBackoff = 100 * time.Millisecond
+const (
+	maxBulkSlots     = 2
+	firstBulkBackoff = 100 * time.Millisecond
+	maxBulkBackoff   = 750 * time.Millisecond
+	maxBulkRetries   = 32
+)
 
 // ErrBulkNotReady is the offline lane's retryable SDK result, not delivery evidence.
 var ErrBulkNotReady = errors.New("client not ready")
 
 type bulkItem struct {
 	queuedSend
-	retried bool
+	retries int
 }
 
 type bulkStart struct {
@@ -28,6 +32,7 @@ type bulkQueue struct {
 	concurrency   int
 	waiting       []bulkItem
 	retryAt       time.Time
+	backoff       time.Duration
 	reserved      chan bulkStart
 	lastEntry     <-chan struct{}
 	starterDone   chan struct{}
@@ -212,18 +217,25 @@ func (b *bridge) finishBulk(s *session, item bulkItem, sendErr error) {
 	if b.current != s || b.out.failure() != nil {
 		return
 	}
-	if errors.Is(sendErr, ErrBulkNotReady) && !item.retried && q.concurrency == 1 && q.inFlight == 1 {
-		item.retried = true
+	if sendErr == nil {
+		q.backoff = 0
+	} else if errors.Is(sendErr, ErrBulkNotReady) && item.retries < maxBulkRetries && q.concurrency == 1 && q.inFlight == 1 {
+		item.retries++
 		q.waiting = slices.Insert(q.waiting, 0, item)
 		q.bytes += len(item.payload)
-		q.retryAt = time.Now().Add(firstBulkBackoff)
-		if b.emitLocked(record{"event": "bulk_transient_not_ready", "attempt": 1, "backoff_ms": firstBulkBackoff.Milliseconds(),
+		if q.backoff == 0 {
+			q.backoff = firstBulkBackoff
+		} else {
+			q.backoff = min(2*q.backoff, maxBulkBackoff)
+		}
+		q.retryAt = time.Now().Add(q.backoff)
+		if b.emitLocked(record{"event": "bulk_transient_not_ready", "attempt": item.retries, "backoff_ms": q.backoff.Milliseconds(),
 			"queue_depth": len(q.waiting), "in_flight": q.inFlight}) != nil || b.emitLocked(q.snapshot(0)) != nil {
 			return
 		}
 		q.workers.Add(1)
 		go b.wakeBulkRetry(s, q.retryAt)
-	} else if sendErr != nil {
+	} else {
 		b.unlockPublication()
 		_ = b.diagnostic("Bulk queue send failed: send rejected.\n")
 		b.lockPublication()

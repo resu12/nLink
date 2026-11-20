@@ -75,6 +75,16 @@ exports.MultiClient = class extends EventEmitter {
       this.receive({ src: destination, data });
       return;
     }
+    if (this.lane === 'bulk' && destination === 'transient-sequence.fixture') {
+      // SDK outcomes only: not-ready, not-ready, success, not-ready, success.
+      this.sequenceEntries = (this.sequenceEntries ?? 0) + 1;
+      if ([1, 2, 4].includes(this.sequenceEntries)) {
+        this.receive({ src: 'attempted-transient.fixture', data });
+        throw new Error('Client not ready.');
+      }
+      this.receive({ src: destination, data });
+      return;
+    }
     if (destination !== 'loopback.fixture') throw new Error('offline fixture has no outbound peer');
     this.receive({ src: destination, data });
   }

@@ -19,6 +19,7 @@ type fixtureLane struct {
 	heldLane           string
 	gates              map[string]chan func() error
 	transientAttempted bool
+	sequenceEntries    int
 }
 
 // connect constructs control, media, bulk in that order. Give each triplet
@@ -133,9 +134,16 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 	if destination == "topic-loopback.fixture" {
 		return nil, l.receive(destination, "ver=4;b=123", data)
 	}
-	if l.heldLane == "bulk" && destination == "transient-once.fixture" {
-		if !l.transientAttempted {
+	if l.heldLane == "bulk" && (destination == "transient-once.fixture" || destination == "transient-sequence.fixture") {
+		var notReady bool
+		if destination == "transient-once.fixture" {
+			notReady = !l.transientAttempted
 			l.transientAttempted = true
+		} else {
+			l.sequenceEntries++
+			notReady = l.sequenceEntries == 1 || l.sequenceEntries == 2 || l.sequenceEntries == 4
+		}
+		if notReady {
 			if err := l.receive("attempted-transient.fixture", "", data); err != nil {
 				return nil, err
 			}
