@@ -282,23 +282,76 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         string[] expectedIds = ["", "sub-10", "sub-2", ""];
         byte[][] payloads = [[0, 255], [1, 10], [2, 13], [3, 128]];
         await child.WriteAsync(payloads.SelectMany(p => BridgeBinaryProtocol.BuildSendFrame(dst, p, NknBridgeChannel.Bulk)).ToArray());
-        IEnumerable<JsonElement> Summaries() => WithTextField(child.Output, "event", "bridge_bulk_send_summary");
-        int Total(string field) => Summaries().Sum(s => s.GetProperty(field).GetInt32());
-        await child.WaitAsync(() => Total("frames_sent") >= payloads.Length);
+        await WaitForRoundRobinSendsAsync(child, payloads.Length);
         AssertBulkQueueDrained(child);
         await child.ShutdownAsync();
+        AssertRoundRobinTranscript(child, dst, expectedIds, payloads, 4);
+    }
 
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkRoundRobin_EnvironmentRotatesAtSixSlotsAndRestartsOnReconnect(string implementation)
+    {
+        var info = TranscriptStart(implementation, receiveFixture: true);
+        info.Environment["NLINK_NKN_BULK_SEND_MODE"] = "round_robin";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        async Task Connect(string id)
+        {
+            await child.WriteAsync(Encoding.UTF8.GetBytes(
+                $$"""{"cmd":"connect","connectId":"{{id}}","identifier":"round-robin-fixture","bulkSendConcurrency":6}""" + "\n"));
+            await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ready"), "connectId", id).Any());
+        }
+        const string dst = "loopback.fixture";
+        string[] ids = ["", "sub-10", "sub-2", ""];
+        byte[][] payloads = [[0, 255], [1, 10], [2, 13], [3, 128]];
+        await Connect("first");
+        await child.WriteAsync(payloads.SelectMany(p => BridgeBinaryProtocol.BuildSendFrame(dst, p, NknBridgeChannel.Bulk)).ToArray());
+        await WaitForRoundRobinSendsAsync(child, 4);
+        AssertBulkQueueDrained(child);
+        AssertRoundRobinTranscript(child, dst, ids, payloads, 6);
+
+        await Connect("replacement");
+        var idleOffset = child.Transcript.Count;
+        if (implementation == "node")
+        {
+            // Node samples process-wide, even while the replacement has sent nothing.
+            await child.WaitAsync(() => child.Transcript.Skip(idleOffset).Any(e =>
+                e.Json is { } r && r.TryGetProperty("event", out var ev) && ev.ValueEquals("bridge_bulk_send_summary")));
+        }
+        await child.WriteAsync(Ping("replacement-idle"));
+        await child.WaitAsync(() => child.HasPong("replacement-idle"));
+        AssertRoundRobinTranscript(child, dst, ids, payloads, 6);
+        byte[] firstAfterReconnect = [4, 0, 255];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, firstAfterReconnect, NknBridgeChannel.Bulk));
+        await WaitForRoundRobinSendsAsync(child, 5);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+        // Without a reset the fifth choice would be sub-10, not the original client.
+        AssertRoundRobinTranscript(child, dst, [.. ids, ""], [.. payloads, firstAfterReconnect], 6);
+        Assert.Empty(WithTextField(child.Output, "cmd", "setBulkSendPolicy"));
+    }
+
+    private static Task WaitForRoundRobinSendsAsync(FramingChild child, int count) =>
+        child.WaitAsync(() => WithTextField(child.Output, "event", "bridge_bulk_send_summary")
+            .Sum(s => s.GetProperty("frames_sent").GetInt32()) >= count);
+
+    private static void AssertRoundRobinTranscript(FramingChild child, string dst, string[] expectedIds, byte[][] payloads, int slots)
+    {
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary").ToArray();
+        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
         var calls = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
         Assert.Equal(payloads.Length, calls.Length);
         for (int i = 0; i < calls.Length; i++)
             AssertBulkSdkCall(calls[i], expectedIds[i], dst, payloads[i]);
-        Assert.All(Summaries().Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
+        Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
         {
             Assert.Equal("round_robin", s.GetProperty("send_mode").GetString());
-            Assert.Equal(4, s.GetProperty("configured_concurrency").GetInt32());
+            Assert.Equal(slots, s.GetProperty("configured_concurrency").GetInt32());
         });
         foreach (var field in new[] { "frames_enqueued", "frames_sent", "send_mode_round_robin_frames" })
             Assert.Equal(payloads.Length, Total(field));
+        foreach (var field in new[] { "payload_bytes_enqueued", "payload_bytes_sent" })
+            Assert.Equal(payloads.Sum(p => p.Length), Total(field));
         foreach (var field in new[] { "send_mode_fallback_frames", "send_mode_fanout_frames", "send_failures" })
             Assert.Equal(0, Total(field));
     }
