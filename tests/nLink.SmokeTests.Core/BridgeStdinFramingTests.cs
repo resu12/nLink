@@ -160,6 +160,64 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeControlSummary_OldestAgeFollowsOriginalEnqueueAtHandoff()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_NKN_CONTROL_SEND_TIMEOUT_MS"] = "5000";
+        info.Environment["NLINK_FIXTURE_TRACE_CONTROL_SENDS"] = "1";
+        await using var child = await FramingChild.StartAsync(info);
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
+        var control = frames.Where(f => f.Channel == NknBridgeChannel.Control);
+        var summaries = WithTextField(child.Output, "event", "bridge_control_send_summary");
+        Task Send(string destination, byte[] data, NknBridgeChannel lane = NknBridgeChannel.Control) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(destination, data, lane));
+        async Task CheckWindow(ushort delta, int number, int age, int depth, int sent)
+        {
+            await child.TickControlClockAsync(delta);
+            await child.WaitAsync(() => summaries.Count() >= number);
+            var records = summaries.ToArray();
+            Assert.Equal(number, records.Length);
+            var r = records[^1];
+            Assert.Equal((age, depth, sent, 0, 2000),
+                (r.GetProperty("oldest_queued_age_ms").GetInt32(), r.GetProperty("queue_depth").GetInt32(),
+                 r.GetProperty("frames_sent").GetInt32(), r.GetProperty("send_failures").GetInt32(),
+                 r.GetProperty("sample_window_ms").GetInt32()));
+        }
+
+        const string hold = "hold-control.fixture", entered = "entered-control.fixture", loopback = "loopback.fixture";
+        byte[] head = [1], first = [2, 3], second = [4, 5, 6];
+        await Send(hold, head);
+        await child.WaitAsync(() => control.Any(f => f.PrimaryText == entered && f.Payload.SequenceEqual(head)));
+        await CheckWindow(2000, 1, 0, 0, 0);
+        await child.TickControlClockAsync(500);
+        await Send(hold, first); // Enqueued at 2.5 s, becomes the held send at 4 s.
+        await child.WriteAsync(Ping("first-queued"));
+        await child.WaitAsync(() => child.HasPong("first-queued"));
+        await child.TickControlClockAsync(1000);
+        await Send(loopback, second); // Enqueued at 3.5 s, not at the 4 s handoff.
+        await child.WriteAsync(Ping("second-queued"));
+        await child.WaitAsync(() => child.HasPong("second-queued"));
+        await CheckWindow(500, 2, 1500, 2, 0);
+        await Send("release-control.fixture", [1], NknBridgeChannel.Media);
+        await child.WaitAsync(() => control.Any(f => f.PrimaryText == entered && f.Payload.SequenceEqual(first)));
+        await CheckWindow(2000, 3, 2500, 1, 1);
+        await Send("release-control.fixture", [1], NknBridgeChannel.Media);
+        await child.WaitAsync(() => control.Any(f => f.PrimaryText == loopback));
+        await CheckWindow(2000, 4, 0, 0, 2);
+        await Send("read-control-entries.fixture", [1], NknBridgeChannel.Media);
+        await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "read-control-entries.fixture"));
+        await child.ShutdownAsync();
+        var trace = Assert.Single(frames, f => f.PrimaryText == "read-control-entries.fixture");
+        Assert.Equal(new[] { hold, hold, loopback }, JsonSerializer.Deserialize<string[]>(trace.Payload));
+        Assert.Equal(new[] { entered, hold, entered, hold, loopback }, control.Select(f => f.PrimaryText));
+        Assert.Equal(head, control.ElementAt(1).Payload);
+        Assert.Equal(first, control.ElementAt(3).Payload);
+        Assert.Equal(second, control.ElementAt(4).Payload);
+        Assert.Empty(child.Errors);
+    }
+
+    [Fact]
     public async Task NodeControlReconnect_CountsOnlyWaitingFramesOnNextSummary()
     {
         var info = NodeReference(receiveFixture: true);

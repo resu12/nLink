@@ -105,7 +105,7 @@ func TestControlSendDeadlineWithBothSignalsReady(t *testing.T) {
 				// It blocks after arming the timer and before deciding which signal won.
 				head := make(chan error)
 				q.worker.Add(1)
-				go b.drainControl(s, controlSend{"hold", []byte{1}}, head)
+				go b.drainControl(s, controlSend{destination: "hold", payload: []byte{1}}, head)
 				decide := sync.OnceFunc(func() { requireOK(t, <-head) })
 				defer decide()
 				<-lane.entered
@@ -187,7 +187,7 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 			r := summaries[count-1]
 			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(frames) ||
 				r["payload_bytes_sent"] != float64(payloadBytes) || r["send_failures"] != float64(failures) ||
-				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) {
+				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) || r["oldest_queued_age_ms"] != float64(0) {
 				t.Fatalf("want frames/bytes/failures %d/%d/%d for 2000 ms, got %v", frames, payloadBytes, failures, r)
 			}
 		}
@@ -284,6 +284,90 @@ func TestControlSummarySeparatesWaitingBytesFromInFlightSend(t *testing.T) {
 		}
 		out.Reset()
 		checkTick(0, 0, 0, 3)
+		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
+			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
+		}
+	})
+}
+
+func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "5000")
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		names := []string{"head", "first", "second"}
+		payloads := [][]byte{{1}, {2, 3}, {4, 5, 6}}
+		lane := &overlapBulkLane{results: map[string]chan error{}}
+		for _, name := range names {
+			lane.results[name] = make(chan error, 1)
+		}
+		lane.results["second"] <- nil // The last send completes as soon as it enters the SDK.
+		lane.onClose = func() {
+			for _, ch := range lane.results {
+				close(ch)
+			}
+		}
+		b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+			if id == "control" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		stop := b.startControlSummaryMonitor()
+		defer stop()
+		defer b.closeSession()
+		requireOK(t, b.connect(command{Identifier: "control"}))
+		out.Reset()
+		send := func(i int) {
+			frame := sendFrameTo(names[i], payloads[i])
+			frame[3] = 0
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
+		}
+		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		check := func(ageMs, depth, sent int) {
+			t.Helper()
+			var r record
+			requireOK(t, json.Unmarshal(out.Bytes(), &r))
+			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) ||
+				r["oldest_queued_age_ms"] != float64(ageMs) || r["queue_depth"] != float64(depth) ||
+				r["frames_sent"] != float64(sent) || r["send_failures"] != float64(0) {
+				t.Fatalf("want age %d ms, depth %d, sent %d; got %v", ageMs, depth, sent, r)
+			}
+			out.Reset()
+		}
+		release := func(i, end int) {
+			t.Helper()
+			lane.results[names[i]] <- nil
+			synctest.Wait()
+			var want bytes.Buffer
+			for j := i; j < end; j++ {
+				requireOK(t, writeMessage(&want, 0, names[j], "", payloads[j], 0))
+			}
+			if !bytes.Equal(out.Bytes(), want.Bytes()) {
+				t.Fatalf("wrong control echoes after releasing %s", names[i])
+			}
+			out.Reset()
+		}
+		send(0)
+		tick(2 * time.Second)
+		check(0, 0, 0)
+		tick(500 * time.Millisecond)
+		send(1)
+		tick(time.Second)
+		send(2)
+		tick(500 * time.Millisecond)
+		check(1500, 2, 0)
+		if !slices.Equal(lane.destinations, names[:1]) {
+			t.Fatalf("unexpected SDK entries before handoff: %v", lane.destinations)
+		}
+		release(0, 1)
+		if !slices.Equal(lane.destinations, names[:2]) {
+			t.Fatalf("first follower not held at handoff: %v", lane.destinations)
+		}
+		tick(2 * time.Second)
+		check(2500, 1, 1)
+		release(1, 3)
+		tick(2 * time.Second)
+		check(0, 0, 2)
 		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
 			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
 		}

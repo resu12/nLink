@@ -23,22 +23,30 @@ type controlSendWindow struct {
 	mu                              sync.Mutex
 	frames, bytes, failures, clears int64
 	depth, inFlight                 int
-	queuedBytes                     int64
+	queuedBytes, oldestQueuedAtMs   int64
 }
 
 // Gauges describe the current FIFO, not totals for the two-second window.
-func (w *controlSendWindow) enqueue(depth, payloadBytes int) {
+func (w *controlSendWindow) setFrontLocked(waiting []controlSend) {
+	w.depth = len(waiting)
+	w.oldestQueuedAtMs = 0
+	if w.depth > 0 {
+		w.oldestQueuedAtMs = waiting[0].queuedAtMs
+	}
+}
+
+func (w *controlSendWindow) enqueue(waiting []controlSend, payloadBytes int) {
 	w.mu.Lock()
-	w.depth = depth
+	w.setFrontLocked(waiting)
 	w.queuedBytes += int64(payloadBytes)
 	w.mu.Unlock()
 }
 
 // Node marks the send in flight at dequeue. The directly dispatched head
 // never contributed queued bytes, so its removedBytes is zero.
-func (w *controlSendWindow) dispatch(depth, removedBytes int) {
+func (w *controlSendWindow) dispatch(waiting []controlSend, removedBytes int) {
 	w.mu.Lock()
-	w.depth = depth
+	w.setFrontLocked(waiting)
 	w.queuedBytes -= int64(removedBytes)
 	w.inFlight = 1
 	w.mu.Unlock()
@@ -62,9 +70,13 @@ func (w *controlSendWindow) finishSend(payloadBytes int, failed, retiredOrBroken
 func (w *controlSendWindow) take() record {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var oldestAgeMs int64
+	if w.depth > 0 {
+		oldestAgeMs = max(0, time.Now().UnixMilli()-w.oldestQueuedAtMs)
+	}
 	r := record{"event": "bridge_control_send_summary", "sample_window_ms": controlSampleWindow.Milliseconds(),
 		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears,
-		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight}
+		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight, "oldest_queued_age_ms": oldestAgeMs}
 	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
 	return r
 }
@@ -125,6 +137,7 @@ func controlSendTimeout() time.Duration {
 type controlSend struct {
 	destination string
 	payload     []byte
+	queuedAtMs  int64
 }
 
 type controlQueue struct {
@@ -149,7 +162,8 @@ func (q *controlQueue) retireAdmissions(window *controlSendWindow) bool {
 	q.retiring.Store(true)
 	window.clears += int64(len(q.waiting))
 	q.waiting = nil
-	window.depth, window.queuedBytes = 0, 0
+	window.setFrontLocked(nil)
+	window.queuedBytes = 0
 	window.mu.Unlock()
 	q.mu.Unlock()
 	select {
@@ -171,20 +185,20 @@ func (b *bridge) enqueueControl(s *session, dst string, payload []byte) error {
 	q := &s.control
 	q.mu.Lock()
 	if q.active {
-		q.waiting = append(q.waiting, controlSend{dst, payload})
-		b.controlWindow.enqueue(len(q.waiting), len(payload))
+		q.waiting = append(q.waiting, controlSend{destination: dst, payload: payload, queuedAtMs: time.Now().UnixMilli()})
+		b.controlWindow.enqueue(q.waiting, len(payload))
 		q.mu.Unlock()
 		return nil
 	}
 	q.active = true
-	b.controlWindow.dispatch(0, 0)
+	b.controlWindow.dispatch(nil, 0)
 	if q.admission == nil {
 		q.admission = make(chan struct{}, 1)
 	}
 	q.mu.Unlock()
 	q.worker.Add(1)
 	head := make(chan error, 1)
-	go b.drainControl(s, controlSend{dst, payload}, head)
+	go b.drainControl(s, controlSend{destination: dst, payload: payload}, head)
 	select {
 	case err := <-head:
 		return err
@@ -278,7 +292,7 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 		item = q.waiting[0]
 		q.waiting[0] = controlSend{}
 		q.waiting = q.waiting[1:]
-		b.controlWindow.dispatch(len(q.waiting), len(item.payload))
+		b.controlWindow.dispatch(q.waiting, len(item.payload))
 		q.mu.Unlock()
 		handoff(nil)
 	}
