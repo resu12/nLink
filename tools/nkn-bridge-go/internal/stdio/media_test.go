@@ -1,6 +1,7 @@
 package stdio
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -56,11 +57,20 @@ func checkMediaSendStartDelay(t *testing.T, w record, expected int64) {
 	}
 }
 
-func TestMediaSummaryDequeueToSDKStart(t *testing.T) {
+func checkMediaFrameToEnqueue(t *testing.T, w record, expected int64) {
+	t.Helper()
+	for _, stat := range []string{"avg", "median", "p95", "max"} {
+		if got := w["binary_send_frame_observed_to_queue_enqueue_"+stat+"_ms"]; got != float64(expected) {
+			t.Errorf("media frame-to-enqueue %s: got %v, want %d ms", stat, got, expected)
+		}
+	}
+}
+
+func TestMediaSummaryFrameIngressAndDequeueToSDKStart(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		delay time.Duration
-	}{{"immediate", 0}, {"afterDequeue", 50 * time.Millisecond}} {
+		name                     string
+		ingressDelay, startDelay time.Duration
+	}{{"immediate", 0, 0}, {"beforeEnqueue", 50 * time.Millisecond, 0}, {"afterDequeue", 0, 50 * time.Millisecond}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				lane := &recordingLane{}
@@ -75,7 +85,7 @@ func TestMediaSummaryDequeueToSDKStart(t *testing.T) {
 					if r["event"] == "bridge_media_send_summary" {
 						return out.Write(p)
 					}
-					if tc.delay != 0 && r["event"] == "screen_share_queue_state" && r["queueDepth"] == float64(0) && r["inFlight"] == true {
+					if tc.startDelay != 0 && r["event"] == "screen_share_queue_state" && r["queueDepth"] == float64(0) && r["inFlight"] == true {
 						// The head has left the real queue. Block its state write before the worker enters the SDK.
 						close(paused)
 						<-resume
@@ -94,15 +104,40 @@ func TestMediaSummaryDequeueToSDKStart(t *testing.T) {
 				defer release()
 				payload := []byte{7, 11}
 				done := make(chan error, 1)
-				go func() { done <- b.enqueueMedia(b.current, "loopback.fixture", payload) }()
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				go func() {
+					defer reader.Close()
+					done <- b.readSend(bufio.NewReader(reader))
+				}()
+				frame := sendFrameTo("loopback.fixture", payload)
+				frame[3] = 1 // media
+				_, err := writer.Write(frame[:len(frame)-1])
+				requireOK(t, err)
 				synctest.Wait()
-				if tc.delay != 0 {
+				const assemblyDelay = 25 * time.Millisecond
+				time.Sleep(assemblyDelay)
+				if tc.ingressDelay > 0 {
+					b.lockPublication()
+				}
+				_, err = writer.Write(frame[len(frame)-1:])
+				synctest.Wait()
+				if tc.ingressDelay > 0 {
+					premature := len(b.current.media.waiting) != 0 || b.current.media.inFlight || len(lane.sent) != 0
+					time.Sleep(tc.ingressDelay)
+					b.unlockPublication()
+					if premature {
+						t.Fatal("media enqueue or send bypassed the held publication lock")
+					}
+				}
+				requireOK(t, err)
+				if tc.startDelay != 0 {
 					select {
 					case <-paused:
 					default:
 						t.Fatal("did not reach the post-dequeue gate")
 					}
-					time.Sleep(tc.delay)
+					time.Sleep(tc.startDelay)
 					synctest.Wait()
 					if len(lane.sent) != 0 {
 						t.Fatal("SDK entered while the dequeue state write was held")
@@ -111,13 +146,14 @@ func TestMediaSummaryDequeueToSDKStart(t *testing.T) {
 				}
 				requireOK(t, <-done)
 				synctest.Wait()
-				check := func(after time.Duration, start, other int64, sent int) {
+				check := func(after time.Duration, ingress, start, other int64, sent int) {
 					t.Helper()
 					time.Sleep(after)
 					synctest.Wait()
 					var w record
 					requireOK(t, json.Unmarshal(out.Bytes(), &w))
 					out.Reset()
+					checkMediaFrameToEnqueue(t, w, ingress)
 					checkMediaSendStartDelay(t, w, start)
 					checkMediaSendDuration(t, w, int(other), int(other))
 					for _, stat := range []string{"avg", "median", "p95", "max"} {
@@ -129,8 +165,8 @@ func TestMediaSummaryDequeueToSDKStart(t *testing.T) {
 						t.Fatalf("unexpected media window: %v", w)
 					}
 				}
-				check(2*time.Second-tc.delay, tc.delay.Milliseconds(), 0, 1)
-				check(2*time.Second, -1, -1, 0)
+				check(mediaSampleWindow-assemblyDelay-tc.ingressDelay-tc.startDelay, tc.ingressDelay.Milliseconds(), tc.startDelay.Milliseconds(), 0, 1)
+				check(mediaSampleWindow, -1, -1, -1, 0)
 				if !slices.Equal(lane.destinations, []string{"loopback.fixture"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], payload) || diag.Len() != 0 {
 					t.Fatalf("SDK calls %v, payloads %v, diagnostics %q", lane.destinations, lane.sent, &diag)
 				}
@@ -206,6 +242,15 @@ func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 }
 
 func TestMediaSummaryReportsWaitingQueueAndCountsFlushOnce(t *testing.T) {
+	testMediaSummaryWaitingFrames(t, true)
+}
+
+func TestMediaSummaryHandoffDoesNotRecountEnqueue(t *testing.T) {
+	testMediaSummaryWaitingFrames(t, false)
+}
+
+func testMediaSummaryWaitingFrames(t *testing.T, flush bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
 		release := sync.OnceFunc(func() { close(lane.stopped) })
@@ -241,6 +286,11 @@ func TestMediaSummaryReportsWaitingQueueAndCountsFlushOnce(t *testing.T) {
 				t.Fatalf("want %d media summaries, got %v", window, windows)
 			}
 			w := windows[window-1]
+			if window <= 2 {
+				checkMediaFrameToEnqueue(t, w, 0) // Head in window 1, both followers in window 2.
+			} else {
+				checkMediaFrameToEnqueue(t, w, -1)
+			}
 			if w["queue_mode"] != mode || w["queue_depth"] != float64(depth) || w["oldest_queued_age_ms"] != float64(age) ||
 				w["queue_drops"] != float64(drops) || w["frames_sent"] != float64(sent) || w["send_failures"] != float64(0) || w["sample_window_ms"] != float64(2000) {
 				t.Fatalf("window %d: want mode/depth/age/drops/sent %s/%d/%d/%d/%d, got %v", window, mode, depth, age, drops, sent, w)
@@ -256,12 +306,18 @@ func TestMediaSummaryReportsWaitingQueueAndCountsFlushOnce(t *testing.T) {
 		generation := int64(0)
 		requireOK(t, b.setMediaPolicy(command{}, true, &generation, false))
 		check(500, 2, "catch_up_only", 2, 1500, 0, 0)
-		requireOK(t, b.setMediaPolicy(command{}, true, &generation, true))
+		drops, sent := 0, 3
+		names, payloads := []string{"hold", "first", "second"}, [][]byte{{7}, {11}, {13}}
+		if flush {
+			requireOK(t, b.setMediaPolicy(command{}, true, &generation, true))
+			drops, sent = 2, 1
+			names, payloads = names[:1], payloads[:1]
+		}
 		release()
 		synctest.Wait()
-		check(2000, 3, "catch_up_only", 0, 0, 2, 1)
+		check(2000, 3, "catch_up_only", 0, 0, drops, sent)
 		check(2000, 4, "catch_up_only", 0, 0, 0, 0)
-		if !slices.Equal(lane.destinations, []string{"hold"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], []byte{7}) || diag.Len() != 0 {
+		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
 			t.Fatalf("SDK entries %v, payloads %v, diagnostics %q", lane.destinations, lane.sent, &diag)
 		}
 	})
@@ -346,6 +402,16 @@ func testMediaQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
 			requireOK(t, b.enqueueMedia(b.current, "drop", []byte{byte(i)}))
 		}
 		requireOK(t, b.setMediaPolicy(command{}, true, nil, true)) // One evicted and four flushed.
+		wantEnqueues := 7                                          // Head, follower and five new frames, never their handoff or drops.
+		if holdAcrossTick {
+			wantEnqueues = 5 // Head and follower were already sampled in the previous window.
+		}
+		b.mediaWindow.mu.Lock()
+		gotEnqueues := len(b.mediaWindow.frameToEnqueueMs)
+		b.mediaWindow.mu.Unlock()
+		if gotEnqueues != wantEnqueues {
+			t.Fatalf("after overflow and flush: got %d ingress samples, want %d", gotEnqueues, wantEnqueues)
+		}
 		lane.results["follower"] <- nil
 		synctest.Wait()
 		if holdAcrossTick {

@@ -14,6 +14,7 @@ type mediaSendWindow struct {
 	catchUp               bool
 	depth                 int
 	oldest                time.Time
+	frameToEnqueueMs      []int64
 	queueWaitMs           []int64
 	startDelayMs          []int64
 	sendDurationMs        []int64
@@ -38,10 +39,13 @@ func (w *mediaSendWindow) finish(err error, durationMs int64) {
 	}
 }
 
-// Called under publication. A negative wait means there was no dequeue for dispatch.
-func (w *mediaSendWindow) observeQueue(q *mediaQueue, dropped int, waitMs int64) {
+// Called under publication. Only enqueue supplies ingress; only dispatch supplies queue wait.
+func (w *mediaSendWindow) observeQueue(q *mediaQueue, dropped int, ingressMs, waitMs int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if ingressMs >= 0 {
+		w.frameToEnqueueMs = append(w.frameToEnqueueMs, ingressMs)
+	}
 	if waitMs >= 0 {
 		w.queueWaitMs = append(w.queueWaitMs, waitMs)
 	}
@@ -64,9 +68,11 @@ func (w *mediaSendWindow) take() record {
 		"frames_sent": w.sent, "send_failures": w.failures, "queue_drops": w.drops,
 		"queue_mode": mediaQueueMode(w.catchUp), "queue_depth": w.depth, "oldest_queued_age_ms": age}
 	w.sent, w.failures, w.drops = 0, 0, 0
-	waits, starts, durations := w.queueWaitMs, w.startDelayMs, w.sendDurationMs
-	w.queueWaitMs, w.startDelayMs, w.sendDurationMs = nil, nil, nil
+	ingress, waits, starts, durations := w.frameToEnqueueMs, w.queueWaitMs, w.startDelayMs, w.sendDurationMs
+	w.frameToEnqueueMs, w.queueWaitMs, w.startDelayMs, w.sendDurationMs = nil, nil, nil, nil
 	w.mu.Unlock()
+	r["binary_send_frame_observed_to_queue_enqueue_avg_ms"], r["binary_send_frame_observed_to_queue_enqueue_median_ms"],
+		r["binary_send_frame_observed_to_queue_enqueue_p95_ms"], r["binary_send_frame_observed_to_queue_enqueue_max_ms"] = bulkDurationStats(ingress)
 	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],
 		r["queue_enqueue_to_queue_dequeue_p95_ms"], r["queue_enqueue_to_queue_dequeue_max_ms"] = bulkDurationStats(waits)
 	r["queue_dequeue_to_media_send_started_avg_ms"], r["queue_dequeue_to_media_send_started_median_ms"],
@@ -120,7 +126,7 @@ func (q *mediaQueue) snapshot(dropped int) record {
 }
 
 func (b *bridge) mediaStateLocked(q *mediaQueue, dropped int) error {
-	b.mediaWindow.observeQueue(q, dropped, -1)
+	b.mediaWindow.observeQueue(q, dropped, -1, -1)
 	return b.emitLocked(q.snapshot(dropped))
 }
 
@@ -128,7 +134,7 @@ func (b *bridge) dequeueMediaForSendLocked(q *mediaQueue) (queuedSend, int64, er
 	item := q.pop()
 	q.inFlight = true
 	dequeuedMs := time.Now().UnixMilli()
-	b.mediaWindow.observeQueue(q, 0, max(0, dequeuedMs-item.queuedAt.UnixMilli()))
+	b.mediaWindow.observeQueue(q, 0, -1, max(0, dequeuedMs-item.queuedAt.UnixMilli()))
 	return item, dequeuedMs, b.emitLocked(q.snapshot(0))
 }
 
@@ -157,6 +163,7 @@ func (b *bridge) setMediaPolicy(c command, catchUp bool, generation *int64, flus
 }
 
 func (b *bridge) enqueueMedia(s *session, dst string, payload []byte) error {
+	observedMs := time.Now().UnixMilli() // readSend has validated the complete binary frame.
 	b.lockPublication()
 	defer b.unlockPublication()
 	if err := b.out.failure(); err != nil {
@@ -173,9 +180,11 @@ func (b *bridge) enqueueMedia(s *session, dst string, payload []byte) error {
 			return err
 		}
 	}
-	q.waiting = append(q.waiting, queuedSend{dst, payload, time.Now()})
+	enqueuedAt := time.Now()
+	q.waiting = append(q.waiting, queuedSend{dst, payload, enqueuedAt})
 	q.bytes += len(payload)
-	if err := b.mediaStateLocked(q, 0); err != nil || q.inFlight {
+	b.mediaWindow.observeQueue(q, 0, max(0, enqueuedAt.UnixMilli()-observedMs), -1)
+	if err := b.emitLocked(q.snapshot(0)); err != nil || q.inFlight {
 		return err
 	}
 	item, dequeuedMs, err := b.dequeueMediaForSendLocked(q)

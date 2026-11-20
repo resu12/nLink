@@ -88,6 +88,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             await child.AdvanceSummaryClockAsync(2000); // Clock ticks travel over control.
             await child.WaitAsync(() => summaries.Count() >= window);
             var w = Assert.Single(summaries.Skip(window - 1));
+            AssertFrameToEnqueue(w, timing);
             AssertMediaSendStartDelay(w, timing);
             AssertMediaSendDuration(w, timing, timing);
             foreach (var stat in new[] { "avg", "median", "p95", "max" })
@@ -140,8 +141,10 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Contains("ScreenShare queue send failed:", Assert.Single(child.Errors));
     }
 
-    [Fact]
-    public async Task NodeMediaSummary_ReportsWaitingQueueAndCountsFlushOnce()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NodeMediaSummary_WaitingFramesAreNotRecountedOnFlushOrHandoff(bool flush)
     {
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
@@ -163,6 +166,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             var records = summaries.ToArray();
             Assert.Equal(window, records.Length);
             var r = records[^1];
+            AssertFrameToEnqueue(r, window <= 2 ? 0 : -1); // Head in window 1, both followers in window 2.
             Assert.Equal((mode, depth, age, drops, sent, 0, 2000),
                 (r.GetProperty("queue_mode").GetString(), r.GetProperty("queue_depth").GetInt32(),
                  r.GetProperty("oldest_queued_age_ms").GetInt32(), r.GetProperty("queue_drops").GetInt32(),
@@ -180,14 +184,15 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await Send("topic-loopback.fixture", 13); // 3.5 s
         await SetPolicy("keep", false);
         await Check(500, 2, "catch_up_only", 2, 1500, 0, 0);
-        await SetPolicy("flush", true);
+        if (flush) await SetPolicy("flush", true);
         await Send("release-media.fixture", 1, NknBridgeChannel.Control);
-        await child.WaitAsync(() => media.Any(f => f.PrimaryText == "hold-media.fixture"));
-        await Check(2000, 3, "catch_up_only", 0, 0, 2, 1);
+        await child.WaitAsync(() => media.Any(f => f.PrimaryText == (flush ? "hold-media.fixture" : "topic-loopback.fixture")));
+        await Check(2000, 3, "catch_up_only", 0, 0, flush ? 2 : 0, flush ? 1 : 3);
         await Check(2000, 4, "catch_up_only", 0, 0, 0, 0);
         await child.ShutdownAsync();
-        Assert.Equal(new[] { "entered-media.fixture", "hold-media.fixture" }, media.Select(f => f.PrimaryText));
-        Assert.Equal(new byte[] { 7 }, media.Last().Payload);
+        Assert.Equal(flush ? new[] { "entered-media.fixture", "hold-media.fixture" } :
+            new[] { "entered-media.fixture", "hold-media.fixture", "loopback.fixture", "topic-loopback.fixture" }, media.Select(f => f.PrimaryText));
+        Assert.Equal(flush ? new byte[] { 7, 7 } : new byte[] { 7, 7, 11, 13 }, media.Select(f => Assert.Single(f.Payload)));
         Assert.Empty(child.Errors);
     }
 
@@ -374,7 +379,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             var records = summaries.ToArray();
             Assert.Equal(number, records.Length);
             var r = records[^1];
-            AssertControlFrameToEnqueue(r, number <= 2 ? 0 : -1); // Head, then followers enqueue; neither later handoff is a new frame.
+            AssertFrameToEnqueue(r, number <= 2 ? 0 : -1); // Head, then followers enqueue; neither later handoff is a new frame.
             Assert.Equal((age, depth, sent, 0, 2000),
                 (r.GetProperty("oldest_queued_age_ms").GetInt32(), r.GetProperty("queue_depth").GetInt32(),
                  r.GetProperty("frames_sent").GetInt32(), r.GetProperty("send_failures").GetInt32(),
@@ -429,7 +434,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(expected, w.GetProperty($"queue_dequeue_to_control_send_started_{stat}_ms").GetInt32());
     }
 
-    private static void AssertControlFrameToEnqueue(JsonElement w, int expected)
+    private static void AssertFrameToEnqueue(JsonElement w, int expected)
     {
         foreach (var stat in new[] { "avg", "median", "p95", "max" })
             Assert.Equal(expected, w.GetProperty($"binary_send_frame_observed_to_queue_enqueue_{stat}_ms").GetInt32());
@@ -459,7 +464,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             await child.TickControlClockAsync(2000);
             await child.WaitAsync(() => summaries.Count() >= window);
             var w = Assert.Single(summaries.Skip(window - 1));
-            AssertControlFrameToEnqueue(w, timing);
+            AssertFrameToEnqueue(w, timing);
             AssertControlSendStartDelay(w, timing);
             AssertControlSendDuration(w, timing, timing);
             Assert.Equal(sent == 1 ? 3 : 0, w.GetProperty("payload_bytes_per_second").GetInt32());
