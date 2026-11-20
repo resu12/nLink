@@ -236,6 +236,51 @@ func newOverlapBulkTest(t *testing.T, output io.Writer, diag *bytes.Buffer) (*br
 	return b, lane
 }
 
+func TestBulkInterEnqueueGapsAreLocalToEachWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var windows bytes.Buffer
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"event":"bridge_bulk_send_summary"`)) {
+				return windows.Write(p)
+			}
+			return len(p), nil
+		}), bufferSink{io.Discard}, func(string) Lane { return &recordingLane{} })
+		defer b.closeSession()
+		requireOK(t, b.connect(command{Cmd: "connect", Identifier: "gaps"}))
+		send := func(i byte) {
+			t.Helper()
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("loopback.fixture", []byte{i})))))
+			synctest.Wait()
+		}
+		check := func(frames, p95, maxGap float64) {
+			t.Helper()
+			synctest.Wait()
+			var w record
+			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
+			windows.Reset()
+			if w["frames_enqueued"] != frames || w["frames_sent"] != frames ||
+				w["inter_enqueue_gap_p95_ms"] != p95 || w["inter_enqueue_gap_max_ms"] != maxGap {
+				t.Fatalf("unexpected bulk window: %v", w)
+			}
+		}
+		send(0)
+		for i := byte(1); i <= 20; i++ {
+			if i == 1 {
+				time.Sleep(100 * time.Millisecond)
+			} else {
+				time.Sleep(10 * time.Millisecond)
+			}
+			send(i)
+		}
+		time.Sleep(bulkSampleWindow - 290*time.Millisecond)
+		check(21, 10, 100)
+		time.Sleep(10 * time.Millisecond)
+		send(21)
+		time.Sleep(bulkSampleWindow - 10*time.Millisecond)
+		check(1, -1, -1)
+	})
+}
+
 func TestBulkWindowPeaksFollowHeldSendsAcrossTicks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var windows, diag bytes.Buffer

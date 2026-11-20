@@ -3,9 +3,11 @@
 const { registerHooks } = require('node:module');
 const { EventEmitter } = require('node:events');
 const { pathToFileURL } = require('node:url');
-// Only the overlap transcripts advance time; the bridge still owns its timer and drain.
-const retryClock = process.env.NLINK_FIXTURE_RETRY_CLOCK === '1' ? require('node:test').mock.timers : null;
-retryClock?.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+// The bridge owns its timers. Only the enqueue-gap transcript also advances sampling intervals.
+const clockMode = process.env.NLINK_FIXTURE_RETRY_CLOCK;
+const retryClock = ['1', 'summary'].includes(clockMode) ? require('node:test').mock.timers : null;
+retryClock?.enable({ apis: clockMode === 'summary'
+  ? ['Date', 'setTimeout', 'setInterval'] : ['Date', 'setTimeout'], now: Date.now() });
 registerHooks({
   resolve(name, context, next) {
     return name === 'nkn-sdk'

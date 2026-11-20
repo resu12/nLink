@@ -875,6 +875,50 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(follower, frames[2].Payload);
     }
 
+    [Fact]
+    public async Task NodeBulkSummary_InterEnqueueGapsAreLocalToEachWindow()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        async Task AdvanceAsync(int ms)
+        {
+            while (ms > 0)
+            {
+                var step = (byte)Math.Min(ms, byte.MaxValue);
+                await child.TickRetryClockAsync(step);
+                ms -= step;
+            }
+        }
+        async Task SendAsync(byte value)
+        {
+            await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", [value], NknBridgeChannel.Bulk));
+            await child.WaitAsync(() => child.Transcript.Any(e => e.Frame is { PrimaryText: "loopback.fixture" } f &&
+                f.Payload.Length == 1 && f.Payload[0] == value));
+        }
+        static void Check(JsonElement w, int frames, int p95, int max)
+        {
+            Assert.Equal(frames, w.GetProperty("frames_enqueued").GetInt32());
+            Assert.Equal(frames, w.GetProperty("frames_sent").GetInt32());
+            Assert.Equal(p95, w.GetProperty("inter_enqueue_gap_p95_ms").GetInt32());
+            Assert.Equal(max, w.GetProperty("inter_enqueue_gap_max_ms").GetInt32());
+        }
+        await SendAsync(0);
+        for (byte i = 1; i <= 20; i++)
+        {
+            await AdvanceAsync(i == 1 ? 100 : 10);
+            await SendAsync(i);
+        }
+        await AdvanceAsync(2000 - 290);
+        Check(Assert.Single(summaries), 21, 10, 100);
+        await AdvanceAsync(10);
+        await SendAsync(21);
+        await AdvanceAsync(2000 - 10);
+        Check(Assert.Single(summaries.Skip(1)), 1, -1, -1);
+        await child.ShutdownAsync();
+    }
+
     [Theory]
     [MemberData(nameof(TranscriptChildren))]
     public async Task BulkSummary_OneSlotCountsDrainChecksEvenWhenNoSendStarts(string implementation)

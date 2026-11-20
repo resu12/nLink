@@ -97,6 +97,8 @@ type bulkQueue struct {
 	inFlightBytes    int
 	occupancy        bulkOccupancyWindow
 	drainWakes       int // Diagnostic only; does not trigger a retirement flush.
+	lastEnqueueMs    int64
+	enqueueGapsMs    []int64
 	stop             chan struct{}
 	workers          sync.WaitGroup
 }
@@ -153,6 +155,13 @@ func (q *bulkQueue) takeSendSummary() record {
 	q.counts = bulkSendCounts{}
 	drainWakes := q.drainWakes
 	q.drainWakes = 0
+	gapP95, gapMax := int64(-1), int64(-1)
+	if n := len(q.enqueueGapsMs); n > 0 {
+		slices.Sort(q.enqueueGapsMs)
+		gapP95 = q.enqueueGapsMs[n-1-n/20] // Nearest rank: ceil(0.95*n) - 1.
+		gapMax = q.enqueueGapsMs[n-1]
+	}
+	q.enqueueGapsMs = nil
 	mode := "fanout"
 	if q.selection != nil {
 		mode = q.selection.mode
@@ -164,7 +173,8 @@ func (q *bulkQueue) takeSendSummary() record {
 		"in_flight": q.inFlight, "in_flight_bytes": q.inFlightBytes,
 		"in_flight_max": o.inFlightMax, "in_flight_bytes_max": o.inFlightBytesMax,
 		"worker_utilization_percent": utilization, "worker_idle_slot_samples": o.idleSlotSamples, "worker_saturation_percent": saturation,
-		"drain_wake_count":       drainWakes,
+		"drain_wake_count":         drainWakes,
+		"inter_enqueue_gap_p95_ms": gapP95, "inter_enqueue_gap_max_ms": gapMax,
 		"configured_concurrency": q.concurrency, "effective_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
@@ -236,8 +246,14 @@ func (q *bulkQueue) beginSend() bulkItem {
 func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 	b.lockPublication()
 	q := b.ensureBulkQueueLocked(s)
-	q.waiting = append(q.waiting, bulkItem{queuedSend: queuedSend{dst, payload, time.Now()}})
+	now := time.Now()
+	q.waiting = append(q.waiting, bulkItem{queuedSend: queuedSend{dst, payload, now}})
 	q.bytes += len(payload)
+	nowMs := now.UnixMilli()
+	if q.counts.enqueued > 0 { // Never pair enqueues across summary windows.
+		q.enqueueGapsMs = append(q.enqueueGapsMs, max(0, nowMs-q.lastEnqueueMs))
+	}
+	q.lastEnqueueMs = nowMs
 	q.counts.enqueued++
 	q.counts.payloadBytesEnqueued += int64(len(payload))
 	err := b.emitLocked(q.snapshot(0))
