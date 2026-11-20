@@ -215,7 +215,9 @@ If an oversized JSON line accumulated while a send was pending, Go rejects it on
 
 **Binary control FIFO (offline):** A held control send used to block Go’s stdin reader. Node and corrected Go now both answer a ping while the first send is held and the second is queued. Releasing the first from the independent fake media lane produces exactly two control echoes, with the original bytes in order. This checks binary dispatch, not JSON send behavior or delivery to a real peer.
 
-With `NLINK_NKN_CONTROL_SEND_TIMEOUT_MS=1000`, the second binary frame still waits at 999 ms. At 1,000 ms Node and Go report one timeout and send the follower once without reconnecting. The SDK may echo the first payload when released late; the FIFO does not retry it. Node’s summary counted one failure and only the follower’s bytes as sent. Go’s regression checks SDK entries, echoes and timeout diagnostics directly, not a control summary.
+With `NLINK_NKN_CONTROL_SEND_TIMEOUT_MS=1000`, the second binary frame still waits at 999 ms. At 1,000 ms Node and Go report one timeout and send the follower once without reconnecting. The SDK may echo the first payload when released late; the FIFO does not retry it.
+
+**Control-send accounting (offline):** On both bridges the first two-second `bridge_control_send_summary` reported one frame sent, two payload bytes (the follower), and one failure. Releasing the original send in the next window left all three counters at zero. Go samples once per process window: reconnect neither emits an extra summary nor discards an already-counted send. These counters describe FIFO outcomes, not peer delivery; control latency metrics are not covered here.
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 

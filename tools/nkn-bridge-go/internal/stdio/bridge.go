@@ -76,6 +76,7 @@ type bridge struct {
 	newLane              func(identifier string) Lane
 	input                *sendInput
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
+	controlWindow        controlSendWindow
 }
 
 // Writes are serialized by publication. The command reader can check failure
@@ -623,9 +624,11 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 	b := newBridge(out, diagnostics, newLane)
 	b.out.interruptInput = in
 	b.input = &sendInput{source: in}
+	stopControlSummaries := b.startControlSummaryMonitor()
 	defer b.input.join()
 	defer func() {
 		b.closeSession()
+		stopControlSummaries()
 		b.finishLosses()
 		if err := b.out.failure(); err != nil {
 			runErr = err // Preserve the stdout cause, not an interrupted stdin read.
@@ -672,5 +675,6 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 	if err := b.closeSession(); err != nil {
 		return err
 	}
+	stopControlSummaries() // No periodic record after the terminal disconnected event.
 	return b.emit(record{"event": "disconnected", "reason": "shutdown"})
 }

@@ -3,6 +3,7 @@ package stdio
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"slices"
@@ -138,6 +139,88 @@ func TestControlSendTimeoutSetting(t *testing.T) {
 			t.Errorf("setting %q: got %s, want %d ms", raw, got, ms)
 		}
 	}
+}
+
+func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "1000")
+	synctest.Test(t, func(t *testing.T) {
+		reader, input := io.Pipe()
+		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(lane.stopped) })
+		lane.onClose = release
+		var summaries []record
+		var diag bytes.Buffer
+		out := writeFunc(func(p []byte) (int, error) {
+			if p[0] == '{' {
+				var r record
+				if err := json.Unmarshal(p, &r); err != nil {
+					return 0, err
+				}
+				if r["event"] == "bridge_control_send_summary" {
+					summaries = append(summaries, r)
+				}
+			}
+			return len(p), nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(reader, out, bufferSink{&diag}, func(id string) Lane {
+				if id == "old" {
+					return lane
+				}
+				return &recordingLane{}
+			})
+		}()
+		defer func() { release(); input.Close(); requireOK(t, <-done) }()
+		write := func(p []byte) { _, err := input.Write(p); requireOK(t, err); synctest.Wait() }
+		send := func(dst string, payload []byte) {
+			frame := sendFrameTo(dst, payload)
+			frame[3] = 0
+			write(frame)
+		}
+		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		check := func(count, frames, payloadBytes, failures int) {
+			t.Helper()
+			if len(summaries) != count {
+				t.Fatalf("want %d control summaries, got %v", count, summaries)
+			}
+			r := summaries[count-1]
+			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(frames) ||
+				r["payload_bytes_sent"] != float64(payloadBytes) || r["send_failures"] != float64(failures) {
+				t.Fatalf("want frames/bytes/failures %d/%d/%d for 2000 ms, got %v", frames, payloadBytes, failures, r)
+			}
+		}
+		write([]byte("{\"cmd\":\"connect\",\"identifier\":\"old\"}\n"))
+		send("hold", []byte{0, 13, 255})
+		send("follower", []byte{10, 128})
+		tick(time.Second)
+		if !slices.Equal(lane.destinations, []string{"hold", "follower"}) || diag.String() != "Control queue send failed: send_timeout_after_1000ms\n" {
+			t.Fatalf("unexpected FIFO outcome: SDK calls %v, diagnostics %q", lane.destinations, &diag)
+		}
+		tick(999 * time.Millisecond)
+		if len(summaries) != 0 {
+			t.Fatalf("early control summary: %v", summaries)
+		}
+		tick(time.Millisecond)
+		check(1, 1, 2, 1)
+		release() // The original SDK wait now settles in the otherwise idle window.
+		synctest.Wait()
+		tick(1999 * time.Millisecond)
+		check(1, 1, 2, 1)
+		tick(time.Millisecond)
+		check(2, 0, 0, 0)
+		if lane.closed != 0 || !slices.Equal(lane.destinations, []string{"hold", "follower"}) {
+			t.Fatalf("late release closed the lane or retried a send: closes=%d calls=%v", lane.closed, lane.destinations)
+		}
+		// Reconnect between ticks must neither emit a retirement summary nor
+		// erase the successful control send from the current process window.
+		tick(time.Second)
+		send("before-reconnect", []byte{9})
+		write([]byte("{\"cmd\":\"connect\",\"identifier\":\"new\"}\n"))
+		check(2, 0, 0, 0)
+		tick(time.Second)
+		check(3, 1, 1, 0)
+	})
 }
 
 func (l *closeOnlyControlLane) BeginSend(dst string, p []byte) (func() error, error) {

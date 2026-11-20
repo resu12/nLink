@@ -16,6 +16,54 @@ import (
 // This grace covers admission only, not delivery or asynchronous completion.
 const controlAdmissionGrace = 100 * time.Millisecond
 
+const controlSampleWindow = 2 * time.Second
+
+// Node samples control sends per bridge process, not per connection.
+type controlSendWindow struct {
+	mu                      sync.Mutex
+	frames, bytes, failures int64
+}
+
+func (w *controlSendWindow) observe(payloadBytes int, failed bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if failed {
+		w.failures++
+	} else {
+		w.frames++
+		w.bytes += int64(payloadBytes)
+	}
+}
+
+func (w *controlSendWindow) take() record {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r := record{"event": "bridge_control_send_summary", "sample_window_ms": controlSampleWindow.Milliseconds(),
+		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures}
+	w.frames, w.bytes, w.failures = 0, 0, 0
+	return r
+}
+
+func (b *bridge) startControlSummaryMonitor() func() {
+	tick := time.NewTicker(controlSampleWindow)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if err := b.emit(b.controlWindow.take()); err != nil {
+					return // Protocol write failure wakes the stdin reader.
+				}
+			}
+		}
+	}()
+	return sync.OnceFunc(func() { close(stop); <-done })
+}
+
 func controlSendTimeout() time.Duration {
 	const fallback = 5 * time.Second
 	raw, ok := os.LookupEnv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS")
@@ -169,6 +217,7 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 		if q.retiring.Load() || b.out.failure() != nil {
 			return
 		}
+		b.controlWindow.observe(len(item.payload), timedOut || err != nil)
 		var diagErr error
 		if timedOut {
 			diagErr = b.diagnostic("Control queue send failed: send_timeout_after_%dms\n", timeout.Milliseconds())

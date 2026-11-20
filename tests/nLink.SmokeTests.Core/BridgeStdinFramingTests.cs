@@ -97,10 +97,10 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(new[] { "entered-control.fixture", "loopback.fixture" }, control.Select(f => f.PrimaryText));
         Assert.Contains("Control queue send failed: send_timeout_after_1000ms", Assert.Single(child.Errors));
 
-        await Send("release-control.fixture", [1], NknBridgeChannel.Media);
-        await child.WaitAsync(() => control.Any(f => f.PrimaryText == "hold-control.fixture"));
         await Tick(1000);
         await child.WaitAsync(() => summaries.Any());
+        await Send("release-control.fixture", [1], NknBridgeChannel.Media);
+        await child.WaitAsync(() => control.Any(f => f.PrimaryText == "hold-control.fixture"));
         await Tick(2000);
         await child.WaitAsync(() => summaries.Count() >= 2);
         await child.ShutdownAsync();
@@ -108,11 +108,9 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(first, control.ElementAt(0).Payload);
         Assert.Equal(follower, control.ElementAt(1).Payload);
         Assert.Equal(first, control.ElementAt(2).Payload);
-        Assert.Equal(new[] { 1, 0 }, summaries.Take(2).Select(s => s.GetProperty("frames_sent").GetInt32()));
-        Assert.Equal(new[] { 1, 0 }, summaries.Take(2).Select(s => s.GetProperty("send_failures").GetInt32()));
-        Assert.Equal(follower.Length, summaries.Sum(s => s.GetProperty("payload_bytes_sent").GetInt32()));
-        Assert.Equal(1, summaries.Sum(s => s.GetProperty("frames_sent").GetInt32()));
-        Assert.Equal(1, summaries.Sum(s => s.GetProperty("send_failures").GetInt32()));
+        Assert.Equal(new[] { (1, follower.Length, 1, 2000), (0, 0, 0, 2000) }, summaries.Select(s =>
+            (s.GetProperty("frames_sent").GetInt32(), s.GetProperty("payload_bytes_sent").GetInt32(),
+             s.GetProperty("send_failures").GetInt32(), s.GetProperty("sample_window_ms").GetInt32())));
         Assert.Single(child.Errors);
         Assert.Equal(1, child.CountEvent("ready"));
     }
