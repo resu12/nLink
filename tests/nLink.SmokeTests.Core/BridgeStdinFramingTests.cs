@@ -911,6 +911,39 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeBulkSummary_DequeueToSendStartIsZeroForImmediateSend()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        await SetBulkModeAsync(child, "fanout", 1);
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", [7], NknBridgeChannel.Bulk));
+        await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "loopback.fixture") &&
+            WithTextField(child.Output, "event", "bulk_queue_state").Last().GetProperty("inFlight").GetInt32() == 0);
+
+        static void Check(JsonElement w, int frames, int ms)
+        {
+            Assert.Equal(frames, w.GetProperty("frames_enqueued").GetInt32());
+            Assert.Equal(frames, w.GetProperty("frames_sent").GetInt32());
+            foreach (var suffix in new[] { "avg_ms", "median_ms", "p95_ms", "max_ms" })
+            {
+                Assert.Equal(ms, w.GetProperty("queue_enqueue_to_queue_dequeue_" + suffix).GetInt32());
+                Assert.Equal(ms, w.GetProperty("queue_dequeue_to_bulk_send_started_" + suffix).GetInt32());
+                Assert.Equal(ms, w.GetProperty("bulk_send_started_to_bulk_send_resolved_" + suffix).GetInt32());
+            }
+        }
+        await child.AdvanceSummaryClockAsync(2000);
+        Check(Assert.Single(summaries), 1, 0);
+        await child.AdvanceSummaryClockAsync(2000);
+        Check(Assert.Single(summaries.Skip(1)), 0, -1);
+        await child.ShutdownAsync();
+        var echo = Assert.Single(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>(), f => f.Channel == NknBridgeChannel.Bulk);
+        Assert.Equal("loopback.fixture", echo.PrimaryText);
+        Assert.Equal(new byte[] { 7 }, echo.Payload);
+    }
+
+    [Fact]
     public async Task NodeBulkSummary_QueueWaitAndSendDurationAreSeparate()
     {
         var info = NodeReference(receiveFixture: true);

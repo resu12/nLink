@@ -29,10 +29,11 @@ type bulkItem struct {
 }
 
 type bulkStart struct {
-	item      bulkItem
-	entered   chan struct{}
-	selection *bulkSelection
-	fellBack  bool
+	item       bulkItem
+	dequeuedMs int64
+	entered    chan struct{}
+	selection  *bulkSelection
+	fellBack   bool
 }
 
 // The ordered starter owns the cursor. Each policy installation gets its own
@@ -100,6 +101,7 @@ type bulkQueue struct {
 	lastEnqueueMs    int64
 	enqueueGapsMs    []int64
 	queueWaitMs      []int64
+	sendStartDelayMs []int64
 	sendDurationMs   []int64
 	stop             chan struct{}
 	workers          sync.WaitGroup
@@ -181,6 +183,8 @@ func (q *bulkQueue) takeSendSummary() record {
 	q.enqueueGapsMs = nil
 	waitAvg, waitMedian, waitP95, waitMax := bulkDurationStats(q.queueWaitMs)
 	q.queueWaitMs = nil
+	startAvg, startMedian, startP95, startMax := bulkDurationStats(q.sendStartDelayMs)
+	q.sendStartDelayMs = nil
 	sendAvg, sendMedian, sendP95, sendMax := bulkDurationStats(q.sendDurationMs)
 	q.sendDurationMs = nil
 	mode := "fanout"
@@ -198,6 +202,8 @@ func (q *bulkQueue) takeSendSummary() record {
 		"inter_enqueue_gap_p95_ms": gapP95, "inter_enqueue_gap_max_ms": gapMax,
 		"queue_enqueue_to_queue_dequeue_avg_ms": waitAvg, "queue_enqueue_to_queue_dequeue_median_ms": waitMedian,
 		"queue_enqueue_to_queue_dequeue_p95_ms": waitP95, "queue_enqueue_to_queue_dequeue_max_ms": waitMax,
+		"queue_dequeue_to_bulk_send_started_avg_ms": startAvg, "queue_dequeue_to_bulk_send_started_median_ms": startMedian,
+		"queue_dequeue_to_bulk_send_started_p95_ms": startP95, "queue_dequeue_to_bulk_send_started_max_ms": startMax,
 		"bulk_send_started_to_bulk_send_resolved_avg_ms": sendAvg, "bulk_send_started_to_bulk_send_resolved_median_ms": sendMedian,
 		"bulk_send_started_to_bulk_send_resolved_p95_ms": sendP95, "bulk_send_started_to_bulk_send_resolved_max_ms": sendMax,
 		"send_p95_ms": sendP95, "send_max_ms": sendMax,
@@ -258,9 +264,9 @@ func (b *bridge) sampleBulkAge(s *session) {
 	}
 }
 
-func (q *bulkQueue) beginSend() bulkItem {
+func (q *bulkQueue) beginSend(dequeuedMs int64) bulkItem {
 	item := q.waiting[0]
-	q.queueWaitMs = append(q.queueWaitMs, max(0, time.Now().UnixMilli()-item.queuedAt.UnixMilli()))
+	q.queueWaitMs = append(q.queueWaitMs, max(0, dequeuedMs-item.queuedAt.UnixMilli()))
 	q.waiting[0] = bulkItem{}
 	q.waiting = q.waiting[1:]
 	q.bytes -= len(item.payload)
@@ -311,11 +317,12 @@ func (b *bridge) fillBulkSlotsLocked(s *session) error {
 	}
 	q.retryAt = time.Time{}
 	for q.inFlight < q.concurrency && len(q.waiting) > 0 {
-		item := q.beginSend()
+		dequeuedMs := time.Now().UnixMilli()
+		item := q.beginSend(dequeuedMs)
 		if err := b.emitLocked(q.snapshot(0)); err != nil {
 			return err
 		}
-		start := bulkStart{item: item, entered: make(chan struct{}), selection: q.selection}
+		start := bulkStart{item: item, dequeuedMs: dequeuedMs, entered: make(chan struct{}), selection: q.selection}
 		q.lastEntry = start.entered
 		q.reserved <- start // Never blocks: each reserved item already occupies a slot.
 	}
@@ -332,14 +339,15 @@ func (b *bridge) startBulkInOrder(s *session) {
 			return
 		case start := <-q.reserved:
 			b.lockPublication()
-			current := b.current == s && b.out.failure() == nil
-			b.unlockPublication()
-			if !current {
+			if b.current != s || b.out.failure() != nil {
+				b.unlockPublication()
 				return
 			}
+			startedMs := time.Now().UnixMilli()
+			q.sendStartDelayMs = append(q.sendStartDelayMs, max(0, startedMs-start.dequeuedMs))
+			b.unlockPublication()
 			var wait func() error
 			var err error
-			startedMs := time.Now().UnixMilli()
 			if start.selection != nil {
 				wait, err = b.beginSelectedBulkSend(s, &start)
 			} else {
