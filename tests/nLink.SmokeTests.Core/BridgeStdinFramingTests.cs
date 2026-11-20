@@ -66,6 +66,40 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             (w.GetProperty("media_send_started_to_media_send_resolved_avg_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_median_ms").GetInt32(),
              w.GetProperty("media_send_started_to_media_send_resolved_p95_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_max_ms").GetInt32()));
 
+    private static void AssertMediaSendStartDelay(JsonElement w, int expected)
+    {
+        foreach (var stat in new[] { "avg", "median", "p95", "max" })
+            Assert.Equal(expected, w.GetProperty($"queue_dequeue_to_media_send_started_{stat}_ms").GetInt32());
+    }
+
+    [Fact]
+    public async Task NodeMediaSummary_ImmediateSendHasZeroStartDelay()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        var media = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().Where(f => f.Channel == NknBridgeChannel.Media);
+        var summaries = WithTextField(child.Output, "event", "bridge_media_send_summary");
+        byte[] payload = [7, 11];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", payload, NknBridgeChannel.Media));
+        await child.WaitAsync(() => media.Any(f => f.PrimaryText == "loopback.fixture"));
+        foreach (var (window, timing, sent) in new[] { (1, 0, 1), (2, -1, 0) })
+        {
+            await child.AdvanceSummaryClockAsync(2000); // Clock ticks travel over control.
+            await child.WaitAsync(() => summaries.Count() >= window);
+            var w = Assert.Single(summaries.Skip(window - 1));
+            AssertMediaSendStartDelay(w, timing);
+            AssertMediaSendDuration(w, timing, timing);
+            foreach (var stat in new[] { "avg", "median", "p95", "max" })
+                Assert.Equal(timing, w.GetProperty($"queue_enqueue_to_queue_dequeue_{stat}_ms").GetInt32());
+            Assert.Equal((sent, 0, 0, 2000), (w.GetProperty("frames_sent").GetInt32(), w.GetProperty("send_failures").GetInt32(),
+                w.GetProperty("queue_drops").GetInt32(), w.GetProperty("sample_window_ms").GetInt32()));
+        }
+        await child.ShutdownAsync();
+        Assert.Equal(payload, Assert.Single(media).Payload);
+        Assert.Empty(child.Errors);
+    }
+
     [Fact]
     public async Task NodeMediaSummary_CountsSettledSendsOncePerWindow()
     {
@@ -183,6 +217,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             var records = summaries.ToArray();
             Assert.Equal(window, records.Length);
             var w = records[^1];
+            AssertMediaSendStartDelay(w, window == 1 ? 0 : -1); // Only the first window dispatches head and follower.
             Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
                 (w.GetProperty("queue_enqueue_to_queue_dequeue_avg_ms").GetInt32(), w.GetProperty("queue_enqueue_to_queue_dequeue_median_ms").GetInt32(),
                  w.GetProperty("queue_enqueue_to_queue_dequeue_p95_ms").GetInt32(), w.GetProperty("queue_enqueue_to_queue_dequeue_max_ms").GetInt32()));

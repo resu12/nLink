@@ -47,6 +47,98 @@ func checkMediaSendDuration(t *testing.T, w record, avgMedian, p95Max int) {
 	}
 }
 
+func checkMediaSendStartDelay(t *testing.T, w record, expected int64) {
+	t.Helper()
+	for _, stat := range []string{"avg", "median", "p95", "max"} {
+		if got := w["queue_dequeue_to_media_send_started_"+stat+"_ms"]; got != float64(expected) {
+			t.Errorf("media send start delay %s: got %v, want %d ms", stat, got, expected)
+		}
+	}
+}
+
+func TestMediaSummaryDequeueToSDKStart(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{{"immediate", 0}, {"afterDequeue", 50 * time.Millisecond}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lane := &recordingLane{}
+				var out, diag bytes.Buffer
+				paused, resume := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				b := newBridge(writeFunc(func(p []byte) (int, error) {
+					var r record
+					if err := json.Unmarshal(p, &r); err != nil {
+						return 0, err
+					}
+					if r["event"] == "bridge_media_send_summary" {
+						return out.Write(p)
+					}
+					if tc.delay != 0 && r["event"] == "screen_share_queue_state" && r["queueDepth"] == float64(0) && r["inFlight"] == true {
+						// The head has left the real queue. Block its state write before the worker enters the SDK.
+						close(paused)
+						<-resume
+					}
+					return len(p), nil
+				}), bufferSink{&diag}, func(id string) Lane {
+					if id == "peer-media" {
+						return lane
+					}
+					return &recordingLane{}
+				})
+				requireOK(t, b.connect(command{Identifier: "peer"}))
+				defer b.closeSession()
+				stop := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
+				defer stop()
+				defer release()
+				payload := []byte{7, 11}
+				done := make(chan error, 1)
+				go func() { done <- b.enqueueMedia(b.current, "loopback.fixture", payload) }()
+				synctest.Wait()
+				if tc.delay != 0 {
+					select {
+					case <-paused:
+					default:
+						t.Fatal("did not reach the post-dequeue gate")
+					}
+					time.Sleep(tc.delay)
+					synctest.Wait()
+					if len(lane.sent) != 0 {
+						t.Fatal("SDK entered while the dequeue state write was held")
+					}
+					release()
+				}
+				requireOK(t, <-done)
+				synctest.Wait()
+				check := func(after time.Duration, start, other int64, sent int) {
+					t.Helper()
+					time.Sleep(after)
+					synctest.Wait()
+					var w record
+					requireOK(t, json.Unmarshal(out.Bytes(), &w))
+					out.Reset()
+					checkMediaSendStartDelay(t, w, start)
+					checkMediaSendDuration(t, w, int(other), int(other))
+					for _, stat := range []string{"avg", "median", "p95", "max"} {
+						if got := w["queue_enqueue_to_queue_dequeue_"+stat+"_ms"]; got != float64(other) {
+							t.Fatalf("queue wait %s: got %v, want %d", stat, got, other)
+						}
+					}
+					if w["frames_sent"] != float64(sent) || w["send_failures"] != float64(0) || w["queue_drops"] != float64(0) || w["sample_window_ms"] != float64(2000) {
+						t.Fatalf("unexpected media window: %v", w)
+					}
+				}
+				check(2*time.Second-tc.delay, tc.delay.Milliseconds(), 0, 1)
+				check(2*time.Second, -1, -1, 0)
+				if !slices.Equal(lane.destinations, []string{"loopback.fixture"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], payload) || diag.Len() != 0 {
+					t.Fatalf("SDK calls %v, payloads %v, diagnostics %q", lane.destinations, lane.sent, &diag)
+				}
+			})
+		})
+	}
+}
+
 func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reader, input := io.Pipe()
@@ -220,6 +312,11 @@ func testMediaQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
 			requireOK(t, json.Unmarshal(out.Bytes(), &w))
 			out.Reset()
 			checkMediaSendDuration(t, w, durationAvgMedian, durationP95Max)
+			if avgMedian < 0 { // No new dispatch, even if the previous SDK wait settled or queued frames were dropped.
+				checkMediaSendStartDelay(t, w, -1)
+			} else {
+				checkMediaSendStartDelay(t, w, 0)
+			}
 			if w["queue_enqueue_to_queue_dequeue_avg_ms"] != float64(avgMedian) || w["queue_enqueue_to_queue_dequeue_median_ms"] != float64(avgMedian) ||
 				w["queue_enqueue_to_queue_dequeue_p95_ms"] != float64(p95Max) || w["queue_enqueue_to_queue_dequeue_max_ms"] != float64(p95Max) ||
 				w["sample_window_ms"] != float64(2000) || w["frames_sent"] != float64(sent) || w["send_failures"] != float64(0) || w["queue_drops"] != float64(drops) {
