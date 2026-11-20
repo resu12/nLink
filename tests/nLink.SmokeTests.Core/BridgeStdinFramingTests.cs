@@ -367,6 +367,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
         Assert.Equal(1, Total("send_mode_fallback_frames"));
         Assert.Equal(0, Total("frames_sent"));
+        Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
+        Assert.Equal(0, Total("payload_bytes_sent"));
         Assert.Equal(0, Total("send_mode_fanout_frames"));
         Assert.Equal(0, Total("send_failures"));
         Assert.Equal(0, child.CountEvent("bulk_transient_not_ready"));
@@ -393,11 +395,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(notReadyOnce ? 1 : 0, Total("send_mode_fanout_frames"));
         Assert.Equal(notReadyOnce ? 1 : 0, Total("frames_sent"));
         Assert.Equal(notReadyOnce ? 0 : 1, Total("send_failures"));
-        if (implementation == "node") // Cumulative byte totals are Node-specific telemetry.
-        {
-            Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
-            Assert.Equal(notReadyOnce ? payload.Length : 0, Total("payload_bytes_sent"));
-        }
+        Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
+        Assert.Equal(notReadyOnce ? payload.Length : 0, Total("payload_bytes_sent"));
 
         var terminal = child.Errors.Where(line => line.Contains("Bulk queue send failed:", StringComparison.Ordinal));
         Assert.Equal(notReadyOnce ? 1 : 0, child.CountEvent("bulk_transient_not_ready"));
@@ -1286,11 +1285,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(3, SummaryTotal("frames_enqueued"));
         Assert.Equal(2, SummaryTotal("frames_sent"));
         Assert.Equal(1, SummaryTotal("send_failures"));
-        if (implementation == "node") // Payload-byte telemetry is not yet implemented by the Go fixture.
-        {
-            Assert.Equal(held.Length + exhausted.Length + follower.Length, SummaryTotal("payload_bytes_enqueued"));
-            Assert.Equal(held.Length + follower.Length, SummaryTotal("payload_bytes_sent"));
-        }
+        Assert.Equal(held.Length + exhausted.Length + follower.Length, SummaryTotal("payload_bytes_enqueued"));
+        Assert.Equal(held.Length + follower.Length, SummaryTotal("payload_bytes_sent"));
     }
 
     [Fact]

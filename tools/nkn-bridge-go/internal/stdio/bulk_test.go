@@ -280,6 +280,7 @@ func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 					}
 					requireOK(t, err)
 					if r["event"] == "bridge_bulk_send_summary" && (r["frames_enqueued"] != float64(3) ||
+						r["payload_bytes_enqueued"] != float64(3) || r["payload_bytes_sent"] != float64(1) ||
 						r["frames_sent"] != float64(1) || r["send_mode_fanout_frames"] != float64(1) ||
 						r["send_failures"] != float64(0) || r["send_mode"] != "fanout" || r["configured_concurrency"] != float64(1)) {
 						t.Fatalf("wrong retirement counts or policy: %v", r)
@@ -329,6 +330,7 @@ func TestBulkReconnectCountsSuccessSettledAcrossRetirement(t *testing.T) {
 			if r["event"] == "bridge_bulk_send_summary" {
 				summaries++
 				if r["frames_enqueued"] != float64(3) || r["frames_sent"] != float64(1) ||
+					r["payload_bytes_enqueued"] != float64(3) || r["payload_bytes_sent"] != float64(1) ||
 					r["send_mode_fanout_frames"] != float64(1) || r["send_failures"] != float64(0) {
 					t.Fatalf("wrong counts for released, held and waiting frames: %v", r)
 				}

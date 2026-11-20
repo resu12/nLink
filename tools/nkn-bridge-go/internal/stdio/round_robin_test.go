@@ -80,7 +80,7 @@ func TestRoundRobinFourHeldSlotsAndPolicyCursorReset(t *testing.T) {
 		lane.release <- struct{}{}
 		synctest.Wait()
 		if !slices.Equal(lane.selected, append(want, "")) || !slices.Equal(lane.ids, ids) || q.inFlight != 4 ||
-			len(q.waiting) != 0 || q.counts != (bulkSendCounts{enqueued: 5, roundRobin: 1}) {
+			len(q.waiting) != 0 || q.counts != (bulkSendCounts{enqueued: 5, roundRobin: 1, payloadBytesEnqueued: 5, payloadBytesSent: 1}) {
 			t.Fatalf("after refill: selected=%q SDK ids=%q inFlight=%d queued=%d counts=%+v", lane.selected, lane.ids, q.inFlight, len(q.waiting), q.counts)
 		}
 	})
@@ -156,12 +156,12 @@ func TestRoundRobinRejectedChoicesAndPendingFanoutKeepOneSlot(t *testing.T) {
 		close(l.reject)
 		checkCalls("first:a", "first:b", "first:fanout")
 		q := b.current.bulk
-		if q.inFlight != 4 || len(q.waiting) != 1 || q.counts != (bulkSendCounts{enqueued: 5, fallback: 1}) {
+		if q.inFlight != 4 || len(q.waiting) != 1 || q.counts != (bulkSendCounts{enqueued: 5, fallback: 1, payloadBytesEnqueued: 10}) {
 			t.Fatalf("pending fanout: inFlight=%d queued=%d counts=%+v", q.inFlight, len(q.waiting), q.counts)
 		}
 		close(l.resolve)
 		checkCalls("fifth:a") // Neither the rejected choices nor fanout advanced the cursor.
-		if q.inFlight != 4 || len(q.waiting) != 0 || q.counts != (bulkSendCounts{enqueued: 5, fallback: 1, fanout: 1}) {
+		if q.inFlight != 4 || len(q.waiting) != 0 || q.counts != (bulkSendCounts{enqueued: 5, fallback: 1, fanout: 1, payloadBytesEnqueued: 10, payloadBytesSent: 2}) {
 			t.Fatalf("after fanout: inFlight=%d queued=%d counts=%+v", q.inFlight, len(q.waiting), q.counts)
 		}
 		requireOK(t, b.closeSession()) // Four pending SDK rejections must not enter another subclient or fanout.

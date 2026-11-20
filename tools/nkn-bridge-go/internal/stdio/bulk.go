@@ -58,7 +58,10 @@ func (r *bulkRotation) nextIDs() []string {
 	return slices.Concat(ids[i:], ids[:i])
 }
 
-type bulkSendCounts struct{ enqueued, roundRobin, fanout, fallback, failures int }
+type bulkSendCounts struct {
+	enqueued, roundRobin, fanout, fallback, failures int
+	payloadBytesEnqueued, payloadBytesSent           int64
+}
 
 // Unlike media, bulk congestion is not an eviction policy.
 type bulkQueue struct {
@@ -116,6 +119,7 @@ func (q *bulkQueue) takeSendSummary() record {
 	}
 	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
 		"configured_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
+		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"frames_sent": w.roundRobin + w.fanout, "send_mode_round_robin_frames": w.roundRobin,
 		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
 }
@@ -180,6 +184,7 @@ func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 	q.waiting = append(q.waiting, bulkItem{queuedSend: queuedSend{dst, payload, time.Now()}})
 	q.bytes += len(payload)
 	q.counts.enqueued++
+	q.counts.payloadBytesEnqueued += int64(len(payload))
 	err := b.emitLocked(q.snapshot(0))
 	if err == nil {
 		err = b.fillBulkSlotsLocked(s)
@@ -343,6 +348,7 @@ func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
 	}
 	if sendErr == nil {
 		// Reconnect joins this worker before flushing its queue's final counts.
+		q.counts.payloadBytesSent += int64(len(item.payload))
 		if start.rotation == nil || start.fellBack {
 			q.counts.fanout++
 		} else {
