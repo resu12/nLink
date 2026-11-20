@@ -281,11 +281,11 @@ func TestBulkInterEnqueueGapsAreLocalToEachWindow(t *testing.T) {
 	})
 }
 
-func TestBulkDequeueToSendStart(t *testing.T) {
+func TestBulkFrameIngressAndDequeueToSendStart(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		delay time.Duration
-	}{{"immediate", 0}, {"gated", 50 * time.Millisecond}} {
+		name                     string
+		ingressDelay, startDelay time.Duration
+	}{{"immediate", 0, 0}, {"publicationLock", 50 * time.Millisecond, 0}, {"dequeueWrite", 0, 50 * time.Millisecond}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var windows bytes.Buffer
@@ -300,7 +300,7 @@ func TestBulkDequeueToSendStart(t *testing.T) {
 						bytes.Contains(p, []byte(`"inFlight":1`)) && bytes.Contains(p, []byte(`"queueDepth":0`)) {
 						reservations++
 						entriesAtDequeue = len(lane.sent)
-						time.Sleep(tc.delay)
+						time.Sleep(tc.startDelay)
 					}
 					return len(p), nil
 				}), bufferSink{io.Discard}, func(id string) Lane {
@@ -313,12 +313,40 @@ func TestBulkDequeueToSendStart(t *testing.T) {
 				requireOK(t, b.connect(command{Cmd: "connect", Identifier: "start-delay"}))
 				requireOK(t, b.enableBulkQueue(b.current, command{}, 1, nil))
 				synctest.Wait() // Anchor the sampler before the gate advances virtual time.
-				requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("loopback.fixture", []byte{7})))))
+				r, w := io.Pipe()
+				defer w.Close()
+				done := make(chan error, 1)
+				go func() {
+					defer r.Close()
+					done <- b.readSend(bufio.NewReader(r))
+				}()
+				frame := sendFrameTo("loopback.fixture", []byte{7})
+				_, err := w.Write(frame[:len(frame)-1])
+				requireOK(t, err)
+				synctest.Wait()
+				const assemblyDelay = 25 * time.Millisecond
+				time.Sleep(assemblyDelay) // Before validation: never part of a timing sample.
+				if tc.ingressDelay > 0 {
+					b.lockPublication()
+				}
+				_, err = w.Write(frame[len(frame)-1:])
+				synctest.Wait()
+				if tc.ingressDelay > 0 {
+					// The last byte was consumed and readSend is waiting to enqueue.
+					premature := b.current.bulk.counts.enqueued != 0 || len(lane.sent) != 0
+					time.Sleep(tc.ingressDelay)
+					b.unlockPublication()
+					if premature {
+						t.Fatal("bulk enqueue or send bypassed the held publication lock")
+					}
+				}
+				requireOK(t, err)
+				requireOK(t, <-done)
 				synctest.Wait()
 				if reservations != 1 || entriesAtDequeue != 0 || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], []byte{7}) {
 					t.Fatalf("expected one dequeue before one SDK entry: reservations=%d, prior entries=%d, sent=%x", reservations, entriesAtDequeue, lane.sent)
 				}
-				check := func(frames, waitAndSend, startDelay float64) {
+				check := func(frames, ingressDelay, waitAndSend, startDelay float64) {
 					t.Helper()
 					synctest.Wait()
 					var w record
@@ -328,17 +356,18 @@ func TestBulkDequeueToSendStart(t *testing.T) {
 						t.Fatalf("unexpected frame counts: %v", w)
 					}
 					for _, suffix := range []string{"avg_ms", "median_ms", "p95_ms", "max_ms"} {
-						if w["queue_enqueue_to_queue_dequeue_"+suffix] != waitAndSend ||
+						if w["binary_send_frame_observed_to_queue_enqueue_"+suffix] != ingressDelay ||
+							w["queue_enqueue_to_queue_dequeue_"+suffix] != waitAndSend ||
 							w["queue_dequeue_to_bulk_send_started_"+suffix] != startDelay ||
 							w["bulk_send_started_to_bulk_send_resolved_"+suffix] != waitAndSend {
 							t.Fatalf("unexpected %s timing: %v", suffix, w)
 						}
 					}
 				}
-				time.Sleep(bulkSampleWindow - tc.delay)
-				check(1, 0, float64(tc.delay.Milliseconds()))
+				time.Sleep(bulkSampleWindow - assemblyDelay - tc.ingressDelay - tc.startDelay)
+				check(1, float64(tc.ingressDelay.Milliseconds()), 0, float64(tc.startDelay.Milliseconds()))
 				time.Sleep(bulkSampleWindow)
-				check(0, -1, -1)
+				check(0, -1, -1, -1)
 			})
 		})
 	}
@@ -646,6 +675,9 @@ func TestBulkOverlappingSuccessAdmitsRetryBeforeFollowerAndOldTimerDoesNotResend
 		}
 		finish("retry", nil)
 		finish("follower", nil)
+		if len(s.bulk.frameToEnqueueMs) != 3 {
+			t.Fatalf("three frames should produce three ingress samples despite the retry: %v", s.bulk.frameToEnqueueMs)
+		}
 		if !slices.Equal(s.bulk.sendDurationMs, []int64{0, 0, 100, 100}) {
 			t.Fatalf("expected a separate duration for the rejected attempt and its retry: %v", s.bulk.sendDurationMs)
 		}

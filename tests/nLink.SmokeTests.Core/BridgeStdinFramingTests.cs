@@ -911,7 +911,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
-    public async Task NodeBulkSummary_DequeueToSendStartIsZeroForImmediateSend()
+    public async Task NodeBulkSummary_ImmediateFrameHasZeroIngressAndSendTimings()
     {
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
@@ -928,6 +928,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(frames, w.GetProperty("frames_sent").GetInt32());
             foreach (var suffix in new[] { "avg_ms", "median_ms", "p95_ms", "max_ms" })
             {
+                Assert.Equal(ms, w.GetProperty("binary_send_frame_observed_to_queue_enqueue_" + suffix).GetInt32());
                 Assert.Equal(ms, w.GetProperty("queue_enqueue_to_queue_dequeue_" + suffix).GetInt32());
                 Assert.Equal(ms, w.GetProperty("queue_dequeue_to_bulk_send_started_" + suffix).GetInt32());
                 Assert.Equal(ms, w.GetProperty("bulk_send_started_to_bulk_send_resolved_" + suffix).GetInt32());

@@ -100,6 +100,7 @@ type bulkQueue struct {
 	drainWakes       int // Diagnostic only; does not trigger a retirement flush.
 	lastEnqueueMs    int64
 	enqueueGapsMs    []int64
+	frameToEnqueueMs []int64
 	queueWaitMs      []int64
 	sendStartDelayMs []int64
 	sendDurationMs   []int64
@@ -181,6 +182,8 @@ func (q *bulkQueue) takeSendSummary() record {
 		gapMax = q.enqueueGapsMs[n-1]
 	}
 	q.enqueueGapsMs = nil
+	ingressAvg, ingressMedian, ingressP95, ingressMax := bulkDurationStats(q.frameToEnqueueMs)
+	q.frameToEnqueueMs = nil
 	waitAvg, waitMedian, waitP95, waitMax := bulkDurationStats(q.queueWaitMs)
 	q.queueWaitMs = nil
 	startAvg, startMedian, startP95, startMax := bulkDurationStats(q.sendStartDelayMs)
@@ -200,6 +203,8 @@ func (q *bulkQueue) takeSendSummary() record {
 		"worker_utilization_percent": utilization, "worker_idle_slot_samples": o.idleSlotSamples, "worker_saturation_percent": saturation,
 		"drain_wake_count":         drainWakes,
 		"inter_enqueue_gap_p95_ms": gapP95, "inter_enqueue_gap_max_ms": gapMax,
+		"binary_send_frame_observed_to_queue_enqueue_avg_ms": ingressAvg, "binary_send_frame_observed_to_queue_enqueue_median_ms": ingressMedian,
+		"binary_send_frame_observed_to_queue_enqueue_p95_ms": ingressP95, "binary_send_frame_observed_to_queue_enqueue_max_ms": ingressMax,
 		"queue_enqueue_to_queue_dequeue_avg_ms": waitAvg, "queue_enqueue_to_queue_dequeue_median_ms": waitMedian,
 		"queue_enqueue_to_queue_dequeue_p95_ms": waitP95, "queue_enqueue_to_queue_dequeue_max_ms": waitMax,
 		"queue_dequeue_to_bulk_send_started_avg_ms": startAvg, "queue_dequeue_to_bulk_send_started_median_ms": startMedian,
@@ -277,12 +282,14 @@ func (q *bulkQueue) beginSend(dequeuedMs int64) bulkItem {
 }
 
 func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
+	observedMs := time.Now().UnixMilli() // readSend has already read and validated the complete frame.
 	b.lockPublication()
 	q := b.ensureBulkQueueLocked(s)
 	now := time.Now()
 	q.waiting = append(q.waiting, bulkItem{queuedSend: queuedSend{dst, payload, now}})
 	q.bytes += len(payload)
 	nowMs := now.UnixMilli()
+	q.frameToEnqueueMs = append(q.frameToEnqueueMs, max(0, nowMs-observedMs))
 	if q.counts.enqueued > 0 { // Never pair enqueues across summary windows.
 		q.enqueueGapsMs = append(q.enqueueGapsMs, max(0, nowMs-q.lastEnqueueMs))
 	}
