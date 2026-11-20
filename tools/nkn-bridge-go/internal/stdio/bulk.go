@@ -1,6 +1,7 @@
 package stdio
 
 import (
+	"crypto/rand"
 	"errors"
 	"io"
 	"math"
@@ -45,7 +46,7 @@ type bulkSelection struct {
 type bulkSubclientSender interface {
 	DirectSender // Ordinary send on the same bulk lane after all selected sends reject.
 	ReadyClientIDs() []string
-	BeginSendWithClient(id, destination string, payload []byte, noReply bool) (func() error, error)
+	BeginSendWithClient(id, destination string, payload []byte, noReply bool, messageID []byte) (func() error, error)
 }
 
 func (r *bulkSelection) nextIDs() []string {
@@ -69,8 +70,8 @@ func (r *bulkSelection) nextIDs() []string {
 }
 
 type bulkSendCounts struct {
-	enqueued, single, roundRobin, fanout, fallback, failures int
-	payloadBytesEnqueued, payloadBytesSent                   int64
+	enqueued, single, roundRobin, redundant2, fanout, fallback, failures int
+	payloadBytesEnqueued, payloadBytesSent                               int64
 }
 
 // Unlike media, bulk congestion is not an eviction policy.
@@ -133,7 +134,8 @@ func (q *bulkQueue) takeSendSummary() record {
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
 		"payload_bytes_per_second":          payloadRate(w.payloadBytesSent), "sample_window_ms": bulkSampleWindow.Milliseconds(),
-		"frames_sent": w.single + w.roundRobin + w.fanout, "send_mode_single_frames": w.single, "send_mode_round_robin_frames": w.roundRobin,
+		"frames_sent": w.single + w.roundRobin + w.redundant2 + w.fanout, "send_mode_single_frames": w.single,
+		"send_mode_round_robin_frames": w.roundRobin, "send_mode_redundant2_frames": w.redundant2,
 		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
 }
 
@@ -276,8 +278,8 @@ func (b *bridge) startBulkInOrder(s *session) {
 func (b *bridge) beginSelectedBulkSend(s *session, start *bulkStart) (func() error, error) {
 	r := start.selection
 	ids := r.nextIDs()
-	send := func(id string) (func() error, error) {
-		return r.sender.BeginSendWithClient(id, start.item.destination, start.item.payload, true)
+	send := func(id string, messageID []byte) (func() error, error) {
+		return r.sender.BeginSendWithClient(id, start.item.destination, start.item.payload, true, messageID)
 	}
 	fallback := func() (func() error, error) {
 		b.lockPublication()
@@ -296,7 +298,39 @@ func (b *bridge) beginSelectedBulkSend(s *session, start *bulkStart) (func() err
 	if len(ids) == 0 {
 		return fallback()
 	}
-	wait, err := send(ids[0])
+	if r.mode == "redundant2" {
+		// Admit both SDK calls before waiting. They share a message ID and one queue slot.
+		var messageID [16]byte
+		rand.Read(messageID[:])
+		var pending []func() error
+		accepted := false
+		for _, id := range ids[:min(2, len(ids))] {
+			wait, err := send(id, messageID[:])
+			if err == nil {
+				if wait == nil {
+					accepted = true
+				} else {
+					pending = append(pending, wait)
+				}
+			}
+		}
+		settle := func() (func() error, error) {
+			for _, wait := range pending {
+				if wait() == nil {
+					accepted = true
+				}
+			}
+			if accepted {
+				return nil, nil
+			}
+			return fallback()
+		}
+		if len(pending) == 0 {
+			return settle()
+		}
+		return func() error { return awaitSend(settle()) }, nil
+	}
+	wait, err := send(ids[0], nil)
 	if wait == nil && err == nil {
 		return nil, nil
 	}
@@ -312,7 +346,7 @@ func (b *bridge) beginSelectedBulkSend(s *session, start *bulkStart) (func() err
 				return b.out.failure()
 			default:
 			}
-			if awaitSend(send(id)) == nil {
+			if awaitSend(send(id, nil)) == nil {
 				return nil
 			}
 		}
@@ -367,6 +401,8 @@ func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
 			q.counts.fanout++
 		} else if start.selection.mode == "single" {
 			q.counts.single++
+		} else if start.selection.mode == "redundant2" {
+			q.counts.redundant2++
 		} else {
 			q.counts.roundRobin++
 		}

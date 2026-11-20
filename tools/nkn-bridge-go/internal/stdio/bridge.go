@@ -486,15 +486,15 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		}
 		fanout := mode == "fanout" && (concurrency == 1 || concurrency == 2)
 		roundRobin := mode == "round_robin" && concurrency == roundRobinSlots
-		single := mode == "single" && concurrency >= 1 && concurrency <= maxBulkSlots
-		if !fanout && !roundRobin && !single {
+		selected := (mode == "single" || mode == "redundant2") && concurrency >= 1 && concurrency <= maxBulkSlots
+		if !fanout && !roundRobin && !selected {
 			return false, reject("Unsupported Go fixture bulk send policy.")
 		}
 		if b.current == nil {
 			return false, reject("Not connected.")
 		}
 		var selection *bulkSelection
-		if roundRobin || single {
+		if roundRobin || selected {
 			sender, ok := b.current.lanes[2].(bulkSubclientSender)
 			if !ok && roundRobin {
 				return false, reject("Bulk lane does not expose ready subclients.")

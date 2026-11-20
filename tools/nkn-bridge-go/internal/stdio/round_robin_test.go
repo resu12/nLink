@@ -46,7 +46,7 @@ func (l *heldSubclients) BeginDirectSend(dst string, p []byte, noReply bool) (fu
 	return l.BeginSend(dst, p)
 }
 
-func (l *heldSubclients) BeginSendWithClient(id, dst string, p []byte, noReply bool) (func() error, error) {
+func (l *heldSubclients) BeginSendWithClient(id, dst string, p []byte, noReply bool, messageID []byte) (func() error, error) {
 	l.selected = append(l.selected, id)
 	return func() error { <-l.release; return nil }, nil
 }
@@ -88,6 +88,50 @@ func TestRoundRobinFourHeldSlotsAndPolicyCursorReset(t *testing.T) {
 	})
 }
 
+func TestRedundant2WaitsForBothResultsAndUsesOneSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lane := &heldSubclients{ids: []string{"c", "a", "b"}, release: make(chan struct{}, 1)}
+		lane.onClose = func() { close(lane.release) }
+		b := newBridge(io.Discard, bufferSink{io.Discard}, func(id string) Lane {
+			if id == "pair-bulk" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "pair"}))
+		defer b.closeSession()
+		_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"redundant2","concurrency":1}`))
+		requireOK(t, err)
+		requireOK(t, b.enqueueBulk(b.current, "pair", []byte{1, 2}))
+		requireOK(t, b.enqueueBulk(b.current, "follower", []byte{3}))
+		q := b.current.bulk
+		checkHeld := func() {
+			t.Helper()
+			synctest.Wait()
+			if !slices.Equal(lane.selected, []string{"a", "b"}) || q.inFlight != 1 || len(q.waiting) != 1 ||
+				q.counts != (bulkSendCounts{enqueued: 2, payloadBytesEnqueued: 3}) {
+				t.Fatalf("pair did not retain its slot: selected=%q inFlight=%d queued=%d counts=%+v", lane.selected, q.inFlight, len(q.waiting), q.counts)
+			}
+		}
+		checkHeld() // Both entered before either result was available.
+		lane.release <- struct{}{}
+		checkHeld() // The first success alone cannot complete the frame.
+		lane.ids = []string{"only"}
+		lane.release <- struct{}{}
+		synctest.Wait()
+		if !slices.Equal(lane.selected, []string{"a", "b", "only"}) || q.counts.redundant2 != 1 || q.counts.payloadBytesSent != 2 {
+			t.Fatalf("wrong refill after pair settled: selected=%q counts=%+v", lane.selected, q.counts)
+		}
+		lane.release <- struct{}{}
+		synctest.Wait()
+		if q.inFlight != 0 || len(q.waiting) != 0 || q.counts != (bulkSendCounts{
+			enqueued: 2, redundant2: 2, payloadBytesEnqueued: 3, payloadBytesSent: 3,
+		}) {
+			t.Fatalf("wrong final frame totals: %+v", q.counts)
+		}
+	})
+}
+
 type gatedRejectionLane struct {
 	recordingLane
 	calls                    chan string
@@ -96,7 +140,7 @@ type gatedRejectionLane struct {
 
 func (l *gatedRejectionLane) ReadyClientIDs() []string { return []string{"b", "", "a"} }
 
-func (l *gatedRejectionLane) BeginSendWithClient(id, dst string, p []byte, noReply bool) (func() error, error) {
+func (l *gatedRejectionLane) BeginSendWithClient(id, dst string, p []byte, noReply bool, messageID []byte) (func() error, error) {
 	l.calls <- dst + ":" + id
 	if dst == "first" && id != "" {
 		return nil, ErrBulkNotReady // Inline rejection of the remaining subclients.

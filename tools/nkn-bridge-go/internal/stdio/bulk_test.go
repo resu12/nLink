@@ -820,7 +820,7 @@ func TestSingleSlotBulkAgeAndRetirement(t *testing.T) {
 			t.Fatalf("unexpected first fanout sample: %v", window)
 		}
 
-		for _, unsupported := range []string{`{"cmd":"setBulkSendPolicy","mode":"redundant2","concurrency":1}`,
+		for _, unsupported := range []string{`{"cmd":"setBulkSendPolicy","mode":"redundant2","concurrency":9}`,
 			`{"cmd":"setBulkSendPolicy","mode":"fanout","concurrency":4}`} {
 			_, err := b.dispatch([]byte(unsupported))
 			requireOK(t, err)

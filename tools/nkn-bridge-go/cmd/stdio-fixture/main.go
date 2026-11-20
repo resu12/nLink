@@ -97,13 +97,17 @@ func rejectAllSubclients(dst string) bool {
 	return dst == "rr-reject-all.fixture" || dst == "rr-fanout-refused.fixture" || dst == "rr-fanout-not-ready-once.fixture"
 }
 
-func (l *roundRobinLane) BeginSendWithClient(id, dst string, data []byte, noReply bool) (func() error, error) {
+func (l *roundRobinLane) BeginSendWithClient(id, dst string, data []byte, noReply bool, messageID []byte) (func() error, error) {
 	select {
 	case <-l.stopped:
 		return nil, errors.New("fixture lane closed")
 	default:
 	}
-	args, err := json.Marshal([]any{id, dst, data != nil, data, map[string]bool{"noReply": noReply}})
+	options := map[string]any{"noReply": noReply}
+	if messageID != nil {
+		options["messageId"] = messageID
+	}
+	args, err := json.Marshal([]any{id, dst, data != nil, data, options})
 	if err != nil {
 		return nil, err
 	}

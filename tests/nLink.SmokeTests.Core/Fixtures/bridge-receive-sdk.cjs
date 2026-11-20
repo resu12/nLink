@@ -36,9 +36,13 @@ exports.MultiClient = class extends EventEmitter {
       // Advertise readiness and record SDK arguments; the bridge chooses the ID.
       this.readyClientIDs = () => ['sub-2', '', 'sub-10'];
       this.sendWithClient = async (id, dst, data, ...options) => {
+        // Record the SDK's opaque message ID as bytes, independent of Buffer's JSON shape.
+        const recorded = options.map(o => o?.messageId === undefined ? o : {
+          ...o, messageId: Buffer.isBuffer(o.messageId) ? o.messageId.toString('base64') : null
+        });
         await this.receive({
           src: 'bulk-subclient-call.fixture',
-          data: Buffer.from(JSON.stringify([id, dst, Buffer.isBuffer(data), data.toString('base64'), ...options]))
+          data: Buffer.from(JSON.stringify([id, dst, Buffer.isBuffer(data), data.toString('base64'), ...recorded]))
         });
         if (rejectAllSubclients.has(dst) || (dst === 'rr-reject-original.fixture' && id === ''))
           throw new Error('Fixture subclient refused.');
