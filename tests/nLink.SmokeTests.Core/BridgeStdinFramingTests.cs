@@ -358,13 +358,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(payload.Length, held.GetProperty("inFlightBytes").GetInt32());
         Assert.Equal(0, held.GetProperty("queueDepth").GetInt32());
         Assert.Equal(0, held.GetProperty("queuedBytes").GetInt32());
-        if (implementation == "node") // Go emits these gauges in queue-state records only.
-        {
-            var pending = summaries.First(s => s.GetProperty("send_mode_fallback_frames").GetInt32() > 0);
-            Assert.Equal(1, pending.GetProperty("in_flight").GetInt32());
-            Assert.Equal(payload.Length, pending.GetProperty("in_flight_bytes").GetInt32());
-            Assert.Equal(0, pending.GetProperty("queue_depth").GetInt32());
-        }
+        var pending = summaries.First(s => s.GetProperty("send_mode_fallback_frames").GetInt32() > 0);
+        AssertBulkSummaryQueue(pending, 0, 0, 1, payload.Length);
         Assert.Equal(1, Total("send_mode_fallback_frames"));
         Assert.Equal(0, Total("frames_sent"));
         Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
@@ -538,6 +533,14 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         var queue = WithTextField(child.Output, "event", "bulk_queue_state").Last();
         foreach (var field in new[] { "queueDepth", "queuedBytes", "inFlight", "inFlightBytes" })
             Assert.Equal(0, queue.GetProperty(field).GetInt32());
+    }
+
+    private static void AssertBulkSummaryQueue(JsonElement summary, int depth, int bytes, int active, int activeBytes)
+    {
+        Assert.Equal(depth, summary.GetProperty("queue_depth").GetInt32());
+        Assert.Equal(bytes, summary.GetProperty("queued_bytes").GetInt32());
+        Assert.Equal(active, summary.GetProperty("in_flight").GetInt32());
+        Assert.Equal(activeBytes, summary.GetProperty("in_flight_bytes").GetInt32());
     }
 
     private static void AssertBulkSdkCall(BridgeBinaryFrame frame, string? subclient, string dst, byte[] payload)
@@ -1240,8 +1243,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             return s.GetProperty("queueDepth").GetInt32() == depth && s.GetProperty("queuedBytes").GetInt32() == bytes &&
                 s.GetProperty("inFlight").GetInt32() == active && s.GetProperty("inFlightBytes").GetInt32() == activeBytes;
         }
-        int SummaryTotal(string field) => WithTextField(child.Output, "event", "bridge_bulk_send_summary")
-            .Sum(s => s.GetProperty(field).GetInt32());
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int SummaryTotal(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
 
         await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"setBulkSendPolicy\",\"id\":\"one-slot\",\"mode\":\"fanout\",\"concurrency\":1}\n"));
         await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "one-slot").Any());
@@ -1249,11 +1252,14 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await Send("transient-always.fixture", exhausted);
         await Send("transient-once.fixture", follower);
         await child.WaitAsync(() => LatestQueue(2, exhausted.Length + follower.Length, 1, held.Length));
+        await child.WaitAsync(() => SummaryTotal("frames_enqueued") == 3);
+        AssertBulkSummaryQueue(summaries.Last(), 2, exhausted.Length + follower.Length, 1, held.Length);
         await Send("release-bulk.fixture", [1], NknBridgeChannel.Control);
         // Real child timers: the scheduled delays for these two items total 23.2 s.
         await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "transient-once.fixture") &&
             LatestQueue(0, 0, 0, 0), TimeSpan.FromSeconds(45));
         await child.WaitAsync(() => SummaryTotal("frames_sent") >= 2);
+        AssertBulkSummaryQueue(summaries.Last(), 0, 0, 0, 0);
         await child.ShutdownAsync();
 
         using var evidence = child.Transcript.Where(e => e.Frame is not null ||

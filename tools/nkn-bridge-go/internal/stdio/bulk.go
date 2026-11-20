@@ -122,6 +122,8 @@ func (q *bulkQueue) takeSendSummary() record {
 	// Like Node, normalize by the nominal interval even for a retirement flush.
 	payloadRate := func(n int64) int64 { return int64(math.Round(float64(n) / bulkSampleWindow.Seconds())) }
 	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
+		"queue_depth": len(q.waiting), "queued_bytes": q.bytes,
+		"in_flight": q.inFlight, "in_flight_bytes": q.inFlightBytes,
 		"configured_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),

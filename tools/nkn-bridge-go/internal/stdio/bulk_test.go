@@ -272,6 +272,12 @@ func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 				if n := bytes.Count(events.Bytes(), marker); n != 1 {
 					t.Fatalf("expected one old-session summary, got %d", n)
 				}
+				// The periodic sample sees the held and waiting one-byte frames;
+				// a retirement flush sees both slots cleared after the workers join.
+				wantGauge := float64(0)
+				if tc.sampled {
+					wantGauge = 1
+				}
 				for dec := json.NewDecoder(&events); ; {
 					var r record
 					err := dec.Decode(&r)
@@ -283,6 +289,8 @@ func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 						r["payload_bytes_enqueued"] != float64(3) || r["payload_bytes_sent"] != float64(1) ||
 						r["sample_window_ms"] != float64(2000) || r["payload_bytes_enqueued_per_second"] != float64(2) ||
 						r["payload_bytes_per_second"] != float64(1) ||
+						r["queue_depth"] != wantGauge || r["queued_bytes"] != wantGauge ||
+						r["in_flight"] != wantGauge || r["in_flight_bytes"] != wantGauge ||
 						r["frames_sent"] != float64(1) || r["send_mode_fanout_frames"] != float64(1) ||
 						r["send_failures"] != float64(0) || r["send_mode"] != "fanout" || r["configured_concurrency"] != float64(1)) {
 						t.Fatalf("wrong retirement counts or policy: %v", r)
