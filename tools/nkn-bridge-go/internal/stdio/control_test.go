@@ -186,7 +186,8 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 			}
 			r := summaries[count-1]
 			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(frames) ||
-				r["payload_bytes_sent"] != float64(payloadBytes) || r["send_failures"] != float64(failures) {
+				r["payload_bytes_sent"] != float64(payloadBytes) || r["send_failures"] != float64(failures) ||
+				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) {
 				t.Fatalf("want frames/bytes/failures %d/%d/%d for 2000 ms, got %v", frames, payloadBytes, failures, r)
 			}
 		}
@@ -220,6 +221,72 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 		check(2, 0, 0, 0)
 		tick(time.Second)
 		check(3, 1, 1, 0)
+	})
+}
+
+func TestControlSummarySeparatesWaitingBytesFromInFlightSend(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "5000")
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(lane.stopped) })
+		lane.onClose = release
+		b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+			if id == "control" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		stop := b.startControlSummaryMonitor()
+		defer stop()
+		defer b.closeSession()
+		defer release()
+		requireOK(t, b.connect(command{Cmd: "connect", Identifier: "control"}))
+		out.Reset()
+		send := func(dst string, p []byte) {
+			frame := sendFrameTo(dst, p)
+			frame[3] = 0
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
+		}
+		checkTick := func(depth, queuedBytes, inFlight, sent int) {
+			t.Helper()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			var r record
+			requireOK(t, json.Unmarshal(out.Bytes(), &r))
+			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) ||
+				r["queue_depth"] != float64(depth) || r["queued_bytes"] != float64(queuedBytes) ||
+				r["in_flight"] != float64(inFlight) || r["frames_sent"] != float64(sent) ||
+				r["send_failures"] != float64(0) || r["queue_clears"] != float64(0) {
+				t.Fatalf("want queue %d/%d/%d and %d sent, got %v", depth, queuedBytes, inFlight, sent, r)
+			}
+			out.Reset()
+		}
+		names := []string{"hold", "first", "second"}
+		payloads := [][]byte{{1, 2, 3, 4}, {5, 6}, {7, 8, 9}}
+		send(names[0], payloads[0])
+		<-lane.entered
+		checkTick(0, 0, 1, 0)
+		send(names[1], payloads[1])
+		send(names[2], payloads[2])
+		checkTick(2, 5, 1, 0)
+		if !slices.Equal(lane.destinations, names[:1]) {
+			t.Fatalf("early SDK entries: %v", lane.destinations)
+		}
+		release() // At 4 s, before the 5 s deadline.
+		synctest.Wait()
+		var echoes bytes.Buffer
+		for i, name := range names {
+			requireOK(t, writeMessage(&echoes, 0, name, "", payloads[i], 0))
+		}
+		if !bytes.Equal(out.Bytes(), echoes.Bytes()) {
+			t.Fatal("wrong order, count or payload in control echoes")
+		}
+		out.Reset()
+		checkTick(0, 0, 0, 3)
+		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
+			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
+		}
 	})
 }
 
@@ -296,7 +363,8 @@ func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
 			t.Helper()
 			var r record
 			requireOK(t, json.Unmarshal(out.Bytes(), &r)) // Exactly one JSON record.
-			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) || r["queue_clears"] != float64(want) {
+			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) || r["queue_clears"] != float64(want) ||
+				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) {
 				t.Fatalf("want %d control clears in the two-second window, got %v", want, r)
 			}
 			out.Reset()
@@ -489,6 +557,9 @@ func TestControlReconnectDropsDequeuedFollowerBeforeSDKEntry(t *testing.T) {
 		if !old.control.active || len(old.control.waiting) != 0 || !slices.Equal(lanes[0].destinations, []string{"hold"}) {
 			t.Fatal("the queued frame did not reach the gap between dequeue and SDK entry")
 		}
+		if r := b.controlWindow.take(); r["queue_depth"] != 0 || r["queued_bytes"] != int64(0) || r["in_flight"] != 1 {
+			t.Errorf("dequeued follower should be in flight, not waiting: %v", r)
+		}
 
 		// Delay physical Close: neither a closed SDK nor a missing echo can hide a stale entry.
 		closing, finishClose := make(chan struct{}), make(chan struct{})
@@ -505,6 +576,9 @@ func TestControlReconnectDropsDequeuedFollowerBeforeSDKEntry(t *testing.T) {
 		close(finishClose)
 		requireOK(t, <-reconnected)
 		defer b.closeSession()
+		if r := b.controlWindow.take(); r["in_flight"] != 0 {
+			t.Errorf("retired follower leaked in-flight state into the replacement: %v", r)
+		}
 
 		out.Reset()
 		payload := []byte{0, 10, 255}

@@ -22,11 +22,35 @@ const controlSampleWindow = 2 * time.Second
 type controlSendWindow struct {
 	mu                              sync.Mutex
 	frames, bytes, failures, clears int64
+	depth, inFlight                 int
+	queuedBytes                     int64
 }
 
-func (w *controlSendWindow) observe(payloadBytes int, failed bool) {
+// Gauges describe the current FIFO, not totals for the two-second window.
+func (w *controlSendWindow) enqueue(depth, payloadBytes int) {
+	w.mu.Lock()
+	w.depth = depth
+	w.queuedBytes += int64(payloadBytes)
+	w.mu.Unlock()
+}
+
+// Node marks the send in flight at dequeue. The directly dispatched head
+// never contributed queued bytes, so its removedBytes is zero.
+func (w *controlSendWindow) dispatch(depth, removedBytes int) {
+	w.mu.Lock()
+	w.depth = depth
+	w.queuedBytes -= int64(removedBytes)
+	w.inFlight = 1
+	w.mu.Unlock()
+}
+
+func (w *controlSendWindow) finishSend(payloadBytes int, failed, retiredOrBroken bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.inFlight = 0
+	if retiredOrBroken {
+		return
+	}
 	if failed {
 		w.failures++
 	} else {
@@ -39,7 +63,8 @@ func (w *controlSendWindow) take() record {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	r := record{"event": "bridge_control_send_summary", "sample_window_ms": controlSampleWindow.Milliseconds(),
-		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears}
+		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears,
+		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight}
 	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
 	return r
 }
@@ -124,6 +149,7 @@ func (q *controlQueue) retireAdmissions(window *controlSendWindow) bool {
 	q.retiring.Store(true)
 	window.clears += int64(len(q.waiting))
 	q.waiting = nil
+	window.depth, window.queuedBytes = 0, 0
 	window.mu.Unlock()
 	q.mu.Unlock()
 	select {
@@ -146,10 +172,12 @@ func (b *bridge) enqueueControl(s *session, dst string, payload []byte) error {
 	q.mu.Lock()
 	if q.active {
 		q.waiting = append(q.waiting, controlSend{dst, payload})
+		b.controlWindow.enqueue(len(q.waiting), len(payload))
 		q.mu.Unlock()
 		return nil
 	}
 	q.active = true
+	b.controlWindow.dispatch(0, 0)
 	if q.admission == nil {
 		q.admission = make(chan struct{}, 1)
 	}
@@ -181,6 +209,7 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 		q.admission <- struct{}{}
 		if q.retiring.Load() {
 			<-q.admission
+			b.controlWindow.finishSend(0, false, true) // Dequeued but never admitted to the SDK.
 			return
 		}
 		timeout := controlSendTimeout()
@@ -222,10 +251,11 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 				timedOut = true
 			}
 		}
-		if q.retiring.Load() || b.out.failure() != nil {
+		retiredOrBroken := q.retiring.Load() || b.out.failure() != nil
+		b.controlWindow.finishSend(len(item.payload), timedOut || err != nil, retiredOrBroken)
+		if retiredOrBroken {
 			return
 		}
-		b.controlWindow.observe(len(item.payload), timedOut || err != nil)
 		var diagErr error
 		if timedOut {
 			diagErr = b.diagnostic("Control queue send failed: send_timeout_after_%dms\n", timeout.Milliseconds())
@@ -248,6 +278,7 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 		item = q.waiting[0]
 		q.waiting[0] = controlSend{}
 		q.waiting = q.waiting[1:]
+		b.controlWindow.dispatch(len(q.waiting), len(item.payload))
 		q.mu.Unlock()
 		handoff(nil)
 	}

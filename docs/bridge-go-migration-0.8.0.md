@@ -223,6 +223,8 @@ On reconnect at 999 ms with one SDK send held and two control frames waiting, bo
 
 Go counts those frames when retirement starts. With the old lane’s `Close` held across the two-second tick, the summary still reported two clears **before** the replacement ACK. Releasing `Close` allowed the ACK; the next idle tick reported zero.
 
+**Control queue occupancy (offline):** On Node and Go, `queue_depth / queued_bytes / in_flight` was `0/0/1` at 2 s with a four-byte head held, `2/5/1` at 4 s with two- and three-byte followers waiting, and `0/0/0` at 6 s after release before the five-second deadline. The fake SDK received all three payloads once in FIFO order. These are live FIFO gauges: queued bytes exclude the in-flight frame, and dequeue is not proof of peer delivery.
+
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 
 Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms to enter in order; reconnect gives an already-admitted entry the same grace to finish inline. Neither is a delivery timeout. If entry still blocks, reconnect closes the old control lane and joins its worker before acknowledging the replacement. Close-only fake lanes exercised a blocked head, a blocked follower, and a head blocked during publication. In each case, the trailing frame made zero old SDK calls and the replacement sent once.
