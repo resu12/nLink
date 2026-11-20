@@ -286,6 +286,7 @@ func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 				synctest.Wait()
 				requireOK(t, b.enqueueBulk(s, "retry", []byte{2}))    // Held until Close.
 				requireOK(t, b.enqueueBulk(s, "follower", []byte{3})) // Waiting, never admitted.
+				requireOK(t, b.enqueueBulk(s, "follower", []byte{4}))
 				synctest.Wait()
 				if tc.sampled {
 					time.Sleep(2 * time.Second)
@@ -296,16 +297,17 @@ func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 					t.Fatal("reconnect did not start on the intended side of the sampling tick")
 				}
 				requireOK(t, b.connect(command{Identifier: "replacement"}))
-				time.Sleep(2 * time.Second)
+				idleStart := events.Len()
+				time.Sleep(2 * bulkSampleWindow)
 				synctest.Wait()
-				if n := bytes.Count(events.Bytes(), marker); n != 1 {
-					t.Fatalf("expected one old-session summary, got %d", n)
+				if b.current.bulk != nil || events.Len() != idleStart {
+					t.Fatalf("unused replacement produced bulk activity: %s", events.Bytes()[idleStart:])
 				}
-				// The periodic sample sees the held and waiting one-byte frames;
-				// a retirement flush sees both slots cleared after the workers join.
-				wantGauge := float64(0)
+				type window struct{ enqueued, sent, clears, waiting, inFlight float64 }
+				want := []window{{enqueued: 4, sent: 1, clears: 2}}
 				if tc.sampled {
-					wantGauge = 1
+					// Enqueues and completion were sampled; only the new clears justify a retirement flush.
+					want = []window{{enqueued: 4, sent: 1, waiting: 2, inFlight: 1}, {clears: 2}}
 				}
 				for dec := json.NewDecoder(&events); ; {
 					var r record
@@ -314,16 +316,27 @@ func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
 						break
 					}
 					requireOK(t, err)
-					if r["event"] == "bridge_bulk_send_summary" && (r["frames_enqueued"] != float64(3) ||
-						r["payload_bytes_enqueued"] != float64(3) || r["payload_bytes_sent"] != float64(1) ||
-						r["sample_window_ms"] != float64(2000) || r["payload_bytes_enqueued_per_second"] != float64(2) ||
-						r["payload_bytes_per_second"] != float64(1) ||
-						r["queue_depth"] != wantGauge || r["queued_bytes"] != wantGauge ||
-						r["in_flight"] != wantGauge || r["in_flight_bytes"] != wantGauge ||
-						r["frames_sent"] != float64(1) || r["send_mode_fanout_frames"] != float64(1) ||
-						r["send_failures"] != float64(0) || r["send_mode"] != "fanout" || r["configured_concurrency"] != float64(1)) {
+					if r["event"] != "bridge_bulk_send_summary" {
+						continue
+					}
+					if len(want) == 0 {
+						t.Fatalf("extra bulk summary: %v", r)
+					}
+					w := want[0]
+					want = want[1:]
+					if r["frames_enqueued"] != w.enqueued || r["queue_clears"] != w.clears ||
+						r["payload_bytes_enqueued"] != w.enqueued || r["payload_bytes_sent"] != w.sent ||
+						r["sample_window_ms"] != float64(2000) || r["payload_bytes_enqueued_per_second"] != w.enqueued/2 ||
+						r["payload_bytes_per_second"] != w.sent || // One sent byte over two seconds rounds to one.
+						r["queue_depth"] != w.waiting || r["queued_bytes"] != w.waiting ||
+						r["in_flight"] != w.inFlight || r["in_flight_bytes"] != w.inFlight ||
+						r["frames_sent"] != w.sent || r["send_mode_fanout_frames"] != w.sent ||
+						r["send_failures"] != float64(0) || r["send_mode"] != "fanout" || r["configured_concurrency"] != float64(1) {
 						t.Fatalf("wrong retirement counts or policy: %v", r)
 					}
+				}
+				if len(want) != 0 {
+					t.Fatalf("missing bulk summaries: %+v", want)
 				}
 				if !slices.Equal(lane.destinations, []string{"success", "retry"}) {
 					t.Fatalf("cleared send entered the old SDK: %v", lane.destinations)

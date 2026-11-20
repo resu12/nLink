@@ -2121,11 +2121,12 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
         int heldBytes = held.Length + (slots == 2 ? second.Length : 0);
         await Send("loopback.fixture", NknBridgeChannel.Bulk, [9]);
+        await Send("loopback.fixture", NknBridgeChannel.Bulk, [10, 11]);
         await child.WriteAsync(Ping("old-queued"));
         await child.WaitAsync(() => child.HasPong("old-queued"));
         var old = WithTextField(child.Output, "event", "bulk_queue_state").Last();
-        Assert.Equal(1, old.GetProperty("queueDepth").GetInt32());
-        Assert.Equal(1, old.GetProperty("queuedBytes").GetInt32());
+        Assert.Equal(2, old.GetProperty("queueDepth").GetInt32());
+        Assert.Equal(3, old.GetProperty("queuedBytes").GetInt32());
         Assert.Equal(slots, old.GetProperty("inFlight").GetInt32());
         Assert.Equal(heldBytes, old.GetProperty("inFlightBytes").GetInt32());
 
@@ -2140,7 +2141,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.True(ack > 0);
         var clear = Assert.Single(WithTextField(records[..ack], "event", "bulk_queue_state"),
             r => r.GetProperty("clearedSinceLast").GetInt32() != 0);
-        Assert.Equal(1, clear.GetProperty("clearedSinceLast").GetInt32());
+        Assert.Equal(2, clear.GetProperty("clearedSinceLast").GetInt32());
         Assert.Equal(0, clear.GetProperty("queueDepth").GetInt32());
         Assert.Equal(0, clear.GetProperty("queuedBytes").GetInt32());
         Assert.Equal(slots, clear.GetProperty("inFlight").GetInt32());
@@ -2159,11 +2160,17 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(4, state.GetProperty("effectiveConcurrency").GetInt32());
         }
 
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        var fromClear = summaries.SkipWhile(s => s.GetProperty("queue_clears").GetInt32() == 0);
+        await child.WaitAsync(() => fromClear.Any()); // Node may report the clear on its next process-wide tick.
+        Assert.Equal(2, fromClear.First().GetProperty("queue_clears").GetInt32());
+
         await EnableQueue("new-policy");
         await Send("hold-bulk.fixture", NknBridgeChannel.Bulk, [42]);
         await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-bulk.fixture" && f.Payload.SequenceEqual(new byte[] { 42 })));
         await Send("release-bulk.fixture", NknBridgeChannel.Control, [1]);
         await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "hold-bulk.fixture"));
+        await child.WaitAsync(() => fromClear.Skip(1).Any(s => s.GetProperty("frames_sent").GetInt32() > 0));
         await child.ShutdownAsync();
         var frames = Frames().ToArray();
         Assert.All(frames, f => Assert.Equal(NknBridgeChannel.Bulk, f.Channel));
@@ -2175,8 +2182,11 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         if (slots == 2) Assert.Equal(second, frames[1].Payload);
         Assert.Equal(new byte[] { 42 }, frames[^2].Payload);
         Assert.Equal(new byte[] { 42 }, frames[^1].Payload);
-        Assert.Equal(new[] { 1 }, WithTextField(child.Output, "event", "bulk_queue_state")
+        Assert.Equal(new[] { 2 }, WithTextField(child.Output, "event", "bulk_queue_state")
             .Select(r => r.GetProperty("clearedSinceLast").GetInt32()).Where(n => n != 0));
+        Assert.Equal(2, summaries.Sum(s => s.GetProperty("queue_clears").GetInt32()));
+        Assert.All(fromClear.Skip(1), s => Assert.Equal(0, s.GetProperty("queue_clears").GetInt32()));
+        Assert.Equal(1, summaries.Sum(s => s.GetProperty("frames_sent").GetInt32())); // Only the replacement payload.
         Assert.Equal(0, child.CountEvent("error"));
         if (implementation == "node")
         {

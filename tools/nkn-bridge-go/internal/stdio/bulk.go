@@ -70,8 +70,8 @@ func (r *bulkSelection) nextIDs() []string {
 }
 
 type bulkSendCounts struct {
-	enqueued, single, roundRobin, redundant2, fanout, fallback, failures int
-	payloadBytesEnqueued, payloadBytesSent                               int64
+	enqueued, single, roundRobin, redundant2, fanout, fallback, failures, clears int
+	payloadBytesEnqueued, payloadBytesSent                                       int64
 }
 
 // Unlike media, bulk congestion is not an eviction policy.
@@ -136,7 +136,7 @@ func (q *bulkQueue) takeSendSummary() record {
 		"payload_bytes_per_second":          payloadRate(w.payloadBytesSent), "sample_window_ms": bulkSampleWindow.Milliseconds(),
 		"frames_sent": w.single + w.roundRobin + w.redundant2 + w.fanout, "send_mode_single_frames": w.single,
 		"send_mode_round_robin_frames": w.roundRobin, "send_mode_redundant2_frames": w.redundant2,
-		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
+		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures, "queue_clears": w.clears}
 }
 
 // Called under the publication lock, only for an explicit policy or a valid bulk frame.
