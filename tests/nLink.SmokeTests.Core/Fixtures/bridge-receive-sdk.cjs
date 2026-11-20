@@ -45,6 +45,14 @@ exports.MultiClient = class extends EventEmitter {
     this.receive({ src: failure ? 'unsubscribe-reject.fixture' : 'unsubscribe-return.fixture', data });
     if (failure) throw new Error(failure);
   }
+  async publish(topic, payload, ...options) {
+    const data = Buffer.from(JSON.stringify([topic, Buffer.isBuffer(payload), ...options]));
+    this.receive({ src: 'publish-enter.fixture', data });
+    await new Promise(resolve => setImmediate(resolve));
+    const reject = topic === 'publish-reject.fixture';
+    this.receive({ src: reject ? 'publish-reject.fixture' : 'publish-return.fixture', data: payload });
+    if (reject) throw new Error('Fixture publish refused.');
+  }
   send(destination, data) {
     if (this.closed) throw new Error('fixture lane closed');
     // A key identifies a synthetic send, not a scheduler slot. All four named

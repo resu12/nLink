@@ -25,6 +25,16 @@ type countedLane struct {
 
 func (l *countedLane) Close() { l.closes++; l.fixtureLane.Close() }
 
+func TestNoUnsubscribeFixtureStillSupportsPublish(t *testing.T) {
+	lane := newFixtureLanes()("no-unsubscribe-fixture")
+	if _, ok := lane.(stdio.Publisher); !ok {
+		t.Fatal("disabling unsubscribe also hid publish")
+	}
+	if _, ok := lane.(interface{ Unsubscribe(string, string) error }); ok {
+		t.Fatal("unsubscribe should remain unavailable")
+	}
+}
+
 func TestControlReleasePublishesOnlyItsHeldEchoBeforeReturning(t *testing.T) {
 	makeLane := newFixtureLanes()
 	control := makeLane("peer")

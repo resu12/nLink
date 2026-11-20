@@ -50,6 +50,18 @@ func requireOK(t *testing.T, err error) {
 	}
 }
 
+func TestNumericSelectorLabelDoesNotRewriteEscapesOrRequestID(t *testing.T) {
+	var out, diagnostics bytes.Buffer
+	b := newBridge(&out, bufferSink{&diagnostics}, nil)
+	_, err := b.dispatch([]byte(`{"cmd":{"nested":["\ud841",9007199254740993]},"id":9007199254740993}`))
+	requireOK(t, err)
+	var reply map[string]json.RawMessage
+	requireOK(t, json.Unmarshal(out.Bytes(), &reply))
+	if string(reply["cmd"]) != `{"nested":["\ud841",9007199254740992]}` || string(reply["id"]) != "9007199254740993" {
+		t.Fatalf("wrong reply label or correlation ID: %s", out.Bytes())
+	}
+}
+
 func TestReadinessBelongsToThreeLanesOfCurrentAttempt(t *testing.T) {
 	var out, diagnostics bytes.Buffer
 	var lanes []*recordingLane
@@ -647,6 +659,90 @@ func TestShortJSONWriteStopsLaterCallbackAndReply(t *testing.T) {
 	if !errors.Is(first, io.ErrShortWrite) || second != first || third != first || writes != 2 {
 		t.Fatalf("errors=%v/%v/%v underlying writes=%d", first, second, third, writes)
 	}
+}
+
+func TestNonPublishCommandsKeepLegacyTopicValidation(t *testing.T) {
+	var out, diag bytes.Buffer
+	input := strings.NewReader(`{"cmd":"ping","id":1,"Topic":{},"topic":"later string"}` + "\n" +
+		`{"cmd":"subscribe","id":2,"Topic":"legacy alias"}` + "\n")
+	requireOK(t, runBuffered(input, &out, &diag, nil))
+	dec := json.NewDecoder(&out)
+	var invalid, subscribe record
+	requireOK(t, dec.Decode(&invalid))
+	requireOK(t, dec.Decode(&subscribe))
+	if invalid["event"] != "error" || invalid["reason"] != "Invalid JSON" || invalid["cmd"] != nil || invalid["id"] != nil {
+		t.Fatalf("invalid legacy topic was not rejected: %v", invalid)
+	}
+	if subscribe["event"] != "error" || subscribe["reason"] != "Not connected." || subscribe["cmd"] != "subscribe" || subscribe["id"] != float64(2) {
+		t.Fatalf("legacy topic alias was not recognized: %v", subscribe)
+	}
+}
+
+func TestPublishBase64UsesJSCodeUnitsAndJSONEscapes(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`"𠑑=="`, "\x01"},                    // Literal scalar: low bytes of D841 DC51 are 'A' 'Q'.
+		{`"\ud841\udc51=="`, "\x01"},         // Same scalar escaped.
+		{`"\ud841Q=="`, "\x01"},              // Lone high surrogate: 'A'.
+		{`"\udc51Q=="`, "A"},                 // Lone low surrogate: 'Q'.
+		{`"Q\u013dQ=="`, ""},                 // Low byte '=' stops before the second sextet.
+		{`"\/w=="`, "\xff"},                  // Escaped slash is an alphabet digit.
+		{`"\\u0041Q=="`, "\xbb\x4d\x38\xd5"}, // Literal backslash does not introduce a Unicode escape.
+	} {
+		payload, reason := decodePublishPayload(json.RawMessage(tc.raw))
+		if reason != "" || payload == nil || string(payload) != tc.want {
+			t.Errorf("%s: got %x / %q, want %x", tc.raw, payload, reason, tc.want)
+		}
+	}
+	for _, raw := range []string{"", "null", "123", "[]", `""`} {
+		if data, reason := decodePublishPayload(json.RawMessage(raw)); data != nil || reason != "payloadBase64 is required." {
+			t.Errorf("%q: accepted empty or non-string publish payload", raw)
+		}
+	}
+}
+
+type blockedPublishLane struct {
+	recordingLane
+	entered bool
+	result  chan error
+}
+
+func (l *blockedPublishLane) Publish(string, []byte, bool) error {
+	l.entered = true
+	return <-l.result
+}
+
+func TestPublishWaitsForControlResultBeforeReplyAndPipelinedPing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		lane := &blockedPublishLane{result: make(chan error, 1)}
+		input := strings.NewReader("{\"cmd\":\"connect\",\"identifier\":\"ctl\"}\n" +
+			"{\"cmd\":\"publish\",\"topic\":\"topic\",\"payloadBase64\":\"AA==\",\"id\":7}\n{\"cmd\":\"ping\",\"id\":8}\n")
+		done := make(chan error, 1)
+		go func() {
+			done <- runBuffered(input, &out, &diag, func(id string) Lane {
+				if id == "ctl" {
+					return lane
+				}
+				return &recordingLane{}
+			})
+		}()
+		synctest.Wait()
+		if !lane.entered || bytes.Count(out.Bytes(), []byte{'\n'}) != 1 || !bytes.Contains(out.Bytes(), []byte(`"cmd":"connect"`)) {
+			t.Error("expected only the connect reply while the control publish was pending")
+		}
+		lane.result <- errors.New("private SDK failure")
+		requireOK(t, <-done)
+		dec := json.NewDecoder(&out)
+		var connect, rejection, pong, end record
+		for _, r := range []*record{&connect, &rejection, &pong, &end} {
+			requireOK(t, dec.Decode(r))
+		}
+		if rejection["event"] != "error" || rejection["cmd"] != "publish" || rejection["id"] != float64(7) ||
+			rejection["reason"] != "publish failed." || pong["type"] != "pong" || pong["id"] != float64(8) ||
+			end["reason"] != "shutdown" || diag.Len() != 0 {
+			t.Fatal("expected redacted publish rejection, queued pong and shutdown in order with no diagnostics")
+		}
+	})
 }
 
 type blockedUnsubscribeLane struct {

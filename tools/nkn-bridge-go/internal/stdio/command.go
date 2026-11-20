@@ -1,0 +1,214 @@
+package stdio
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// Node dispatches String(cmd || command || type || ”).trim(), but echoes
+// only cmd || command || null. A truthy value that trims to empty still wins.
+func selectCommand(fields map[string]json.RawMessage) (string, any, error) {
+	for _, key := range [...]string{"cmd", "command", "type"} {
+		raw := fields[key]
+		if raw == nil {
+			continue
+		}
+		var value any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil {
+			return "", nil, err
+		}
+		switch v := value.(type) {
+		case nil, bool, string:
+			if v == nil || v == false || v == "" {
+				continue
+			}
+		case json.Number:
+			if n, _ := v.Float64(); n == 0 {
+				continue
+			}
+		}
+		var label any
+		if key != "type" {
+			label = selectorReplyLabel(raw)
+		}
+		name, err := selectorText(value)
+		return trimJSWhitespace(name), label, err
+	}
+	return "", nil, nil
+}
+
+// Build the reply from the already-validated label. Keep string tokens raw:
+// decoding and re-encoding a lone surrogate would replace it with U+FFFD.
+func selectorReplyLabel(raw json.RawMessage) json.RawMessage {
+	if raw[0] == '"' || raw[0] == 't' {
+		return raw // Ordinary command string or true.
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var out bytes.Buffer
+	readSelectorLabel(dec, raw).writeTo(&out)
+	return out.Bytes()
+}
+
+type labelPart struct {
+	key, token []byte
+	children   []labelPart
+	index      uint32
+}
+
+func readSelectorLabel(dec *json.Decoder, raw []byte) labelPart {
+	start := dec.InputOffset()
+	token, _ := dec.Token()
+	part := labelPart{token: bytes.TrimLeft(raw[start:dec.InputOffset()], " \n\r\t,:")}
+	switch v := token.(type) {
+	case json.Number:
+		text := selectorNumberText(v)
+		if text == "Infinity" || text == "-Infinity" {
+			text = "null"
+		}
+		part.token = []byte(text)
+	case json.Delim:
+		var positions map[string]int
+		hasIndex := false
+		if v == '{' {
+			positions = make(map[string]int)
+		}
+		for dec.More() {
+			if v == '[' {
+				part.children = append(part.children, readSelectorLabel(dec, raw))
+				continue
+			}
+			start = dec.InputOffset()
+			name, _ := dec.Token()
+			key := bytes.TrimLeft(raw[start:dec.InputOffset()], " \n\r\t,")
+			nameText := name.(string)
+			id := selectorKeyIdentity(nameText, key)
+			child := readSelectorLabel(dec, raw)
+			child.index = math.MaxUint32
+			if len(nameText) > 0 && nameText[0] >= '0' && nameText[0] <= '9' && (len(nameText) == 1 || nameText[0] != '0') {
+				if n, err := strconv.ParseUint(nameText, 10, 32); err == nil && n < math.MaxUint32 {
+					child.index = uint32(n)
+					hasIndex = true
+				}
+			}
+			if i, found := positions[id]; found {
+				child.key = part.children[i].key
+				part.children[i] = child // Last value, first position.
+			} else {
+				positions[id] = len(part.children)
+				child.key = key
+				part.children = append(part.children, child)
+			}
+		}
+		_, _ = dec.Token() // Closing delimiter.
+		if hasIndex {
+			// JavaScript enumerates array-index names before insertion-ordered names.
+			sort.SliceStable(part.children, func(i, j int) bool { return part.children[i].index < part.children[j].index })
+		}
+	}
+	return part
+}
+
+func (p labelPart) writeTo(out *bytes.Buffer) {
+	out.Write(p.token)
+	for i, child := range p.children {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		if child.key != nil {
+			out.Write(child.key)
+			out.WriteByte(':')
+		}
+		child.writeTo(out)
+	}
+	switch p.token[0] {
+	case '[':
+		out.WriteByte(']')
+	case '{':
+		out.WriteByte('}')
+	}
+}
+
+// The decoder maps lone surrogates to U+FFFD. For ambiguous names, compare
+// original UTF-16 units so two different JavaScript keys cannot become one.
+func selectorKeyIdentity(decoded string, raw []byte) string {
+	if !strings.ContainsRune(decoded, utf8.RuneError) {
+		return decoded
+	}
+	units := []byte{0xff} // Outside the UTF-8 namespace of the fast path.
+	for s := string(raw[1 : len(raw)-1]); s != ""; {
+		var r rune
+		switch {
+		case strings.HasPrefix(s, "\\u"):
+			n, _ := strconv.ParseUint(s[2:6], 16, 16)
+			r, s = rune(n), s[6:]
+		case strings.HasPrefix(s, "\\/"):
+			r, s = '/', s[2:]
+		default:
+			r, _, s, _ = strconv.UnquoteChar(s, '"')
+		}
+		if r > 0xffff {
+			hi, lo := utf16.EncodeRune(r)
+			units = binary.LittleEndian.AppendUint16(units, uint16(hi))
+			r = lo
+		}
+		units = binary.LittleEndian.AppendUint16(units, uint16(r))
+	}
+	return string(units)
+}
+
+func selectorNumberText(value json.Number) string {
+	n, _ := value.Float64() // JSON.parse rounds to a double, including overflow.
+	switch {
+	case n == 0:
+		return "0"
+	case math.IsInf(n, 1):
+		return "Infinity"
+	case math.IsInf(n, -1):
+		return "-Infinity"
+	}
+	s, _ := json.Marshal(n)
+	return string(s)
+}
+
+// Coerce JSON selector values, including array join, without invoking code.
+func selectorText(value any) (string, error) {
+	switch v := value.(type) {
+	case string:
+		return v, nil
+	case []any:
+		parts := make([]string, len(v))
+		for i, item := range v {
+			s, err := selectorText(item)
+			if err != nil {
+				return "", err
+			}
+			parts[i] = s
+		}
+		return strings.Join(parts, ","), nil
+	case map[string]any:
+		if _, shadowsMethod := v["toString"]; shadowsMethod {
+			return "", errors.New("Cannot convert object to primitive value")
+		}
+		return "[object Object]", nil
+	case json.Number:
+		return selectorNumberText(v), nil
+	case bool:
+		if v {
+			return "true", nil
+		}
+		return "false", nil
+	default:
+		return "", nil // null is an empty element in Array.join.
+	}
+}

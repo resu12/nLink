@@ -44,7 +44,10 @@ func newFixtureLanes() func(string) stdio.Lane {
 		l.gates = gates
 		next = (next + 1) % 3
 		if id == "no-unsubscribe-fixture" && l.heldLane == "" {
-			return struct{ stdio.Lane }{l} // Expose only the base SDK methods, as in the Node fixture.
+			return struct {
+				stdio.Lane
+				stdio.Publisher
+			}{l, l} // Hide only unsubscribe, as in the Node fixture.
 		}
 		return l
 	}
@@ -58,6 +61,23 @@ func (l *fixtureLane) Start(ready func(string) error, receive func(string, strin
 func (l *fixtureLane) Subscribe(topic string) error {
 	// Same SDK stimulus as tests/nLink.SmokeTests.Core/Fixtures/bridge-receive-sdk.cjs.
 	return l.receive("sender.fixture", topic, []byte{0, 10, 13, 128, 255})
+}
+
+func (l *fixtureLane) Publish(topic string, payload []byte, txPool bool) error {
+	args, err := json.Marshal([]any{topic, payload != nil, map[string]bool{"txPool": txPool}})
+	if err != nil {
+		return err
+	}
+	if err := l.receive("publish-enter.fixture", "", args); err != nil {
+		return err
+	}
+	if topic == "publish-reject.fixture" {
+		if err := l.receive("publish-reject.fixture", "", payload); err != nil {
+			return err
+		}
+		return errors.New("Fixture publish refused.")
+	}
+	return l.receive("publish-return.fixture", "", payload)
 }
 
 func (l *fixtureLane) Unsubscribe(topic, identifier string) error {

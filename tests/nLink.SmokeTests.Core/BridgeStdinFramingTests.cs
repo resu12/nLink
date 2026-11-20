@@ -100,6 +100,340 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }, replies);
     }
 
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Dispatch_ExactPingCannotBecomePublish(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(Encoding.UTF8.GetBytes(
+            """{"cmd":"ping","CMD":"publish","id":"request","ID":"wrong","topic":"alpha","payloadBase64":"AQ=="}""" + "\n")
+            .Concat(Ping("after-selection")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-selection"));
+        await child.ShutdownAsync();
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(new[] { "baseline", "request", "after-selection" }, child.PongIds());
+        Assert.Single(WithTextField(child.Output, "id", "request"));
+        Assert.Empty(WithTextField(child.Output, "id", "wrong"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Dispatch_SelectsExactKeysInNodeOrderAndPreservesReplyLabel(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var offset = child.Transcript.Count;
+        var commands = """
+            {"type":"publish","command":"publish","cmd":"ping","id":"first"}
+            {"type":"publish","command":"\uFEFFping ","cmd":"","id":"second"}
+            {"cmd":false,"command":0,"type":"ping","id":"third"}
+            {"CMD":{},"type":"ping","id":"ignored-alias"}
+            {"cmd":" ","command":"publish","id":"blank"}
+            {"CMD":"publish","id":"absent","topic":"not-offered","payloadBase64":"AQ=="}
+            {"cmd":["ping"],"command":"publish","id":"array"}
+            {"cmd":{},"command":"ping","id":"unsupported"}
+            {"cmd":"","command":" publish ","type":"ping","id":"command-label","topic":"first-topic","payloadBase64":"AQ=="}
+            {"type":"publish","id":"type-label","topic":"second-topic","payloadBase64":"Ag=="}
+            {"type":"publish","id":"type-error","topic":"","payloadBase64":"AQ=="}
+            """;
+        await child.WriteAsync(Encoding.UTF8.GetBytes(commands + "\n").Concat(Ping("after-selectors")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-selectors"));
+        await child.ShutdownAsync();
+        var transcript = child.Transcript.Skip(offset).ToArray();
+        var replies = transcript.Where(e => e.Json.HasValue).Select(e => e.Json!.Value)
+            .Where(r => r.TryGetProperty("id", out _)).Select(r => (
+                Id: r.GetProperty("id").GetString(),
+                Event: (r.TryGetProperty("type", out var type) ? type : r.GetProperty("event")).GetString(),
+                Label: r.TryGetProperty("cmd", out var cmd) ? cmd.GetRawText() : null,
+                Reason: r.TryGetProperty("reason", out var reason) ? reason.GetString() : null));
+        Assert.Equal(new (string?, string?, string?, string?)[] {
+            ("first", "pong", null, null), ("second", "pong", null, null), ("third", "pong", null, null),
+            ("ignored-alias", "pong", null, null), ("blank", "error", "\" \"", "Missing cmd."),
+            ("absent", "error", "null", "Missing cmd."), ("array", "pong", null, null),
+            ("unsupported", "error", "{}", "Unsupported cmd: [object Object]"),
+            ("command-label", "ok", "\" publish \"", null), ("type-label", "ok", "null", null),
+            ("type-error", "error", "null", "topic is required."), ("after-selectors", "pong", null, null) }, replies);
+        var frames = transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(new[] { "publish-enter.fixture", "publish-return.fixture", "publish-enter.fixture", "publish-return.fixture" },
+            frames.Select(f => f.PrimaryText));
+        using var first = JsonDocument.Parse(frames[0].Payload);
+        using var second = JsonDocument.Parse(frames[2].Payload);
+        Assert.Equal("first-topic", first.RootElement[0].GetString());
+        Assert.Equal("second-topic", second.RootElement[0].GetString());
+        Assert.Equal(new byte[] { 1 }, frames[1].Payload);
+        Assert.Equal(new byte[] { 2 }, frames[3].Payload);
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Dispatch_NumericReplyLabelsUseParsedNumbers(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var commands = """
+            {"cmd":1e400,"id":"overflow"}
+            {"cmd":"","command":9007199254740993,"id":"rounded"}
+            {"cmd":[ -0, -1e400, 9007199254740993 ],"id":"array"}
+            {"cmd":{"n":9007199254740993,"p":1e400,"s":"1e400"},"id":"object"}
+            """;
+        await child.WriteAsync(Encoding.UTF8.GetBytes(commands + "\n").Concat(Ping("after-numbers")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-numbers"));
+        await child.ShutdownAsync();
+        var errors = WithTextField(child.Output, "event", "error").ToArray();
+        Assert.Equal(4, errors.Length);
+        JsonElement Label(string id, string selector)
+        {
+            var reply = Assert.Single(WithTextField(errors, "id", id));
+            Assert.Equal("Unsupported cmd: " + selector, reply.GetProperty("reason").GetString());
+            return reply.GetProperty("cmd");
+        }
+        Assert.Equal(JsonValueKind.Null, Label("overflow", "Infinity").ValueKind);
+        Assert.Equal("9007199254740992", Label("rounded", "9007199254740992").GetRawText());
+        Assert.Equal(new[] { "0", "null", "9007199254740992" },
+            Label("array", "0,-Infinity,9007199254740992").EnumerateArray().Select(v => v.GetRawText()));
+        var obj = Label("object", "[object Object]");
+        Assert.Equal("9007199254740992", obj.GetProperty("n").GetRawText());
+        Assert.Equal(JsonValueKind.Null, obj.GetProperty("p").ValueKind);
+        Assert.Equal("1e400", obj.GetProperty("s").GetString());
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Dispatch_DuplicateReplyLabelMembersKeepOnlyTheLastValue(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var commands = """
+            {"cmd":{"n":1e400,"n":2},"id":"duplicate"}
+            {"command":[{"key":"old","keep":true,"\u006bey":{"v":false,"v":"new"}},{"key":"independent"}],"id":"nested"}
+            {"cmd":{"later":0,"10":"old","2":"two","10":"ten","01":"leading","4294967295":"max"},"id":"indexes"}
+            {"cmd":{"\ud841":0,"\ud842":2,"�":3,"\uD841":4,"x\ud841":5,"\u0078\uD841":6,"🦊":7,"\ud83e\udd8a":8},"id":"unicode"}
+            """;
+        await child.WriteAsync(Encoding.UTF8.GetBytes(commands + "\n").Concat(Ping("after-duplicates")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-duplicates"));
+        await child.ShutdownAsync();
+
+        var errors = WithTextField(child.Output, "event", "error").ToArray();
+        Assert.Equal(4, errors.Length);
+        JsonElement Label(string id) => Assert.Single(WithTextField(errors, "id", id)).GetProperty("cmd");
+        var n = Assert.Single(Label("duplicate").EnumerateObject());
+        Assert.Equal("n", n.Name);
+        Assert.Equal(2, n.Value.GetInt32());
+        var nested = Label("nested");
+        Assert.Equal(2, nested.GetArrayLength());
+        Assert.Equal(new[] { "key", "keep" }, nested[0].EnumerateObject().Select(p => p.Name));
+        var v = Assert.Single(nested[0].GetProperty("key").EnumerateObject());
+        Assert.Equal("v", v.Name);
+        Assert.Equal("new", v.Value.GetString());
+        Assert.True(nested[0].GetProperty("keep").GetBoolean());
+        Assert.Equal("independent", nested[1].GetProperty("key").GetString());
+        var indexed = Label("indexes");
+        Assert.Equal(new[] { "2", "10", "later", "01", "4294967295" }, indexed.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("ten", indexed.GetProperty("10").GetString());
+        Assert.Equal(new[] { 4, 2, 3, 6, 8 }, Label("unicode").EnumerateObject().Select(p => p.Value.GetInt32()));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Dispatch_UnconvertibleSelectorNeverPublishes(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        const string reason = "Cannot convert object to primitive value";
+        await child.WriteAsync(Encoding.UTF8.GetBytes(
+            """{"cmd":{"toString":null},"command":"publish","id":"unconvertible","topic":"must-not-send","payloadBase64":"AQ=="}""" + "\n"));
+        await child.WaitAsync(() => child.CountEvent("disconnected") > 0 || child.CountEvent("error") > 0);
+        await child.WriteAsync(Ping("after-unconvertible"));
+        await child.WaitAsync(() => child.HasPong("after-unconvertible"));
+        await child.ShutdownAsync();
+
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        var replies = WithTextField(child.Output, "id", "unconvertible").ToArray();
+        var disconnects = WithTextField(child.Output, "event", "disconnected")
+            .Select(r => r.GetProperty("reason").GetString()).Where(r => r != "shutdown");
+        if (implementation == "node")
+        {
+            Assert.Empty(replies);
+            Assert.Equal("stdin_processing_failed: " + reason, Assert.Single(disconnects));
+        }
+        else
+        {
+            var reply = Assert.Single(replies);
+            Assert.Equal("error", reply.GetProperty("event").GetString());
+            Assert.Equal(reason, reply.GetProperty("reason").GetString());
+            Assert.Equal(JsonValueKind.Null, reply.GetProperty("cmd").GetProperty("toString").ValueKind);
+            Assert.Empty(disconnects);
+        }
+    }
+
+    private static byte[] PublishCommand(string topic, string payloadBase64, string id) =>
+        Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { cmd = "publish", id, topic, payloadBase64 }) + "\n");
+
+    public static IEnumerable<object[]> PublishOutcomes() =>
+        from child in TranscriptChildren()
+        from outcome in new[] { (Size: 6, Reject: false), (Size: 6, Reject: true), (Size: 64 * 1024, Reject: false) }
+        select new object[] { child[0], outcome.Size, outcome.Reject };
+
+    [Theory]
+    [MemberData(nameof(PublishOutcomes))]
+    public async Task Publish_WaitsForControlSdkOutcomeWithExactBytesAndTxPool(string implementation, int size, bool reject)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var topic = reject ? "publish-reject.fixture" : "publish-topic.fixture";
+        byte[] pattern = [0, 10, 13, 127, 128, 255];
+        var payload = Enumerable.Range(0, size).Select(i => pattern[i % pattern.Length]).ToArray();
+        var offset = child.Transcript.Count;
+        await child.WriteAsync(PublishCommand($"\uFEFF {topic} \uFEFF", Convert.ToBase64String(payload), "pub-ref")
+            .Concat(Ping("after-publish")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-publish"));
+        await child.ShutdownAsync();
+
+        var observed = new List<string>();
+        foreach (var (json, frame) in child.Transcript.Skip(offset))
+        {
+            if (frame is not null)
+            {
+                Assert.Equal(NknBridgeChannel.Control, frame.Channel);
+                if (frame.PrimaryText == "publish-enter.fixture")
+                {
+                    using var metadata = JsonDocument.Parse(frame.Payload);
+                    var args = metadata.RootElement;
+                    Assert.Equal(3, args.GetArrayLength());
+                    Assert.Equal(topic, args[0].GetString());
+                    Assert.True(args[1].GetBoolean()); // The lane received decoded bytes, not a Base64 string.
+                    var option = Assert.Single(args[2].EnumerateObject());
+                    Assert.Equal("txPool", option.Name);
+                    Assert.True(option.Value.GetBoolean());
+                }
+                else
+                {
+                    Assert.Equal(payload, frame.Payload);
+                }
+                observed.Add(frame.PrimaryText);
+            }
+            else if (json is { } r && r.TryGetProperty("event", out var e) && (e.ValueEquals("ok") || e.ValueEquals("error")))
+            {
+                Assert.Equal("publish", r.GetProperty("cmd").GetString());
+                Assert.Equal("pub-ref", r.GetProperty("id").GetString());
+                if (reject) Assert.Equal(implementation == "node" ? "Fixture publish refused." : "publish failed.",
+                    r.GetProperty("reason").GetString());
+                observed.Add(e.GetString()!);
+            }
+            else if (json is { } p && p.TryGetProperty("type", out var type) && type.ValueEquals("pong"))
+            {
+                Assert.Equal("after-publish", p.GetProperty("id").GetString());
+                observed.Add("pong");
+            }
+        }
+        Assert.Equal(new[] { "publish-enter.fixture", reject ? "publish-reject.fixture" : "publish-return.fixture",
+            reject ? "error" : "ok", "pong" }, observed);
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Publish_RejectsDisconnectedBlankEmptyAndOversizedWithoutCallingSdk(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await child.WriteAsync(PublishCommand("topic", "AA==", "no-client")
+            .Concat(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"connect\",\"connectId\":\"attempt-1\",\"identifier\":\"framing-regression\"}\n"))
+            .ToArray());
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        await child.WriteAsync(PublishCommand(" \uFEFF", "AA==", "blank")
+            .Concat(PublishCommand("topic", "", "empty"))
+            .Concat(PublishCommand("topic", Convert.ToBase64String(new byte[64 * 1024 + 1]), "oversized"))
+            .Concat(Ping("after-publish-guards")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-publish-guards"));
+        await child.ShutdownAsync();
+        var replies = WithTextField(child.Output, "cmd", "publish").ToArray();
+        Assert.All(replies, r => Assert.Equal("error", r.GetProperty("event").GetString()));
+        Assert.Equal(new[] { ("no-client", "Not connected."), ("blank", "topic is required."),
+            ("empty", "payloadBase64 is required."), ("oversized", "payload too large") },
+            replies.Select(r => (r.GetProperty("id").GetString(), r.GetProperty("reason").GetString())));
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+    }
+
+    public static IEnumerable<object?[]> RawPublishInputs() =>
+        from child in TranscriptChildren()
+        from row in new (string Wire, string? Hex)[] {
+            ("AQ", "01"), ("AQI", "0102"), ("-_8=", "FBFF"), ("Q \tQ==", "41"), ("Q\r\nQ==", "41"),
+            ("Q!Q==", "41"), ("QQ==QUJD", "41"), ("QUJDA", "414243"), ("QR==", "41"), ("Q", ""),
+            ("!?*", ""), ("=QQ==", ""), ("\u0141Q==", "01"), ("", null) }
+        select new object?[] { child[0], row.Wire, row.Hex };
+
+    [Theory]
+    [MemberData(nameof(RawPublishInputs))]
+    public Task Publish_RawBase64DecodesExactSdkBytes(string implementation, string wire, string? expectedHex) =>
+        AssertRawPublishAsync(implementation, wire, expectedHex is null ? null : Convert.FromHexString(expectedHex),
+            expectedHex is null ? "payloadBase64 is required." : null);
+
+    public static IEnumerable<object[]> RawPublishSizes() =>
+        from child in TranscriptChildren()
+        from size in new[] { 65536, 65537 }
+        select new object[] { child[0], size };
+
+    [Theory]
+    [MemberData(nameof(RawPublishSizes))]
+    public Task Publish_RawBase64EnforcesLimitAfterDecoding(string implementation, int size)
+    {
+        var payload = Enumerable.Repeat((byte)0xFF, size).ToArray();
+        var wire = Convert.ToBase64String(payload).TrimEnd('=');
+        return size == 65536 ? AssertRawPublishAsync(implementation, wire, payload, null)
+            : AssertRawPublishAsync(implementation, wire, null, "payload too large");
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public Task Publish_ExactPayloadKeyIsNotOverwrittenByLaterAlias(string implementation) =>
+        AssertPublishCommandAsync(implementation, Encoding.UTF8.GetBytes(
+            """{"cmd":"publish","id":"raw-pub","topic":"raw-topic","payloadBase64":"AQ==","PayloadBase64":"Ag=="}""" + "\n"),
+            [0x01], null);
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public Task Publish_RejectsWrongCasePayloadKeyBeforeSdkEntry(string implementation) =>
+        AssertPublishCommandAsync(implementation, Encoding.UTF8.GetBytes(
+            """{"cmd":"publish","id":"raw-pub","topic":"raw-topic","PayloadBase64":"Ag=="}""" + "\n"),
+            null, "payloadBase64 is required.");
+
+    public static IEnumerable<object?[]> PublishTopicAliases() =>
+        from child in TranscriptChildren()
+        from row in new (string Json, string? ExpectedTopic)[] {
+            ("""{"cmd":"publish","id":"raw-pub","topic":" alpha ","Topic":"beta","payloadBase64":"AQ=="}""", "alpha"),
+            ("""{"cmd":"publish","id":"raw-pub","Topic":"beta","payloadBase64":"AQ=="}""", null),
+            ("""{"Topic":{"ignored":true},"topic":"alpha","id":"raw-pub","cmd":"publish","payloadBase64":"AQ=="}""", "alpha") }
+        select new object?[] { child[0], row.Json, row.ExpectedTopic };
+
+    [Theory]
+    [MemberData(nameof(PublishTopicAliases))]
+    public Task Publish_SelectsOnlyExactTopicAtSdkEntry(string implementation, string json, string? expectedTopic) =>
+        AssertPublishCommandAsync(implementation, Encoding.UTF8.GetBytes(json + "\n"),
+            expectedTopic is null ? null : [0x01], expectedTopic is null ? "topic is required." : null, expectedTopic);
+
+    private static Task AssertRawPublishAsync(string implementation, string wire, byte[]? expected, string? reason) =>
+        AssertPublishCommandAsync(implementation, PublishCommand("raw-topic", wire, "raw-pub"), expected, reason);
+
+    private static async Task AssertPublishCommandAsync(string implementation, byte[] command, byte[]? expected, string? reason,
+        string? expectedTopic = "raw-topic")
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(command.Concat(Ping("after-raw")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-raw"));
+        await child.ShutdownAsync();
+        var reply = Assert.Single(WithTextField(child.Output, "cmd", "publish"));
+        Assert.Equal("raw-pub", reply.GetProperty("id").GetString());
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        if (expected is null)
+        {
+            Assert.Equal("error", reply.GetProperty("event").GetString());
+            Assert.Equal(reason, reply.GetProperty("reason").GetString());
+            Assert.Empty(frames);
+            return;
+        }
+
+        Assert.Equal("ok", reply.GetProperty("event").GetString());
+        Assert.Equal(new[] { "publish-enter.fixture", "publish-return.fixture" }, frames.Select(f => f.PrimaryText));
+        Assert.All(frames, f => Assert.Equal(NknBridgeChannel.Control, f.Channel));
+        using var metadata = JsonDocument.Parse(frames[0].Payload);
+        Assert.Equal(expectedTopic, metadata.RootElement[0].GetString());
+        Assert.Equal(expected, frames[1].Payload);
+    }
+
     private static byte[] UnsubscribeCommand(string topic, string id) =>
         Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { cmd = "unsubscribe", id, topic }) + "\n");
 

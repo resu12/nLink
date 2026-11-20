@@ -26,6 +26,12 @@ type Lane interface {
 	Close()
 }
 
+// Publisher is an optional control-lane capability. Publish returns the SDK
+// outcome, not proof that a subscriber received the payload.
+type Publisher interface {
+	Publish(topic string, payload []byte, txPool bool) error
+}
+
 func awaitSend(wait func() error, err error) error {
 	if err != nil || wait == nil {
 		return err
@@ -98,8 +104,10 @@ func (b *bridge) lockPublication()   { b.publication <- struct{}{} }
 func (b *bridge) unlockPublication() { <-b.publication }
 
 type command struct {
-	Cmd, Identifier, ConnectID, Topic string
-	ID, Protocol                      json.RawMessage
+	Cmd                          any             `json:"-"` // Reply label; never used to select an operation.
+	ID                           json.RawMessage `json:"-"`
+	Identifier, ConnectID, Topic string
+	Protocol                     json.RawMessage
 }
 
 type record = map[string]any
@@ -412,14 +420,30 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	if err := b.out.failure(); err != nil {
 		return false, err
 	}
-	var c command
-	if err := json.Unmarshal(line, &c); err != nil {
-		return false, b.emit(record{"event": "error", "id": nil, "cmd": nil, "reason": "Invalid JSON"})
+	invalidJSON := func() error {
+		return b.emit(record{"event": "error", "id": nil, "cmd": nil, "reason": "Invalid JSON"})
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil {
+		return false, invalidJSON()
+	}
+	operation, label, selectionErr := selectCommand(fields)
+	c := command{Cmd: label, ID: fields["id"]}
 	reject := func(reason string) error {
 		return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": reason})
 	}
-	switch c.Cmd {
+	if selectionErr != nil {
+		return false, reject(selectionErr.Error())
+	}
+	if operation == "" {
+		return false, reject("Missing cmd.")
+	}
+	// Keep legacy typed validation for non-publish commands. This decode cannot
+	// overwrite the exact selector or correlation ID.
+	if operation != "publish" && json.Unmarshal(line, &c) != nil {
+		return false, invalidJSON()
+	}
+	switch operation {
 	case "hello":
 		if string(c.Protocol) != "2" {
 			return false, reject("Unsupported protocol: " + string(c.Protocol))
@@ -451,6 +475,30 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 			return false, reject("Invalid screen share policy.")
 		}
 		return false, b.setMediaPolicy(c, strings.EqualFold(strings.TrimSpace(policy.Mode), "catch_up_only"), policy.Generation, policy.FlushQueued)
+	case "publish":
+		var topic string
+		if raw := fields["topic"]; raw != nil && json.Unmarshal(raw, &topic) != nil {
+			return false, invalidJSON()
+		}
+		topic = trimJSWhitespace(topic)
+		if topic == "" {
+			return false, reject("topic is required.")
+		}
+		payload, reason := decodePublishPayload(fields["payloadBase64"])
+		if reason != "" {
+			return false, reject(reason)
+		}
+		if b.current == nil {
+			return false, reject("Not connected.")
+		}
+		lane, ok := b.current.lanes[0].(Publisher)
+		if !ok {
+			return false, reject("Client method not available: publish")
+		}
+		if err := lane.Publish(topic, payload, true); err != nil {
+			return false, reject("publish failed.")
+		}
+		return false, b.emit(ack(c))
 	case "subscribe", "unsubscribe":
 		topic := trimJSWhitespace(c.Topic)
 		if topic == "" {
@@ -459,7 +507,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		if b.current == nil {
 			return false, reject("Not connected.")
 		}
-		if c.Cmd == "subscribe" {
+		if operation == "subscribe" {
 			if err := b.current.lanes[0].Subscribe(topic); err != nil {
 				return false, reject("subscribe failed.")
 			}
@@ -482,7 +530,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	case "shutdown":
 		return true, nil
 	default:
-		return false, reject("Unsupported cmd: " + c.Cmd)
+		return false, reject("Unsupported cmd: " + operation)
 	}
 }
 
