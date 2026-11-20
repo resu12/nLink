@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -139,6 +141,63 @@ func TestControlSendTimeoutSetting(t *testing.T) {
 		if got := controlSendTimeout(); got != time.Duration(ms)*time.Millisecond {
 			t.Errorf("setting %q: got %s, want %d ms", raw, got, ms)
 		}
+	}
+}
+
+func TestControlSummaryPayloadRateAndTimeout(t *testing.T) {
+	const key = "NLINK_NKN_CONTROL_SEND_TIMEOUT_MS"
+	for _, tc := range []struct {
+		name, override string
+		timeoutMs      int
+	}{{"default", "", 5000}, {"override", "1000", 1000}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(key, tc.override)
+			if tc.override == "" {
+				requireOK(t, os.Unsetenv(key)) // An empty setting is not the default.
+			}
+			synctest.Test(t, func(t *testing.T) {
+				var out, diag bytes.Buffer
+				lane := &recordingLane{}
+				b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+					if id == "control" {
+						return lane
+					}
+					return &recordingLane{}
+				})
+				requireOK(t, b.connect(command{Identifier: "control"}))
+				defer b.closeSession()
+				out.Reset()
+				stop := b.startControlSummaryMonitor()
+				defer stop()
+				payload := []byte{7, 11, 13, 17, 19}
+				frame := sendFrameTo("loopback.fixture", payload)
+				frame[3] = 0 // binary control lane
+				requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
+				synctest.Wait()
+				for _, want := range []struct{ frames, bytes, rate int }{{1, 5, 3}, {0, 0, 0}} {
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					var w record
+					requireOK(t, json.Unmarshal(out.Bytes(), &w))
+					out.Reset()
+					if w["event"] != "bridge_control_send_summary" || w["sample_window_ms"] != float64(2000) ||
+						w["frames_sent"] != float64(want.frames) || w["payload_bytes_sent"] != float64(want.bytes) || w["send_failures"] != float64(0) {
+						t.Fatalf("unexpected control window: %v", w)
+					}
+					if w["payload_bytes_per_second"] != float64(want.rate) || w["send_timeout_ms"] != float64(tc.timeoutMs) {
+						t.Errorf("rate/timeout = %v/%v, want %d/%d", w["payload_bytes_per_second"], w["send_timeout_ms"], want.rate, tc.timeoutMs)
+					}
+					for name := range w {
+						if strings.HasPrefix(name, "transient_not_ready_") {
+							t.Errorf("unexpected control field %s", name)
+						}
+					}
+				}
+				if !slices.Equal(lane.destinations, []string{"loopback.fixture"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], payload) || diag.Len() != 0 {
+					t.Fatalf("SDK calls %v, payloads %v, diagnostics %q", lane.destinations, lane.sent, &diag)
+				}
+			})
+		})
 	}
 }
 

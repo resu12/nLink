@@ -92,11 +92,13 @@ func (w *controlSendWindow) take() record {
 	}
 	r := record{"event": "bridge_control_send_summary", "sample_window_ms": controlSampleWindow.Milliseconds(),
 		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears,
-		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight, "oldest_queued_age_ms": oldestAgeMs}
+		"payload_bytes_per_second": int64(math.Round(float64(w.bytes) / controlSampleWindow.Seconds())),
+		"queue_depth":              w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight, "oldest_queued_age_ms": oldestAgeMs}
 	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
 	ingress, waits, starts, durations := w.frameToEnqueueMs, w.queueWaitMs, w.startDelayMs, w.sendDurationMs
 	w.frameToEnqueueMs, w.queueWaitMs, w.startDelayMs, w.sendDurationMs = nil, nil, nil, nil
 	w.mu.Unlock() // Sort the completed window without holding up control dispatch.
+	r["send_timeout_ms"] = controlSendTimeout().Milliseconds()
 	r["binary_send_frame_observed_to_queue_enqueue_avg_ms"], r["binary_send_frame_observed_to_queue_enqueue_median_ms"],
 		r["binary_send_frame_observed_to_queue_enqueue_p95_ms"], r["binary_send_frame_observed_to_queue_enqueue_max_ms"] = bulkDurationStats(ingress)
 	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],

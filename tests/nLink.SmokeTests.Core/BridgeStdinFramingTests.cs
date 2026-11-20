@@ -242,17 +242,23 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(expected, w.GetProperty($"binary_send_frame_observed_to_queue_enqueue_{stat}_ms").GetInt32());
     }
 
-    [Fact]
-    public async Task NodeControlSummary_ImmediateSendHasZeroStartDelay()
+    [Theory]
+    [InlineData(null, 5000)]
+    [InlineData("1000", 1000)]
+    public async Task NodeControlSummary_ImmediateSendHasZeroStartDelay(string? timeoutOverride, int expectedTimeoutMs)
     {
         var info = NodeReference(receiveFixture: true);
+        if (timeoutOverride is null)
+            info.Environment.Remove("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS");
+        else
+            info.Environment["NLINK_NKN_CONTROL_SEND_TIMEOUT_MS"] = timeoutOverride;
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
         info.Environment["NLINK_FIXTURE_TRACE_CONTROL_SENDS"] = "1";
         await using var child = await FramingChild.StartAsync(info);
         var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>();
         var control = frames.Where(f => f.Channel == NknBridgeChannel.Control);
         var summaries = WithTextField(child.Output, "event", "bridge_control_send_summary");
-        byte[] payload = [7, 11];
+        byte[] payload = [7, 11, 13, 17, 19];
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", payload, NknBridgeChannel.Control));
         await child.WaitAsync(() => control.Any(f => f.PrimaryText == "loopback.fixture"));
         foreach (var (window, timing, sent) in new[] { (1, 0, 1), (2, -1, 0) })
@@ -263,6 +269,9 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             AssertControlFrameToEnqueue(w, timing);
             AssertControlSendStartDelay(w, timing);
             AssertControlSendDuration(w, timing, timing);
+            Assert.Equal(sent == 1 ? 3 : 0, w.GetProperty("payload_bytes_per_second").GetInt32());
+            Assert.Equal(expectedTimeoutMs, w.GetProperty("send_timeout_ms").GetInt32());
+            Assert.DoesNotContain(w.EnumerateObject(), p => p.Name.StartsWith("transient_not_ready_", StringComparison.Ordinal));
             foreach (var stat in new[] { "avg", "median", "p95", "max" })
                 Assert.Equal(timing, w.GetProperty($"queue_enqueue_to_queue_dequeue_{stat}_ms").GetInt32());
             Assert.Equal((sent, sent * payload.Length, 0),
