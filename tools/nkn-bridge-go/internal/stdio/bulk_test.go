@@ -693,6 +693,7 @@ func TestRunStdoutFailureInterruptsBlockedBulkEntry(t *testing.T) {
 }
 
 func TestDefaultBulkStartsOnFirstValidFrameAndUnusedReconnectStaysQuiet(t *testing.T) {
+	t.Setenv("NLINK_NKN_BULK_SEND_MODE", "")
 	synctest.Test(t, func(t *testing.T) {
 		var out, diag bytes.Buffer
 		b := newBridge(&out, bufferSink{&diag}, func(string) Lane { return &recordingLane{} })
@@ -758,6 +759,46 @@ func TestConnectBulkConcurrencyKeepsUnusedReplacementQuiet(t *testing.T) {
 		synctest.Wait()
 		if b.current.bulk != nil || b.current.connectBulkSlots != 4 || out.Len() != before || bytes.Count(out.Bytes(), marker) != 1 {
 			t.Fatal("plain reconnect inherited the override, flushed an empty window, or emitted while unused")
+		}
+	})
+}
+
+func TestConnectSingleModeIsCapturedWithoutStartingSampler(t *testing.T) {
+	const env = "NLINK_NKN_BULK_SEND_MODE"
+	t.Setenv(env, "single")
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		b := newBridge(&out, bufferSink{io.Discard}, func(string) Lane { return &recordingLane{} })
+		defer b.closeSession()
+		connect := command{Cmd: "connect", Identifier: "same"}
+		requireOK(t, b.connect(connect))
+		t.Setenv(env, "") // The first frame must still use the mode selected at connect.
+		send := func() {
+			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("peer", []byte{1})))))
+			synctest.Wait()
+		}
+		send()
+		if q := b.current.bulk; q.selection == nil || q.selection.mode != "single" || q.counts.fallback != 1 || q.counts.fanout != 1 {
+			t.Fatal("single on a lane without subclients must fall back once")
+		}
+		time.Sleep(bulkSampleWindow)
+		synctest.Wait()
+		t.Setenv(env, " SINGLE-CLIENT ")
+		requireOK(t, b.connect(connect))
+		before := out.Len()
+		time.Sleep(2 * bulkSampleWindow)
+		synctest.Wait()
+		if b.current.bulk != nil || out.Len() != before || bytes.Count(out.Bytes(), []byte(`"event":"bridge_bulk_send_summary"`)) != 1 {
+			t.Fatal("unused single-mode reconnect produced bulk activity or an empty retirement summary")
+		}
+		if selection := b.current.connectBulkSelection; selection == nil || selection.mode != "single" {
+			t.Fatal("replacement did not select single mode")
+		}
+		_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"fanout","concurrency":1}`))
+		requireOK(t, err)
+		send()
+		if q := b.current.bulk; q.selection != nil || q.counts.fallback != 0 || q.counts.fanout != 1 || q.concurrency != 1 {
+			t.Fatal("explicit fanout did not replace the initial single selection")
 		}
 	})
 }

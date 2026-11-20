@@ -319,7 +319,25 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
         await ConnectRoundRobinFixtureAsync(child);
         await SetBulkModeAsync(child, "single", 4);
-        const string healthy = "single-peer.fixture", rejectFirst = "rr-reject-original.fixture";
+        await ExerciseSingleBulkSendsAsync(child, 4);
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkSingle_EnvironmentSelectsFirstSortedClientWithoutPolicyCommand(string implementation)
+    {
+        var info = TranscriptStart(implementation, receiveFixture: true);
+        info.Environment["NLINK_NKN_BULK_SEND_MODE"] = "single";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","id":"connect","identifier":"round-robin-fixture","bulkSendConcurrency":2}""" + "\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        await ExerciseSingleBulkSendsAsync(child, 2);
+        Assert.Empty(WithTextField(child.Output, "cmd", "setBulkSendPolicy"));
+    }
+
+    private static async Task ExerciseSingleBulkSendsAsync(FramingChild child, int slots)
+    {
+        const string healthy = "loopback.fixture", rejectFirst = "rr-reject-original.fixture";
         byte[][] payloads = [[0, 255], [1, 10], [2, 13, 128]];
         await child.WriteAsync(payloads.SelectMany((p, i) =>
             BridgeBinaryProtocol.BuildSendFrame(i == 2 ? rejectFirst : healthy, p, NknBridgeChannel.Bulk)).ToArray());
@@ -327,6 +345,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
         await child.WaitAsync(() => Total("frames_sent") >= 3 || Total("send_failures") > 0);
         AssertBulkQueueDrained(child);
+        var drained = WithTextField(child.Output, "event", "bulk_queue_state").Last();
+        Assert.Equal(slots, drained.GetProperty("effectiveConcurrency").GetInt32());
         await child.ShutdownAsync();
         Assert.Collection(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>(),
             f => AssertBulkSdkCall(f, "", healthy, payloads[0]),
@@ -336,10 +356,12 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
         {
             Assert.Equal("single", s.GetProperty("send_mode").GetString());
-            Assert.Equal(4, s.GetProperty("configured_concurrency").GetInt32());
+            Assert.Equal(slots, s.GetProperty("configured_concurrency").GetInt32());
         });
         Assert.Equal(3, Total("frames_enqueued"));
         Assert.Equal(3, Total("frames_sent"));
+        Assert.Equal(7, Total("payload_bytes_enqueued"));
+        Assert.Equal(7, Total("payload_bytes_sent"));
         Assert.Equal(2, Total("send_mode_single_frames"));
         Assert.Equal(1, Total("send_mode_fallback_frames"));
         Assert.Equal(1, Total("send_mode_fanout_frames"));

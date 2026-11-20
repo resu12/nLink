@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -52,13 +53,14 @@ func awaitSend(wait func() error, err error) error {
 var channels = [...]string{"control", "media", "bulk"}
 
 type session struct {
-	lanes             [3]Lane
-	controlIdentifier string
-	addresses         [3]string
-	readyEmitted      bool
-	media             mediaQueue
-	connectBulkSlots  int        // Initial limit for this connection, not a request to start the queue.
-	bulk              *bulkQueue // Created on a valid binary bulk frame or an explicit policy command.
+	lanes                [3]Lane
+	controlIdentifier    string
+	addresses            [3]string
+	readyEmitted         bool
+	media                mediaQueue
+	connectBulkSlots     int // Initial limit for this connection, not a request to start the queue.
+	connectBulkSelection *bulkSelection
+	bulk                 *bulkQueue // Created on a valid binary bulk frame or an explicit policy command.
 }
 
 type bridge struct {
@@ -353,6 +355,11 @@ func (b *bridge) connect(c command) error {
 			}
 		}
 		s.lanes[i] = b.newLane(id)
+	}
+	switch jsLowerForASCIIKeywords(trimJSWhitespace(os.Getenv("NLINK_NKN_BULK_SEND_MODE"))) {
+	case "single", "single_client", "single-client", "singleclient":
+		sender, _ := s.lanes[2].(bulkSubclientSender)
+		s.connectBulkSelection = &bulkSelection{mode: "single", sender: sender}
 	}
 	b.lockPublication()
 	b.current = s
