@@ -18,6 +18,8 @@ func TestUnsupportedBulkPoliciesLeaveFanoutIntact(t *testing.T) {
 	requireOK(t, err)
 	for _, policy := range []string{
 		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"fanout","concurrency":4}`,
+		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"single","concurrency":0}`,
+		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"single","concurrency":9}`,
 		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"round_robin","concurrency":2}`,
 		`{"cmd":"setBulkSendPolicy","id":"bad","mode":"round_robin","concurrency":4}`, // Lane lacks the selected-send API.
 	} {
@@ -26,7 +28,7 @@ func TestUnsupportedBulkPoliciesLeaveFanoutIntact(t *testing.T) {
 		requireOK(t, err)
 		var reply record
 		requireOK(t, json.Unmarshal(out.Bytes(), &reply))
-		if reply["event"] != "error" || reply["id"] != "bad" || b.current.bulk.concurrency != 2 || b.current.bulk.rotation != nil {
+		if reply["event"] != "error" || reply["id"] != "bad" || b.current.bulk.concurrency != 2 || b.current.bulk.selection != nil {
 			t.Fatalf("policy changed after rejection: %s => %v", policy, reply)
 		}
 	}

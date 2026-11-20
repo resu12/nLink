@@ -12,6 +12,7 @@ import (
 
 const (
 	roundRobinSlots  = 4
+	maxBulkSlots     = 8
 	bulkSampleWindow = 2 * time.Second
 	firstBulkBackoff = 100 * time.Millisecond
 	maxBulkBackoff   = 750 * time.Millisecond
@@ -27,15 +28,16 @@ type bulkItem struct {
 }
 
 type bulkStart struct {
-	item     bulkItem
-	entered  chan struct{}
-	rotation *bulkRotation
-	fellBack bool
+	item      bulkItem
+	entered   chan struct{}
+	selection *bulkSelection
+	fellBack  bool
 }
 
 // The ordered starter owns the cursor. Each policy installation gets its own
 // cursor so entries reserved under an earlier policy cannot advance its replacement.
-type bulkRotation struct {
+type bulkSelection struct {
+	mode   string
 	sender bulkSubclientSender
 	cursor int
 }
@@ -46,7 +48,10 @@ type bulkSubclientSender interface {
 	BeginSendWithClient(id, destination string, payload []byte, noReply bool) (func() error, error)
 }
 
-func (r *bulkRotation) nextIDs() []string {
+func (r *bulkSelection) nextIDs() []string {
+	if r.sender == nil {
+		return nil
+	}
 	ids := slices.Clone(r.sender.ReadyClientIDs())
 	if len(ids) == 0 {
 		return nil
@@ -55,20 +60,23 @@ func (r *bulkRotation) nextIDs() []string {
 	slices.SortFunc(ids, func(a, b string) int {
 		return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
 	})
+	if r.mode == "single" {
+		return ids[:1]
+	}
 	i := r.cursor % len(ids)
 	r.cursor = (i + 1) % len(ids)
 	return slices.Concat(ids[i:], ids[:i])
 }
 
 type bulkSendCounts struct {
-	enqueued, roundRobin, fanout, fallback, failures int
-	payloadBytesEnqueued, payloadBytesSent           int64
+	enqueued, single, roundRobin, fanout, fallback, failures int
+	payloadBytesEnqueued, payloadBytesSent                   int64
 }
 
 // Unlike media, bulk congestion is not an eviction policy.
 type bulkQueue struct {
 	concurrency      int
-	rotation         *bulkRotation
+	selection        *bulkSelection
 	counts           bulkSendCounts
 	waiting          []bulkItem
 	retryAt          time.Time
@@ -113,8 +121,8 @@ func (q *bulkQueue) takeSendSummary() record {
 	w := q.counts
 	q.counts = bulkSendCounts{}
 	mode := "fanout"
-	if q.rotation != nil {
-		mode = "round_robin"
+	if q.selection != nil {
+		mode = q.selection.mode
 	}
 	// Like Node, normalize by the nominal interval even for a retirement flush.
 	payloadRate := func(n int64) int64 { return int64(math.Round(float64(n) / bulkSampleWindow.Seconds())) }
@@ -125,21 +133,21 @@ func (q *bulkQueue) takeSendSummary() record {
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
 		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
 		"payload_bytes_per_second":          payloadRate(w.payloadBytesSent), "sample_window_ms": bulkSampleWindow.Milliseconds(),
-		"frames_sent": w.roundRobin + w.fanout, "send_mode_round_robin_frames": w.roundRobin,
+		"frames_sent": w.single + w.roundRobin + w.fanout, "send_mode_single_frames": w.single, "send_mode_round_robin_frames": w.roundRobin,
 		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
 }
 
-func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, rotation *bulkRotation) error {
+func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, selection *bulkSelection) error {
 	b.lockPublication()
 	defer b.unlockPublication()
 	if s.bulk == nil {
-		s.bulk = &bulkQueue{stop: make(chan struct{}), reserved: make(chan bulkStart, roundRobinSlots), starterDone: make(chan struct{})}
+		s.bulk = &bulkQueue{stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
 		s.bulk.workers.Add(2)
 		go b.sampleBulkAge(s)
 		go b.startBulkInOrder(s)
 	}
 	s.bulk.concurrency = concurrency
-	s.bulk.rotation = rotation
+	s.bulk.selection = selection
 	if err := b.emitLocked(s.bulk.snapshot(0)); err != nil {
 		return err
 	}
@@ -219,7 +227,7 @@ func (b *bridge) fillBulkSlotsLocked(s *session) error {
 		if err := b.emitLocked(q.snapshot(0)); err != nil {
 			return err
 		}
-		start := bulkStart{item: item, entered: make(chan struct{}), rotation: q.rotation}
+		start := bulkStart{item: item, entered: make(chan struct{}), selection: q.selection}
 		q.lastEntry = start.entered
 		q.reserved <- start // Never blocks: each reserved item already occupies a slot.
 	}
@@ -243,8 +251,8 @@ func (b *bridge) startBulkInOrder(s *session) {
 			}
 			var wait func() error
 			var err error
-			if start.rotation != nil {
-				wait, err = b.beginRoundRobin(s, &start)
+			if start.selection != nil {
+				wait, err = b.beginSelectedBulkSend(s, &start)
 			} else {
 				wait, err = s.lanes[2].BeginSend(start.item.destination, start.item.payload)
 			}
@@ -265,8 +273,8 @@ func (b *bridge) startBulkInOrder(s *session) {
 
 // Reserve the sequence and enter its first SDK call on the ordered starter.
 // Subsequent choices wait only on this frame, not on the starter or another slot.
-func (b *bridge) beginRoundRobin(s *session, start *bulkStart) (func() error, error) {
-	r := start.rotation
+func (b *bridge) beginSelectedBulkSend(s *session, start *bulkStart) (func() error, error) {
+	r := start.selection
 	ids := r.nextIDs()
 	send := func(id string) (func() error, error) {
 		return r.sender.BeginSendWithClient(id, start.item.destination, start.item.payload, true)
@@ -280,7 +288,10 @@ func (b *bridge) beginRoundRobin(s *session, start *bulkStart) (func() error, er
 		start.fellBack = true
 		s.bulk.counts.fallback++
 		b.unlockPublication()
-		return r.sender.BeginDirectSend(start.item.destination, start.item.payload, true)
+		if sender, ok := s.lanes[2].(DirectSender); ok {
+			return sender.BeginDirectSend(start.item.destination, start.item.payload, true)
+		}
+		return s.lanes[2].BeginSend(start.item.destination, start.item.payload)
 	}
 	if len(ids) == 0 {
 		return fallback()
@@ -352,8 +363,10 @@ func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
 	if sendErr == nil {
 		// Reconnect joins this worker before flushing its queue's final counts.
 		q.counts.payloadBytesSent += int64(len(item.payload))
-		if start.rotation == nil || start.fellBack {
+		if start.selection == nil || start.fellBack {
 			q.counts.fanout++
+		} else if start.selection.mode == "single" {
+			q.counts.single++
 		} else {
 			q.counts.roundRobin++
 		}

@@ -820,7 +820,7 @@ func TestSingleSlotBulkAgeAndRetirement(t *testing.T) {
 			t.Fatalf("unexpected first fanout sample: %v", window)
 		}
 
-		for _, unsupported := range []string{`{"cmd":"setBulkSendPolicy","mode":"single","concurrency":1}`,
+		for _, unsupported := range []string{`{"cmd":"setBulkSendPolicy","mode":"redundant2","concurrency":1}`,
 			`{"cmd":"setBulkSendPolicy","mode":"fanout","concurrency":4}`} {
 			_, err := b.dispatch([]byte(unsupported))
 			requireOK(t, err)
@@ -832,10 +832,17 @@ func TestSingleSlotBulkAgeAndRetirement(t *testing.T) {
 		}
 		requireOK(t, b.connect(connect))
 		dec := json.NewDecoder(&out)
-		var cleared, idle, ack record
+		var cleared, idle, retired, ack record
 		requireOK(t, dec.Decode(&cleared))
 		requireOK(t, dec.Decode(&idle))
+		requireOK(t, dec.Decode(&retired))
 		requireOK(t, dec.Decode(&ack))
+		// The held zero-byte send settles successfully in Close, after the last tick.
+		if retired["event"] != "bridge_bulk_send_summary" || retired["send_mode"] != "fanout" ||
+			retired["frames_enqueued"] != float64(0) || retired["frames_sent"] != float64(1) ||
+			retired["send_mode_fanout_frames"] != float64(1) || retired["payload_bytes_sent"] != float64(0) {
+			t.Fatalf("expected one completed zero-byte fanout at retirement: %v", retired)
+		}
 		if cleared["event"] != "bulk_queue_state" || cleared["clearedSinceLast"] != float64(1) ||
 			cleared["queueDepth"] != float64(0) || cleared["inFlight"] != float64(1) || cleared["inFlightBytes"] != float64(0) ||
 			idle["event"] != "bulk_queue_state" || idle["clearedSinceLast"] != float64(0) || idle["inFlight"] != float64(0) ||

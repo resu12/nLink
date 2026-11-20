@@ -303,6 +303,76 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal(0, Total(field));
     }
 
+    private static async Task SetBulkSingleAsync(FramingChild child, int concurrency)
+    {
+        await child.WriteAsync(Encoding.UTF8.GetBytes(
+            $$"""{"cmd":"setBulkSendPolicy","id":"single","mode":"single","concurrency":{{concurrency}}}""" + "\n")
+            .Concat(Ping("after-single-policy")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-single-policy"));
+        Assert.Single(WithTextField(WithTextField(child.Output, "id", "single"), "event", "ok"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkSingle_FirstSortedClientEveryFrameAndDirectFanoutOnRejection(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await ConnectRoundRobinFixtureAsync(child);
+        await SetBulkSingleAsync(child, 4);
+        const string healthy = "single-peer.fixture", rejectFirst = "rr-reject-original.fixture";
+        byte[][] payloads = [[0, 255], [1, 10], [2, 13, 128]];
+        await child.WriteAsync(payloads.SelectMany((p, i) =>
+            BridgeBinaryProtocol.BuildSendFrame(i == 2 ? rejectFirst : healthy, p, NknBridgeChannel.Bulk)).ToArray());
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
+        await child.WaitAsync(() => Total("frames_sent") >= 3 || Total("send_failures") > 0);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+        Assert.Collection(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>(),
+            f => AssertBulkSdkCall(f, "", healthy, payloads[0]),
+            f => AssertBulkSdkCall(f, "", healthy, payloads[1]),
+            f => AssertBulkSdkCall(f, "", rejectFirst, payloads[2]),
+            f => AssertBulkSdkCall(f, null, rejectFirst, payloads[2]));
+        Assert.All(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
+        {
+            Assert.Equal("single", s.GetProperty("send_mode").GetString());
+            Assert.Equal(4, s.GetProperty("configured_concurrency").GetInt32());
+        });
+        Assert.Equal(3, Total("frames_enqueued"));
+        Assert.Equal(3, Total("frames_sent"));
+        Assert.Equal(2, Total("send_mode_single_frames"));
+        Assert.Equal(1, Total("send_mode_fallback_frames"));
+        Assert.Equal(1, Total("send_mode_fanout_frames"));
+        Assert.Equal(0, Total("send_mode_round_robin_frames"));
+        Assert.Equal(0, Total("send_failures"));
+        Assert.Equal(0, child.CountEvent("bulk_transient_not_ready"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkSingle_NoSubclientApiUsesOrdinaryBulkSend(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await SetBulkSingleAsync(child, 8);
+        byte[] payload = [0, 10, 255];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", payload, NknBridgeChannel.Bulk));
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
+        await child.WaitAsync(() => Total("frames_sent") >= 1 || Total("send_failures") > 0);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+        var echo = Assert.Single(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>());
+        Assert.Equal(NknBridgeChannel.Bulk, echo.Channel);
+        Assert.Equal("loopback.fixture", echo.PrimaryText);
+        Assert.Equal(payload, echo.Payload);
+        Assert.Equal(1, Total("frames_enqueued"));
+        Assert.Equal(1, Total("frames_sent"));
+        Assert.Equal(1, Total("send_mode_fallback_frames"));
+        Assert.Equal(1, Total("send_mode_fanout_frames"));
+        Assert.Equal(0, Total("send_mode_single_frames"));
+        Assert.Equal(0, Total("send_failures"));
+    }
+
     public static IEnumerable<object[]> BulkRejectionCases() =>
         from child in TranscriptChildren()
         from variant in new[] { false, true }
