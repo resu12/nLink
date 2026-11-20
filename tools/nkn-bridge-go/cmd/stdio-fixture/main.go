@@ -44,6 +44,9 @@ func newFixtureLanes() func(string) stdio.Lane {
 		}
 		l.gates = gates
 		next = (next + 1) % 3
+		if l.heldLane == "bulk" && id == "round-robin-fixture-bulk" {
+			return roundRobinLane{l}
+		}
 		if id == "no-unsubscribe-fixture" && l.heldLane == "" {
 			return struct {
 				stdio.Lane
@@ -58,6 +61,45 @@ func newFixtureLanes() func(string) stdio.Lane {
 func (l *fixtureLane) Start(ready func(string) error, receive func(string, string, []byte) error, disconnected func(bool) error) error {
 	l.receive, l.disconnected = receive, disconnected
 	return ready(l.id + ".fixture")
+}
+
+type roundRobinLane struct{ *fixtureLane }
+
+func (l roundRobinLane) ReadyClientIDs() []string { return []string{"sub-2", "", "sub-10"} }
+
+func (l roundRobinLane) BeginSendWithClient(id, dst string, data []byte, noReply bool) (func() error, error) {
+	select {
+	case <-l.stopped:
+		return nil, errors.New("fixture lane closed")
+	default:
+	}
+	args, err := json.Marshal([]any{id, dst, data != nil, data, map[string]bool{"noReply": noReply}})
+	if err != nil {
+		return nil, err
+	}
+	if err := l.receive("bulk-subclient-call.fixture", "", args); err != nil {
+		return nil, err
+	}
+	if dst == "rr-reject-all.fixture" || (dst == "rr-reject-original.fixture" && id == "") {
+		return func() error { return errors.New("fixture subclient refused") }, nil
+	}
+	return nil, nil
+}
+
+func (l roundRobinLane) BeginDirectSend(dst string, data []byte, noReply bool) (func() error, error) {
+	if dst != "rr-reject-all.fixture" && dst != "rr-reject-original.fixture" {
+		return l.fixtureLane.BeginDirectSend(dst, data, noReply)
+	}
+	select {
+	case <-l.stopped:
+		return nil, errors.New("fixture lane closed")
+	default:
+	}
+	args, err := json.Marshal([]any{dst, data != nil, data, map[string]bool{"noReply": noReply}})
+	if err != nil {
+		return nil, err
+	}
+	return nil, l.receive("bulk-fanout-call.fixture", "", args)
 }
 
 func (l *fixtureLane) Subscribe(topic string) error {

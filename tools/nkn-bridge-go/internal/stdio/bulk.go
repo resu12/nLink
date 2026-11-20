@@ -2,13 +2,15 @@ package stdio
 
 import (
 	"errors"
+	"io"
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 const (
-	maxBulkSlots     = 2
+	roundRobinSlots  = 4
 	firstBulkBackoff = 100 * time.Millisecond
 	maxBulkBackoff   = 750 * time.Millisecond
 	maxBulkRetries   = 32
@@ -23,13 +25,46 @@ type bulkItem struct {
 }
 
 type bulkStart struct {
-	item    bulkItem
-	entered chan struct{}
+	item     bulkItem
+	entered  chan struct{}
+	rotation *bulkRotation
+	fellBack bool
 }
+
+// The ordered starter owns the cursor. Each policy installation gets its own
+// cursor so entries reserved under an earlier policy cannot advance its replacement.
+type bulkRotation struct {
+	sender bulkSubclientSender
+	cursor int
+}
+
+type bulkSubclientSender interface {
+	DirectSender // Ordinary send on the same bulk lane after all selected sends reject.
+	ReadyClientIDs() []string
+	BeginSendWithClient(id, destination string, payload []byte, noReply bool) (func() error, error)
+}
+
+func (r *bulkRotation) nextIDs() []string {
+	ids := slices.Clone(r.sender.ReadyClientIDs())
+	if len(ids) == 0 {
+		return nil
+	}
+	// JavaScript Array.sort compares strings by UTF-16 code units.
+	slices.SortFunc(ids, func(a, b string) int {
+		return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+	})
+	i := r.cursor % len(ids)
+	r.cursor = (i + 1) % len(ids)
+	return slices.Concat(ids[i:], ids[:i])
+}
+
+type bulkSendCounts struct{ enqueued, roundRobin, fanout, fallback, failures int }
 
 // Unlike media, bulk congestion is not an eviction policy.
 type bulkQueue struct {
 	concurrency      int
+	rotation         *bulkRotation
+	counts           bulkSendCounts
 	waiting          []bulkItem
 	retryAt          time.Time
 	retryWakePending bool
@@ -67,16 +102,35 @@ func (q *bulkQueue) retirementSnapshot(cleared int) record {
 	return r
 }
 
-func (b *bridge) enableBulkQueue(s *session, c command, concurrency int) error {
+// Consume a nonempty accounting window under publication, or after retirement
+// has joined the queue's sampler and workers.
+func (q *bulkQueue) takeSendSummary() record {
+	w := q.counts
+	if w == (bulkSendCounts{}) {
+		return nil
+	}
+	q.counts = bulkSendCounts{}
+	mode := "fanout"
+	if q.rotation != nil {
+		mode = "round_robin"
+	}
+	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
+		"configured_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
+		"frames_sent": w.roundRobin + w.fanout, "send_mode_round_robin_frames": w.roundRobin,
+		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
+}
+
+func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, rotation *bulkRotation) error {
 	b.lockPublication()
 	defer b.unlockPublication()
 	if s.bulk == nil {
-		s.bulk = &bulkQueue{stop: make(chan struct{}), reserved: make(chan bulkStart, maxBulkSlots), starterDone: make(chan struct{})}
+		s.bulk = &bulkQueue{stop: make(chan struct{}), reserved: make(chan bulkStart, roundRobinSlots), starterDone: make(chan struct{})}
 		s.bulk.workers.Add(2)
 		go b.sampleBulkAge(s)
 		go b.startBulkInOrder(s)
 	}
 	s.bulk.concurrency = concurrency
+	s.bulk.rotation = rotation
 	if err := b.emitLocked(s.bulk.snapshot(0)); err != nil {
 		return err
 	}
@@ -102,6 +156,9 @@ func (b *bridge) sampleBulkAge(s *session) {
 			if len(q.waiting) > 0 {
 				_ = b.emitLocked(q.snapshot(0)) // A failed protocol write interrupts Run.
 			}
+			if summary := q.takeSendSummary(); summary != nil {
+				_ = b.emitLocked(summary)
+			}
 			b.unlockPublication()
 		}
 	}
@@ -122,6 +179,7 @@ func (b *bridge) enqueueBulk(s *session, dst string, payload []byte) error {
 	q := s.bulk
 	q.waiting = append(q.waiting, bulkItem{queuedSend: queuedSend{dst, payload, time.Now()}})
 	q.bytes += len(payload)
+	q.counts.enqueued++
 	err := b.emitLocked(q.snapshot(0))
 	if err == nil {
 		err = b.fillBulkSlotsLocked(s)
@@ -153,7 +211,7 @@ func (b *bridge) fillBulkSlotsLocked(s *session) error {
 		if err := b.emitLocked(q.snapshot(0)); err != nil {
 			return err
 		}
-		start := bulkStart{item: item, entered: make(chan struct{})}
+		start := bulkStart{item: item, entered: make(chan struct{}), rotation: q.rotation}
 		q.lastEntry = start.entered
 		q.reserved <- start // Never blocks: each reserved item already occupies a slot.
 	}
@@ -175,19 +233,72 @@ func (b *bridge) startBulkInOrder(s *session) {
 			if !current {
 				return
 			}
-			wait, err := s.lanes[2].BeginSend(start.item.destination, start.item.payload)
+			var wait func() error
+			var err error
+			if start.rotation != nil {
+				wait, err = b.beginRoundRobin(s, &start)
+			} else {
+				wait, err = s.lanes[2].BeginSend(start.item.destination, start.item.payload)
+			}
 			if wait == nil || err != nil {
-				b.finishBulk(s, start.item, err) // An inline completion no longer owns a slot.
+				b.finishBulk(s, start, err) // An inline completion no longer owns a slot.
 			} else {
 				q.workers.Add(1)
 				go func() {
 					defer q.workers.Done()
-					b.finishBulk(s, start.item, wait())
+					err := wait()
+					b.finishBulk(s, start, err)
 				}()
 			}
 			close(start.entered)
 		}
 	}
+}
+
+// Reserve the sequence and enter its first SDK call on the ordered starter.
+// Subsequent choices wait only on this frame, not on the starter or another slot.
+func (b *bridge) beginRoundRobin(s *session, start *bulkStart) (func() error, error) {
+	r := start.rotation
+	ids := r.nextIDs()
+	send := func(id string) (func() error, error) {
+		return r.sender.BeginSendWithClient(id, start.item.destination, start.item.payload, true)
+	}
+	fallback := func() (func() error, error) {
+		b.lockPublication()
+		if b.current != s || b.out.failure() != nil {
+			b.unlockPublication()
+			return nil, io.ErrClosedPipe
+		}
+		start.fellBack = true
+		s.bulk.counts.fallback++
+		b.unlockPublication()
+		return r.sender.BeginDirectSend(start.item.destination, start.item.payload, true)
+	}
+	if len(ids) == 0 {
+		return fallback()
+	}
+	wait, err := send(ids[0])
+	if wait == nil && err == nil {
+		return nil, nil
+	}
+	return func() error {
+		if awaitSend(wait, err) == nil {
+			return nil
+		}
+		for _, id := range ids[1:] {
+			select {
+			case <-s.bulk.stop:
+				return io.ErrClosedPipe
+			case <-b.out.failed:
+				return b.out.failure()
+			default:
+			}
+			if awaitSend(send(id)) == nil {
+				return nil
+			}
+		}
+		return awaitSend(fallback())
+	}, nil
 }
 
 // Node keeps one wake pending even if another send succeeds or extends the hold.
@@ -222,11 +333,23 @@ func (b *bridge) wakeBulkRetry(s *session, deadline time.Time) {
 	}
 }
 
-func (b *bridge) finishBulk(s *session, item bulkItem, sendErr error) {
+func (b *bridge) finishBulk(s *session, start bulkStart, sendErr error) {
 	q := s.bulk
+	item := start.item
 	b.lockPublication()
 	defer b.unlockPublication()
-	if b.current != s || b.out.failure() != nil {
+	if b.out.failure() != nil {
+		return
+	}
+	if sendErr == nil {
+		// Reconnect joins this worker before flushing its queue's final counts.
+		if start.rotation == nil || start.fellBack {
+			q.counts.fanout++
+		} else {
+			q.counts.roundRobin++
+		}
+	}
+	if b.current != s {
 		return
 	}
 	if sendErr == nil {
@@ -248,6 +371,7 @@ func (b *bridge) finishBulk(s *session, item bulkItem, sendErr error) {
 			return
 		}
 	} else {
+		q.counts.failures++
 		b.unlockPublication()
 		_ = b.diagnostic("Bulk queue send failed: send rejected.\n")
 		b.lockPublication()

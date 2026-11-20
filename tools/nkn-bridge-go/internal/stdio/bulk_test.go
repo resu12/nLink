@@ -41,7 +41,7 @@ func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 				connect := command{Cmd: "connect", ConnectID: "same-id"}
 				requireOK(t, b.connect(connect))
 				old := b.current
-				requireOK(t, b.enableBulkQueue(old, command{}, 1))
+				requireOK(t, b.enableBulkQueue(old, command{}, 1, nil))
 				requireOK(t, b.enqueueBulk(old, "retry", []byte{10, 255}))
 				time.Sleep(99 * time.Millisecond)
 				out.Reset()
@@ -71,7 +71,7 @@ func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 					if out.Len() != 0 || len(lanes[2].sent) != 1 || len(lanes[5].sent) != 0 {
 						t.Fatal("retired retry wrote or entered a lane after replacement")
 					}
-					requireOK(t, b.enableBulkQueue(b.current, command{}, 1))
+					requireOK(t, b.enableBulkQueue(b.current, command{}, 1, nil))
 					requireOK(t, b.enqueueBulk(b.current, "survivor", nil))
 					if !slices.Equal(lanes[5].destinations, []string{"survivor"}) {
 						t.Fatal("replacement queue did not send")
@@ -109,7 +109,7 @@ func TestBulkSuccessiveRetriesResetBackoffAfterSuccess(t *testing.T) {
 		requireOK(t, b.connect(command{Identifier: "sequence"}))
 		defer b.closeSession()
 		s := b.current
-		requireOK(t, b.enableBulkQueue(s, command{}, 1))
+		requireOK(t, b.enableBulkQueue(s, command{}, 1, nil))
 		first, follower := []byte{0, 13, 255}, []byte{10, 128}
 		requireOK(t, b.enqueueBulk(s, "retry", first))
 		requireOK(t, b.enqueueBulk(s, "retry", follower))
@@ -149,7 +149,7 @@ func TestBulkCappedRetryDeadlinesAndExhaustion(t *testing.T) {
 		requireOK(t, b.connect(command{Identifier: "capped"}))
 		defer b.closeSession()
 		s := b.current
-		requireOK(t, b.enableBulkQueue(s, command{}, 1))
+		requireOK(t, b.enableBulkQueue(s, command{}, 1, nil))
 		exhausted, follower := []byte{0, 13, 255}, []byte{10, 128}
 		requireOK(t, b.enqueueBulk(s, "retry", exhausted))
 		requireOK(t, b.enqueueBulk(s, "retry", follower))
@@ -231,8 +231,113 @@ func newOverlapBulkTest(t *testing.T, output io.Writer, diag *bytes.Buffer) (*br
 		return &recordingLane{}
 	})
 	requireOK(t, b.connect(command{Identifier: "overlap"}))
-	requireOK(t, b.enableBulkQueue(b.current, command{}, 2))
+	requireOK(t, b.enableBulkQueue(b.current, command{}, 2, nil))
 	return b, lane
+}
+
+func TestBulkReconnectPreservesCompletedFrameExactlyOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sampled bool
+	}{{"before-tick", false}, {"after-tick", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var events, diag bytes.Buffer
+				b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
+					if p[0] == 0 {
+						return len(p), nil
+					} // Only decode JSON records below.
+					return events.Write(p)
+				}), &diag)
+				defer b.closeSession()
+				s := b.current
+				requireOK(t, b.enableBulkQueue(s, command{}, 1, nil))
+				requireOK(t, b.enqueueBulk(s, "success", []byte{1}))
+				lane.results["success"] <- nil
+				synctest.Wait()
+				requireOK(t, b.enqueueBulk(s, "retry", []byte{2}))    // Held until Close.
+				requireOK(t, b.enqueueBulk(s, "follower", []byte{3})) // Waiting, never admitted.
+				synctest.Wait()
+				if tc.sampled {
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+				}
+				marker := []byte(`"event":"bridge_bulk_send_summary"`)
+				if bytes.Contains(events.Bytes(), marker) != tc.sampled {
+					t.Fatal("reconnect did not start on the intended side of the sampling tick")
+				}
+				requireOK(t, b.connect(command{Identifier: "replacement"}))
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if n := bytes.Count(events.Bytes(), marker); n != 1 {
+					t.Fatalf("expected one old-session summary, got %d", n)
+				}
+				for dec := json.NewDecoder(&events); ; {
+					var r record
+					err := dec.Decode(&r)
+					if err == io.EOF {
+						break
+					}
+					requireOK(t, err)
+					if r["event"] == "bridge_bulk_send_summary" && (r["frames_enqueued"] != float64(3) ||
+						r["frames_sent"] != float64(1) || r["send_mode_fanout_frames"] != float64(1) ||
+						r["send_failures"] != float64(0) || r["send_mode"] != "fanout" || r["configured_concurrency"] != float64(1)) {
+						t.Fatalf("wrong retirement counts or policy: %v", r)
+					}
+				}
+				if !slices.Equal(lane.destinations, []string{"success", "retry"}) {
+					t.Fatalf("cleared send entered the old SDK: %v", lane.destinations)
+				}
+			})
+		})
+	}
+}
+
+func TestBulkReconnectCountsSuccessSettledAcrossRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events, diag bytes.Buffer
+		echoStarted, releaseEcho := make(chan struct{}), make(chan struct{})
+		b, lane := newOverlapBulkTest(t, writeFunc(func(p []byte) (int, error) {
+			if p[0] == 0 {
+				close(echoStarted)
+				<-releaseEcho
+				return len(p), nil
+			}
+			return events.Write(p)
+		}), &diag)
+		defer b.closeSession()
+		old := b.current
+		requireOK(t, b.enqueueBulk(old, "success", []byte{1}))
+		requireOK(t, b.enqueueBulk(old, "retry", []byte{2}))    // Held until Close.
+		requireOK(t, b.enqueueBulk(old, "follower", []byte{3})) // Never entered.
+		lane.results["success"] <- nil
+		<-echoStarted // The SDK echo holds the publication lock.
+		reconnected := make(chan error, 1)
+		go func() { reconnected <- b.connect(command{Identifier: "replacement"}) }()
+		synctest.Wait() // Reconnect is queued for that lock before finishBulk.
+		close(releaseEcho)
+		requireOK(t, <-reconnected)
+
+		summaries := 0
+		for dec := json.NewDecoder(&events); ; {
+			var r record
+			err := dec.Decode(&r)
+			if err == io.EOF {
+				break
+			}
+			requireOK(t, err)
+			if r["event"] == "bridge_bulk_send_summary" {
+				summaries++
+				if r["frames_enqueued"] != float64(3) || r["frames_sent"] != float64(1) ||
+					r["send_mode_fanout_frames"] != float64(1) || r["send_failures"] != float64(0) {
+					t.Fatalf("wrong counts for released, held and waiting frames: %v", r)
+				}
+			}
+		}
+		if summaries != 1 || !slices.Equal(lane.destinations, []string{"success", "retry"}) || diag.Len() != 0 {
+			t.Fatalf("retired queue: summaries=%d SDK entries=%v diagnostics=%q", summaries, lane.destinations, &diag)
+		}
+	})
 }
 
 func TestBulkOverlappingSuccessAdmitsRetryBeforeFollowerAndOldTimerDoesNotResend(t *testing.T) {
@@ -347,17 +452,31 @@ func TestBulkOldRetryWakeRespectsExtendedBackoff(t *testing.T) {
 		s := b.current
 		requireOK(t, b.enqueueBulk(s, "retry", []byte{1}))
 		requireOK(t, b.enqueueBulk(s, "follower", []byte{2}))
+		checkBackoff := func(delay, depth, active int) {
+			t.Helper()
+			want, err := json.Marshal(record{"event": "bulk_transient_not_ready", "attempt": 1,
+				"backoff_ms": delay, "queue_depth": depth, "in_flight": active})
+			requireOK(t, err)
+			if !bytes.HasPrefix(events.Bytes(), append(want, '\n')) {
+				t.Fatalf("missing backoff record %s: %s", want, &events)
+			}
+			events.Reset()
+		}
+		events.Reset()
 		lane.results["retry"] <- ErrBulkNotReady // Wake due at 100 ms.
 		synctest.Wait()
+		checkBackoff(100, 1, 2)
 		time.Sleep(50 * time.Millisecond)
 		lane.results["follower"] <- ErrBulkNotReady // Updated hold expires at 250 ms.
 		synctest.Wait()
-		events.Reset()
+		checkBackoff(200, 2, 1)
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
-		if !bytes.Contains(events.Bytes(), []byte(`"transientNotReadyRemainingMs":150`)) || len(lane.sent) != 2 {
+		wakes := bytes.Count(events.Bytes(), []byte(`"event":"bulk_queue_state"`))
+		if wakes == 0 || bytes.Count(events.Bytes(), []byte(`"transientNotReadyRemainingMs":150`)) != wakes || len(lane.sent) != 2 {
 			t.Fatalf("old wake ignored or bypassed the updated hold: %v / %s", lane.destinations, &events)
 		}
+		t.Logf("at 100 ms: %d queue snapshot(s), 150 ms remaining, no retry entered", wakes)
 		time.Sleep(150*time.Millisecond - time.Nanosecond)
 		synctest.Wait()
 		if len(lane.sent) != 2 {
@@ -404,7 +523,7 @@ func TestBulkSDKEntryFirstPayloadClaimsSharedDestination(t *testing.T) {
 		})
 		requireOK(t, b.connect(command{Identifier: "ordered"}))
 		defer b.closeSession()
-		requireOK(t, b.enableBulkQueue(b.current, command{}, 2))
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 2, nil))
 		first, second := make(chan error, 1), make(chan error, 1)
 		go func() { first <- b.enqueueBulk(b.current, "same", []byte{1}) }()
 		<-lane.firstEntered
@@ -448,7 +567,7 @@ func TestBulkEntryWaitReturnsStdoutFailureForUnstartedReservation(t *testing.T) 
 		})
 		requireOK(t, b.connect(command{Identifier: "ordered"}))
 		defer b.closeSession()
-		requireOK(t, b.enableBulkQueue(b.current, command{}, 2))
+		requireOK(t, b.enableBulkQueue(b.current, command{}, 2, nil))
 		first, second := make(chan error, 1), make(chan error, 1)
 		go func() { first <- b.enqueueBulk(b.current, "same", []byte{1}) }()
 		<-lane.firstEntered
@@ -566,11 +685,20 @@ func TestBulkHoldBeforePolicyNeverEntersSynchronousSend(t *testing.T) {
 }
 
 func TestBulkClearWriteCannotHoldOldSenderOrStartReplacementOnFailure(t *testing.T) {
+	checkBulkRetirementWriteFailure(t, []byte(`"clearedSinceLast":1`))
+}
+
+func TestBulkReconnectSummaryWriteFailurePreventsReplacement(t *testing.T) {
+	checkBulkRetirementWriteFailure(t, []byte(`"event":"bridge_bulk_send_summary"`))
+}
+
+func checkBulkRetirementWriteFailure(t *testing.T, failOn []byte) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		var lanes []*gatedMediaLane
 		entered, failWrite := make(chan struct{}), make(chan struct{})
 		b := newBridge(writeFunc(func(p []byte) (int, error) {
-			if bytes.Contains(p, []byte(`"clearedSinceLast":1`)) {
+			if bytes.Contains(p, failOn) {
 				close(entered)
 				<-failWrite
 				return 0, io.ErrClosedPipe
@@ -585,7 +713,7 @@ func TestBulkClearWriteCannotHoldOldSenderOrStartReplacementOnFailure(t *testing
 		connect := command{Cmd: "connect", ConnectID: "same-id"}
 		requireOK(t, b.connect(connect))
 		old := b.current
-		requireOK(t, b.enableBulkQueue(old, command{Cmd: "setBulkSendPolicy"}, 1))
+		requireOK(t, b.enableBulkQueue(old, command{Cmd: "setBulkSendPolicy"}, 1, nil))
 		requireOK(t, b.enqueueBulk(old, "hold", []byte{1}))
 		<-lanes[2].entered
 		requireOK(t, b.enqueueBulk(old, "queued", []byte{2}))
@@ -598,7 +726,7 @@ func TestBulkClearWriteCannotHoldOldSenderOrStartReplacementOnFailure(t *testing
 		select {
 		case <-joined:
 		default:
-			t.Error("old sender or sampler still running while the clear report is blocked")
+			t.Error("old sender or sampler still running while the retirement report is blocked")
 		}
 		for _, lane := range lanes {
 			if lane.closed != 1 {
@@ -638,12 +766,18 @@ func TestSingleSlotBulkAgeAndRetirement(t *testing.T) {
 		// No further commands or SDK callbacks. Age alone must publish pressure.
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		var aged record
-		requireOK(t, json.NewDecoder(&out).Decode(&aged))
+		var aged, window record
+		sample := json.NewDecoder(&out)
+		requireOK(t, sample.Decode(&aged))
 		if aged["event"] != "bulk_queue_state" || aged["queueDepth"] != float64(1) || aged["queuedBytes"] != float64(1) ||
 			aged["inFlight"] != float64(1) || aged["inFlightBytes"] != float64(0) || aged["oldestQueuedAgeMs"] != float64(2000) ||
 			aged["congested"] != true || aged["severe"] != true {
 			t.Fatalf("wrong age-only observation: %v", aged)
+		}
+		requireOK(t, sample.Decode(&window))
+		if window["event"] != "bridge_bulk_send_summary" || window["send_mode"] != "fanout" ||
+			window["frames_enqueued"] != float64(2) || window["frames_sent"] != float64(0) || sample.Decode(&window) != io.EOF {
+			t.Fatalf("unexpected first fanout sample: %v", window)
 		}
 
 		for _, unsupported := range []string{`{"cmd":"setBulkSendPolicy","mode":"single","concurrency":1}`,

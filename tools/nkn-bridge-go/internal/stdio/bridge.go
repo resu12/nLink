@@ -47,7 +47,7 @@ type session struct {
 	addresses         [3]string
 	readyEmitted      bool
 	media             mediaQueue
-	bulk              *bulkQueue // Only selected by an explicitly supported fanout policy.
+	bulk              *bulkQueue // Only selected by an explicitly supported bulk policy.
 }
 
 type bridge struct {
@@ -313,8 +313,16 @@ func (b *bridge) closeSession() error {
 }
 
 func (b *bridge) connect(c command) error {
+	retired := b.current
 	if err := b.closeSession(); err != nil {
 		return err
+	}
+	if retired != nil && retired.bulk != nil {
+		if summary := retired.bulk.takeSendSummary(); summary != nil {
+			if err := b.emit(summary); err != nil {
+				return err
+			}
+		}
 	}
 	base := trimJSWhitespace(c.Identifier)
 	s := &session{controlIdentifier: base}
@@ -462,17 +470,28 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	case "connect":
 		return false, b.connect(c)
 	case "setBulkSendPolicy":
-		var policy struct {
-			Mode        string
-			Concurrency int
+		var mode string
+		var concurrency int
+		if json.Unmarshal(fields["mode"], &mode) != nil || json.Unmarshal(fields["concurrency"], &concurrency) != nil {
+			return false, reject("Unsupported Go fixture bulk send policy.")
 		}
-		if err := json.Unmarshal(line, &policy); err != nil || policy.Mode != "fanout" || policy.Concurrency < 1 || policy.Concurrency > maxBulkSlots {
-			return false, reject("Go fixture supports only fanout with concurrency 1 or 2.")
+		fanout := mode == "fanout" && (concurrency == 1 || concurrency == 2)
+		roundRobin := mode == "round_robin" && concurrency == roundRobinSlots
+		if !fanout && !roundRobin {
+			return false, reject("Unsupported Go fixture bulk send policy.")
 		}
 		if b.current == nil {
 			return false, reject("Not connected.")
 		}
-		return false, b.enableBulkQueue(b.current, c, policy.Concurrency)
+		var rotation *bulkRotation
+		if roundRobin {
+			sender, ok := b.current.lanes[2].(bulkSubclientSender)
+			if !ok {
+				return false, reject("Bulk lane does not expose ready subclients.")
+			}
+			rotation = &bulkRotation{sender: sender}
+		}
+		return false, b.enableBulkQueue(b.current, c, concurrency, rotation)
 	case "setScreenSharePolicy":
 		var policy struct {
 			Mode        string

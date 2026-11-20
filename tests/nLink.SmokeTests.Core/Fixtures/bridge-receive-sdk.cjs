@@ -3,7 +3,7 @@
 const { registerHooks } = require('node:module');
 const { EventEmitter } = require('node:events');
 const { pathToFileURL } = require('node:url');
-// Only the overlap transcript advances time; the bridge still owns its timer and drain.
+// Only the overlap transcripts advance time; the bridge still owns its timer and drain.
 const retryClock = process.env.NLINK_FIXTURE_RETRY_CLOCK === '1' ? require('node:test').mock.timers : null;
 retryClock?.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
 registerHooks({
@@ -18,6 +18,7 @@ registerHooks({
 // Each connection's control lane releases its own independent media and bulk gates.
 let nextLane = 0;
 let nextGates;
+const rejectAllSubclients = new Set(['rr-reject-all.fixture', 'rr-fanout-refused.fixture', 'rr-fanout-not-ready-once.fixture']);
 exports.MultiClient = class extends EventEmitter {
   constructor({ identifier }) {
     super();
@@ -31,6 +32,18 @@ exports.MultiClient = class extends EventEmitter {
       if (nextLane === 2) nextGates = undefined;
     }
     nextLane = (nextLane + 1) % 3;
+    if (this.lane === 'bulk' && identifier === 'round-robin-fixture-bulk') {
+      // Advertise readiness and record SDK arguments; the bridge chooses the ID.
+      this.readyClientIDs = () => ['sub-2', '', 'sub-10'];
+      this.sendWithClient = async (id, dst, data, ...options) => {
+        await this.receive({
+          src: 'bulk-subclient-call.fixture',
+          data: Buffer.from(JSON.stringify([id, dst, Buffer.isBuffer(data), data.toString('base64'), ...options]))
+        });
+        if (rejectAllSubclients.has(dst) || (dst === 'rr-reject-original.fixture' && id === ''))
+          throw new Error('Fixture subclient refused.');
+      };
+    }
   }
   onConnect(handler) { setImmediate(() => { if (!this.closed) handler(); }); }
   onMessage(handler) { this.receive = handler; }
@@ -55,6 +68,25 @@ exports.MultiClient = class extends EventEmitter {
   }
   send(destination, data, ...options) {
     if (this.closed) throw new Error('fixture lane closed');
+    if (this.readyClientIDs && (rejectAllSubclients.has(destination) || destination === 'rr-reject-original.fixture')) {
+      const observed = this.receive({
+        src: 'bulk-fanout-call.fixture',
+        data: Buffer.from(JSON.stringify([destination, Buffer.isBuffer(data), data.toString('base64'), ...options]))
+      });
+      const refused = destination === 'rr-fanout-refused.fixture';
+      const firstNotReady = destination === 'rr-fanout-not-ready-once.fixture' && !this.fanoutNotReadyAttempted;
+      if (refused || firstNotReady) {
+        if (this.holdGate.has('bulk-fanout')) throw new Error('fanout gate already occupied');
+        if (firstNotReady) this.fanoutNotReadyAttempted = true;
+        return new Promise((_, reject) => {
+          this.holdGate.set('bulk-fanout', {
+            release: () => reject(new Error(refused ? 'Fixture fanout refused.' : 'Client not ready.')),
+            reject
+          });
+        });
+      }
+      return observed;
+    }
     if (destination === 'json-send.fixture' || destination === 'json-send-reject.fixture') {
       const args = Buffer.from(JSON.stringify([destination, Buffer.isBuffer(data), ...options]));
       this.receive({ src: 'json-send-enter.fixture', data: args });
@@ -67,10 +99,11 @@ exports.MultiClient = class extends EventEmitter {
     // A key identifies a synthetic send, not a scheduler slot. All four named
     // bulk sends can enter the SDK; the real bridge decides which ones may start.
     const gateCommand = /^(hold|release)-(media|bulk(?:-[1-4])?)\.fixture$/.exec(destination);
-    if (this.releaseGates && destination === 'not-ready-bulk-1.fixture') {
-      const held = this.releaseGates.bulk.get('bulk-1');
+    const rejectKey = /^not-ready-(bulk-[12])\.fixture$/.exec(destination)?.[1];
+    if (this.releaseGates && rejectKey) {
+      const held = this.releaseGates.bulk.get(rejectKey);
       if (!held) throw new Error('bulk gate not occupied');
-      this.releaseGates.bulk.delete('bulk-1');
+      this.releaseGates.bulk.delete(rejectKey);
       held.reject(new Error('Client not ready.'));
       return;
     }
@@ -79,7 +112,7 @@ exports.MultiClient = class extends EventEmitter {
       this.receive({ src: destination, data });
       return;
     }
-    const key = gateCommand?.[2];
+    const key = destination === 'release-bulk-fanout.fixture' ? 'bulk-fanout' : gateCommand?.[2];
     const lane = key === 'media' ? 'media' : 'bulk';
     if (gateCommand?.[1] === 'hold') {
       if (this.lane !== lane || this.holdGate.has(key)) throw new Error('lane gate unavailable');
@@ -91,7 +124,7 @@ exports.MultiClient = class extends EventEmitter {
         this.receive({ src: `entered-${key}.fixture`, data });
       });
     }
-    if (gateCommand?.[1] === 'release') {
+    if (gateCommand?.[1] === 'release' || key === 'bulk-fanout') {
       const gate = this.releaseGates?.[lane];
       const held = gate?.get(key);
       if (!held) throw new Error(`${lane} gate not occupied`);

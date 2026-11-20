@@ -271,6 +271,267 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fields) + "\n");
     }
 
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkRoundRobin_SelectsOneSortedReadySubclientPerFrameAndWraps(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await ConfigureBulkRoundRobinAsync(child);
+
+        const string dst = "round-robin-peer.fixture";
+        string[] expectedIds = ["", "sub-10", "sub-2", ""];
+        byte[][] payloads = [[0, 255], [1, 10], [2, 13], [3, 128]];
+        await child.WriteAsync(payloads.SelectMany(p => BridgeBinaryProtocol.BuildSendFrame(dst, p, NknBridgeChannel.Bulk)).ToArray());
+        IEnumerable<JsonElement> Summaries() => WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string field) => Summaries().Sum(s => s.GetProperty(field).GetInt32());
+        await child.WaitAsync(() => Total("frames_sent") >= payloads.Length);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+
+        var calls = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(payloads.Length, calls.Length);
+        for (int i = 0; i < calls.Length; i++)
+            AssertBulkSdkCall(calls[i], expectedIds[i], dst, payloads[i]);
+        Assert.All(Summaries().Where(s => s.GetProperty("frames_sent").GetInt32() > 0), s =>
+        {
+            Assert.Equal("round_robin", s.GetProperty("send_mode").GetString());
+            Assert.Equal(4, s.GetProperty("configured_concurrency").GetInt32());
+        });
+        foreach (var field in new[] { "frames_enqueued", "frames_sent", "send_mode_round_robin_frames" })
+            Assert.Equal(payloads.Length, Total(field));
+        foreach (var field in new[] { "send_mode_fallback_frames", "send_mode_fanout_frames", "send_failures" })
+            Assert.Equal(0, Total(field));
+    }
+
+    public static IEnumerable<object[]> BulkSubclientRejections() =>
+        from child in TranscriptChildren()
+        from rejectAll in new[] { false, true }
+        select new object[] { child[0], rejectAll };
+
+    [Theory]
+    [MemberData(nameof(BulkSubclientRejections))]
+    public async Task BulkRoundRobin_SubclientRejectionTriesNextAndFallsBackOnlyAfterExhaustion(string implementation, bool rejectAll)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await ConfigureBulkRoundRobinAsync(child);
+        string dst = rejectAll ? "rr-reject-all.fixture" : "rr-reject-original.fixture";
+        byte[] payload = [0, 255, 10, 13, 128];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, payload, NknBridgeChannel.Bulk));
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
+        await child.WaitAsync(() => Total("frames_sent") >= 1 || Total("send_failures") > 0);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+
+        // Null denotes the ordinary bulk send; "" is the original subclient, not fanout.
+        string?[] expected = rejectAll ? ["", "sub-10", "sub-2", null] : ["", "sub-10"];
+        var calls = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(expected.Length, calls.Length);
+        for (int i = 0; i < calls.Length; i++)
+            AssertBulkSdkCall(calls[i], expected[i], dst, payload);
+        Assert.Equal(1, Total("frames_enqueued"));
+        Assert.Equal(1, Total("frames_sent"));
+        Assert.Equal(rejectAll ? 0 : 1, Total("send_mode_round_robin_frames"));
+        Assert.Equal(rejectAll ? 1 : 0, Total("send_mode_fallback_frames"));
+        Assert.Equal(rejectAll ? 1 : 0, Total("send_mode_fanout_frames"));
+        Assert.Equal(0, Total("send_failures"));
+        Assert.Equal(0, child.CountEvent("bulk_transient_not_ready"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NodeBulkRoundRobin_FanoutRejectionIsTerminalOrRetriesTheWholeFrame(bool notReadyOnce)
+    {
+        await using var child = await FramingChild.StartAsync(NodeReference(receiveFixture: true), connect: false);
+        await ConfigureBulkRoundRobinAsync(child);
+        string dst = notReadyOnce ? "rr-fanout-not-ready-once.fixture" : "rr-fanout-refused.fixture";
+        byte[] payload = [0, 255, 10, 13, 128];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, payload, NknBridgeChannel.Bulk));
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string field) => summaries.Sum(s => s.GetProperty(field).GetInt32());
+        // Observe a fresh sample from the bridge while the SDK promise is still pending.
+        await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "bulk-fanout-call.fixture") &&
+            Total("send_mode_fallback_frames") > 0);
+        var pending = summaries.First(s => s.GetProperty("send_mode_fallback_frames").GetInt32() > 0);
+        Assert.Equal(1, pending.GetProperty("in_flight").GetInt32());
+        Assert.Equal(payload.Length, pending.GetProperty("in_flight_bytes").GetInt32());
+        Assert.Equal(0, pending.GetProperty("queue_depth").GetInt32());
+        Assert.Equal(0, Total("frames_sent"));
+        Assert.Equal(0, Total("send_mode_fanout_frames"));
+        Assert.Equal(0, Total("send_failures"));
+        Assert.Equal(0, child.CountEvent("bulk_transient_not_ready"));
+
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-bulk-fanout.fixture", [1], NknBridgeChannel.Control));
+        await child.WaitAsync(() => Total("frames_sent") + Total("send_failures") > 0);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+
+        string?[] expected = notReadyOnce
+            ? ["", "sub-10", "sub-2", null, "sub-10", "sub-2", "", null]
+            : ["", "sub-10", "sub-2", null];
+        var calls = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(expected.Length, calls.Length);
+        for (int i = 0; i < calls.Length; i++)
+            AssertBulkSdkCall(calls[i], expected[i], dst, payload);
+        Assert.Equal(1, Total("frames_enqueued"));
+        Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
+        Assert.Equal(notReadyOnce ? 2 : 1, Total("send_mode_fallback_frames")); // Attempts, not successes.
+        Assert.Equal(0, Total("send_mode_round_robin_frames"));
+        Assert.Equal(notReadyOnce ? 1 : 0, Total("send_mode_fanout_frames"));
+        Assert.Equal(notReadyOnce ? 1 : 0, Total("frames_sent"));
+        Assert.Equal(notReadyOnce ? payload.Length : 0, Total("payload_bytes_sent"));
+        Assert.Equal(notReadyOnce ? 0 : 1, Total("send_failures"));
+
+        var terminal = child.Errors.Where(line => line.Contains("Bulk queue send failed:", StringComparison.Ordinal));
+        Assert.Equal(notReadyOnce ? 1 : 0, child.CountEvent("bulk_transient_not_ready"));
+        if (notReadyOnce)
+        {
+            Assert.Empty(terminal);
+            var betweenAttempts = child.Transcript.SkipWhile(e => e.Frame != calls[3]).TakeWhile(e => e.Frame != calls[4])
+                .Where(e => e.Json.HasValue).Select(e => e.Json!.Value);
+            var retry = Assert.Single(WithTextField(betweenAttempts, "event", "bulk_transient_not_ready"));
+            Assert.Equal(1, retry.GetProperty("attempt").GetInt32());
+            Assert.Equal(100, retry.GetProperty("backoff_ms").GetInt32());
+            Assert.Contains(WithTextField(betweenAttempts, "event", "bulk_queue_state"), q =>
+                q.GetProperty("queueDepth").GetInt32() == 1 && q.GetProperty("queuedBytes").GetInt32() == payload.Length &&
+                q.GetProperty("inFlight").GetInt32() == 0 && q.GetProperty("inFlightBytes").GetInt32() == 0);
+        }
+        else
+            Assert.EndsWith("Bulk queue send failed: Fixture fanout refused.", Assert.Single(terminal));
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkPolicy_FirstRoundRobinSwitchCountsHeldFanoutFrame(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await ConnectRoundRobinFixtureAsync(child);
+        byte[] payload = [0, 255];
+        byte[] input = [
+            .. Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"fan","mode":"fanout","concurrency":2}""" + "\n"),
+            .. BridgeBinaryProtocol.BuildSendFrame("hold-bulk-1.fixture", payload, NknBridgeChannel.Bulk),
+            .. Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"rr","mode":"round_robin","concurrency":4}""" + "\n"),
+            .. BridgeBinaryProtocol.BuildSendFrame("release-bulk-1.fixture", [1], NknBridgeChannel.Control)
+        ];
+        await child.WriteAsync(input);
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string key) => summaries.Sum(s => s.GetProperty(key).GetInt32());
+        await child.WaitAsync(() => Total("frames_sent") >= 1);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+
+        Assert.Equal(new[] { "fan", "rr" }, WithTextField(WithTextField(child.Output, "event", "ok"), "cmd", "setBulkSendPolicy")
+            .Select(r => r.GetProperty("id").GetString()));
+        var frames = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        Assert.Equal(new[] { "entered-bulk-1.fixture", "hold-bulk-1.fixture" }, frames.Select(f => f.PrimaryText));
+        Assert.All(frames, f => { Assert.Equal(NknBridgeChannel.Bulk, f.Channel); Assert.Equal(payload, f.Payload); });
+        var completion = Assert.Single(summaries.Where(s => s.GetProperty("frames_sent").GetInt32() > 0));
+        Assert.Equal("round_robin", completion.GetProperty("send_mode").GetString());
+        Assert.Equal(4, completion.GetProperty("configured_concurrency").GetInt32());
+        Assert.Equal(1, Total("frames_enqueued"));
+        Assert.Equal(1, Total("frames_sent"));
+        Assert.Equal(1, Total("send_mode_fanout_frames"));
+        Assert.Equal(0, Total("send_mode_round_robin_frames"));
+        Assert.Equal(0, Total("send_mode_fallback_frames"));
+        Assert.Equal(0, Total("send_failures"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkPolicy_ExactLowercaseKeysSelectModeAndConcurrency(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await ConnectRoundRobinFixtureAsync(child);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"mixed","mode":"fanout","concurrency":2,"Mode":"round_robin","Concurrency":4}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "mixed").Any());
+        var state = WithTextField(child.Output, "event", "bulk_queue_state").Last();
+        Assert.Equal(2, state.GetProperty("configuredConcurrency").GetInt32());
+        Assert.Equal(2, state.GetProperty("effectiveConcurrency").GetInt32());
+        byte[] payload = [0, 13, 255];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", payload, NknBridgeChannel.Bulk));
+        await child.WaitAsync(() => child.Transcript.Any(e => e.Frame is not null));
+        await child.ShutdownAsync();
+        var call = Assert.Single(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>());
+        Assert.Equal("loopback.fixture", call.PrimaryText); // Ordinary fanout, not sendWithClient.
+        Assert.Equal(NknBridgeChannel.Bulk, call.Channel);
+        Assert.Equal(payload, call.Payload);
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task BulkReconnect_PreservesCompletedCountsAcrossSessions(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"old","mode":"fanout","concurrency":1}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "old").Any());
+        byte[] first = [1, 255];
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", first, NknBridgeChannel.Bulk));
+        await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "loopback.fixture") &&
+            WithTextField(child.Output, "event", "bulk_queue_state").Last().GetProperty("inFlight").GetInt32() == 0);
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","id":"replacement","identifier":"round-robin-fixture"}""" + "\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 2);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"new","mode":"round_robin","concurrency":4}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "new").Any());
+        byte[] second = [2, 128];
+        const string dst = "round-robin-peer.fixture";
+        await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, second, NknBridgeChannel.Bulk));
+        var summaries = WithTextField(child.Output, "event", "bridge_bulk_send_summary");
+        int Total(string key) => summaries.Sum(s => s.GetProperty(key).GetInt32());
+        await child.WaitAsync(() => Total("send_mode_round_robin_frames") >= 1);
+        AssertBulkQueueDrained(child);
+        await child.ShutdownAsync();
+
+        Assert.Collection(child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>(),
+            f => { Assert.Equal(NknBridgeChannel.Bulk, f.Channel); Assert.Equal("loopback.fixture", f.PrimaryText); Assert.Equal(first, f.Payload); },
+            f => AssertBulkSdkCall(f, "", dst, second));
+        Assert.Equal(2, Total("frames_enqueued"));
+        Assert.Equal(2, Total("frames_sent"));
+        Assert.Equal(1, Total("send_mode_fanout_frames"));
+        Assert.Equal(1, Total("send_mode_round_robin_frames"));
+        Assert.Equal(0, Total("send_mode_fallback_frames"));
+        Assert.Equal(0, Total("send_failures"));
+    }
+
+    private static async Task ConnectRoundRobinFixtureAsync(FramingChild child)
+    {
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"connect","id":"connect","identifier":"round-robin-fixture"}""" + "\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+    }
+
+    private static async Task ConfigureBulkRoundRobinAsync(FramingChild child)
+    {
+        await ConnectRoundRobinFixtureAsync(child);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("""{"cmd":"setBulkSendPolicy","id":"rr","mode":"round_robin","concurrency":4}""" + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "rr").Any());
+    }
+
+    private static void AssertBulkQueueDrained(FramingChild child)
+    {
+        var queue = WithTextField(child.Output, "event", "bulk_queue_state").Last();
+        foreach (var field in new[] { "queueDepth", "queuedBytes", "inFlight", "inFlightBytes" })
+            Assert.Equal(0, queue.GetProperty(field).GetInt32());
+    }
+
+    private static void AssertBulkSdkCall(BridgeBinaryFrame frame, string? subclient, string dst, byte[] payload)
+    {
+        Assert.Equal(NknBridgeChannel.Bulk, frame.Channel);
+        Assert.Equal(subclient is null ? "bulk-fanout-call.fixture" : "bulk-subclient-call.fixture", frame.PrimaryText);
+        using var doc = JsonDocument.Parse(frame.Payload);
+        var args = doc.RootElement;
+        int i = subclient is null ? 0 : 1;
+        Assert.Equal(i + 4, args.GetArrayLength());
+        if (subclient is not null) Assert.Equal(subclient, args[0].GetString());
+        Assert.Equal(dst, args[i].GetString());
+        Assert.True(args[i + 1].GetBoolean());
+        Assert.Equal(payload, args[i + 2].GetBytesFromBase64());
+        var option = Assert.Single(args[i + 3].EnumerateObject());
+        Assert.Equal("noReply", option.Name);
+        Assert.True(option.Value.GetBoolean());
+    }
+
     public static IEnumerable<object?[]> JsonSendOutcomes() =>
         from child in TranscriptChildren()
         from row in new (object? Channel, string Lane, bool Reject)[] {
@@ -967,8 +1228,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         // Real child timers: the scheduled delays for these two items total 23.2 s.
         await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "transient-once.fixture") &&
             LatestQueue(0, 0, 0, 0), TimeSpan.FromSeconds(45));
-        if (implementation == "node") // The Go fixture does not yet emit periodic bulk-send summaries.
-            await child.WaitAsync(() => SummaryTotal("frames_sent") >= 2);
+        await child.WaitAsync(() => SummaryTotal("frames_sent") >= 2);
         await child.ShutdownAsync();
 
         using var evidence = child.Transcript.Where(e => e.Frame is not null ||
@@ -1006,11 +1266,11 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             ? "Bulk queue send failed: Client not ready."
             : "Bulk queue send failed: send rejected.", Assert.Single(child.Errors));
         Assert.Equal(0, child.CountEvent("error"));
-        if (implementation == "node")
+        Assert.Equal(3, SummaryTotal("frames_enqueued"));
+        Assert.Equal(2, SummaryTotal("frames_sent"));
+        Assert.Equal(1, SummaryTotal("send_failures"));
+        if (implementation == "node") // Payload-byte telemetry is not yet implemented by the Go fixture.
         {
-            Assert.Equal(3, SummaryTotal("frames_enqueued"));
-            Assert.Equal(2, SummaryTotal("frames_sent"));
-            Assert.Equal(1, SummaryTotal("send_failures"));
             Assert.Equal(held.Length + exhausted.Length + follower.Length, SummaryTotal("payload_bytes_enqueued"));
             Assert.Equal(held.Length + follower.Length, SummaryTotal("payload_bytes_sent"));
         }
@@ -1033,12 +1293,6 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
                 s.GetProperty("transientNotReady").GetBoolean() == (remaining > 0) &&
                 s.GetProperty("transientNotReadyRemainingMs").GetInt32() == remaining;
         }
-        async Task Tick(byte ms)
-        {
-            await Send("tick-retry-clock.fixture", [ms], NknBridgeChannel.Control);
-            await child.WaitAsync(() => child.Transcript.Any(e => e.Frame is { Channel: NknBridgeChannel.Control } f &&
-                f.PrimaryText == "tick-retry-clock.fixture" && f.Payload.AsSpan().SequenceEqual(new byte[] { ms })));
-        }
 
         await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"setBulkSendPolicy\",\"id\":\"two-slots\",\"mode\":\"fanout\",\"concurrency\":2}\n"));
         await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "two-slots").Any());
@@ -1058,9 +1312,9 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "entered-bulk-3.fixture") &&
             Queue(0, 0, 2, retry.Length + follower.Length, 0));
         var beforeTimer = States().Length;
-        await Tick(99);
+        await child.TickRetryClockAsync(99);
         Assert.Equal(beforeTimer, States().Length);
-        await Tick(1);
+        await child.TickRetryClockAsync(1);
         Assert.Equal(beforeTimer + 1, States().Length); // The still-pending timer published its snapshot.
         Assert.True(Queue(0, 0, 2, retry.Length + follower.Length, 0));
         await Control("release-bulk-1.fixture");
@@ -1077,6 +1331,61 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         byte[][] expected = [retry, success, success, retry, follower, retry, follower];
         for (int i = 0; i < frames.Length; i++) Assert.Equal(expected[i], frames[i].Payload);
         Assert.Single(WithTextField(child.Output, "event", "bulk_transient_not_ready"));
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
+    [Fact]
+    public async Task NodeBulkTransient_TwoRejectionsExtendBackoffAndRetryLastRejectedFirst()
+    {
+        await using var child = await FramingChild.StartAsync(NodeReference(receiveFixture: true, retryClock: true));
+        Task Send(string dst, byte value, NknBridgeChannel lane) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, [value], lane));
+        Task Control(string dst) => Send(dst, 1, NknBridgeChannel.Control);
+        JsonElement[] States() => WithTextField(child.Output, "event", "bulk_queue_state").ToArray();
+        BridgeBinaryFrame[] BulkFrames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>()
+            .Where(f => f.Channel == NknBridgeChannel.Bulk).ToArray();
+        // Each of the two SDK payloads is one byte.
+        static (int, int, int, int, bool, int) State(JsonElement s) =>
+            (s.GetProperty("queueDepth").GetInt32(), s.GetProperty("queuedBytes").GetInt32(),
+             s.GetProperty("inFlight").GetInt32(), s.GetProperty("inFlightBytes").GetInt32(),
+             s.GetProperty("transientNotReady").GetBoolean(), s.GetProperty("transientNotReadyRemainingMs").GetInt32());
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"setBulkSendPolicy\",\"id\":\"two-slots\",\"mode\":\"fanout\",\"concurrency\":2}\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "two-slots").Any());
+        await Send("hold-bulk-1.fixture", 1, NknBridgeChannel.Bulk);
+        await Send("hold-bulk-2.fixture", 2, NknBridgeChannel.Bulk);
+        await child.WaitAsync(() => BulkFrames().Length == 2);
+        await Control("not-ready-bulk-1.fixture");
+        await child.WaitAsync(() => State(States().Last()) == (1, 1, 1, 1, true, 100));
+        await child.TickRetryClockAsync(50);
+        await Control("not-ready-bulk-2.fixture");
+        await child.WaitAsync(() => State(States().Last()) == (2, 2, 0, 0, true, 200));
+        await child.TickRetryClockAsync(49); // t=99: fence the records from both rejections.
+        var beforeWake = States().Length;
+        await child.TickRetryClockAsync(1); // t=100: original timer fires, extended hold still has 150 ms.
+        Assert.Equal(new[] { (2, 2, 0, 0, true, 150), (2, 2, 0, 0, true, 150) },
+            States().Skip(beforeWake).Select(State));
+        await child.TickRetryClockAsync(149); // t=249: neither payload has retried.
+        Assert.Equal(beforeWake + 2, States().Length);
+        Assert.Equal(new[] { "entered-bulk-1.fixture", "entered-bulk-2.fixture" }, BulkFrames().Select(f => f.PrimaryText));
+        await child.TickRetryClockAsync(1); // t=250: the most recently rejected payload was requeued at the front.
+        Assert.Equal(new[] { (2, 2, 0, 0, false, 0), (1, 1, 1, 1, false, 0), (0, 0, 2, 2, false, 0) },
+            States().Skip(beforeWake + 2).Select(State));
+        Assert.Equal(new[] { "entered-bulk-2.fixture", "entered-bulk-1.fixture" }, BulkFrames().Skip(2).Select(f => f.PrimaryText));
+        await Control("release-bulk-2.fixture");
+        await child.WaitAsync(() => State(States().Last()) == (0, 0, 1, 1, false, 0));
+        await Control("release-bulk-1.fixture");
+        await child.WaitAsync(() => State(States().Last()) == (0, 0, 0, 0, false, 0));
+        await child.ShutdownAsync();
+
+        Assert.Equal(new[] { (1, 100, 1, 2), (1, 200, 2, 1) }, WithTextField(child.Output, "event", "bulk_transient_not_ready")
+            .Select(r => (r.GetProperty("attempt").GetInt32(), r.GetProperty("backoff_ms").GetInt32(),
+                r.GetProperty("queue_depth").GetInt32(), r.GetProperty("in_flight").GetInt32())));
+        var frames = BulkFrames();
+        Assert.Equal(new[] { "entered-bulk-1.fixture", "entered-bulk-2.fixture", "entered-bulk-2.fixture",
+            "entered-bulk-1.fixture", "hold-bulk-2.fixture", "hold-bulk-1.fixture" }, frames.Select(f => f.PrimaryText));
+        Assert.Equal(new byte[] { 1, 2, 2, 1, 2, 1 }, frames.Select(f => Assert.Single(f.Payload)));
         Assert.Empty(child.Errors);
         Assert.Equal(0, child.CountEvent("error"));
     }
@@ -1240,6 +1549,17 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             int echo = Array.FindIndex(transcript, e => e.Frame?.PrimaryText == "hold-bulk-1.fixture");
             Assert.True(entered < echo && echo < ack, "The released echo must be published before the replacement ACK.");
         }
+        // No successor payload yet: these totals belong only to the retired queue.
+        int Total(string field) => WithTextField(child.Output, "event", "bridge_bulk_send_summary")
+            .Sum(s => s.GetProperty(field).GetInt32());
+        int enqueued = releaseFirst ? 2 : 1, sent = releaseFirst ? 1 : 0;
+        await child.WaitAsync(() => Total("frames_enqueued") >= enqueued && Total("frames_sent") >= sent &&
+            (implementation != "node" || Total("send_failures") >= 1));
+        Assert.Equal(enqueued, Total("frames_enqueued"));
+        Assert.Equal(sent, Total("frames_sent"));
+        Assert.Equal(sent, Total("send_mode_fanout_frames"));
+        Assert.Equal(0, Total("send_mode_round_robin_frames"));
+        Assert.Equal(0, Total("send_mode_fallback_frames"));
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("loopback.fixture", survivor, NknBridgeChannel.Bulk));
         await child.WaitAsync(() => child.Transcript.Any(e => e.Frame?.PrimaryText == "loopback.fixture"));
         await child.ShutdownAsync();
@@ -1965,6 +2285,15 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         {
             await process.StandardInput.BaseStream.WriteAsync(bytes).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
             await process.StandardInput.BaseStream.FlushAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        public async Task TickRetryClockAsync(byte ms)
+        {
+            const string dst = "tick-retry-clock.fixture";
+            int offset = Transcript.Count; // A previous tick with the same delta is not this tick's acknowledgment.
+            await WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, [ms], NknBridgeChannel.Control));
+            await WaitAsync(() => Transcript.Skip(offset).Any(e => e.Frame is { Channel: NknBridgeChannel.Control } f &&
+                f.PrimaryText == dst && f.Payload.Length == 1 && f.Payload[0] == ms));
         }
 
         public int CountEvent(string name) => WithTextField(Output, "event", name).Count();
