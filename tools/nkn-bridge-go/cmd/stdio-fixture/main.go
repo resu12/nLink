@@ -134,6 +134,12 @@ func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, 
 	if destination == "topic-loopback.fixture" {
 		return nil, l.receive(destination, "ver=4;b=123", data)
 	}
+	if l.heldLane == "bulk" && destination == "transient-always.fixture" {
+		if err := l.receive("attempted-exhaustion.fixture", "", data); err != nil {
+			return nil, err
+		}
+		return nil, stdio.ErrBulkNotReady
+	}
 	if l.heldLane == "bulk" && (destination == "transient-once.fixture" || destination == "transient-sequence.fixture") {
 		var notReady bool
 		if destination == "transient-once.fixture" {

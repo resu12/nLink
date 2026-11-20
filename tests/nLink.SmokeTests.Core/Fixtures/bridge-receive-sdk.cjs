@@ -75,6 +75,10 @@ exports.MultiClient = class extends EventEmitter {
       this.receive({ src: destination, data });
       return;
     }
+    if (this.lane === 'bulk' && destination === 'transient-always.fixture') {
+      this.receive({ src: 'attempted-exhaustion.fixture', data });
+      throw new Error('Client not ready.');
+    }
     if (this.lane === 'bulk' && destination === 'transient-sequence.fixture') {
       // SDK outcomes only: not-ready, not-ready, success, not-ready, success.
       this.sequenceEntries = (this.sequenceEntries ?? 0) + 1;

@@ -135,6 +135,65 @@ func TestBulkSuccessiveRetriesResetBackoffAfterSuccess(t *testing.T) {
 	})
 }
 
+func TestBulkCappedRetryDeadlinesAndExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 33 rejections of the original, then one of its follower, then success.
+		lane := &notReadyBulkLane{outcomes: slices.Repeat([]error{ErrBulkNotReady}, 34)}
+		var diag bytes.Buffer
+		b := newBridge(io.Discard, bufferSink{&diag}, func(id string) Lane {
+			if id == "capped-bulk" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "capped"}))
+		defer b.closeSession()
+		s := b.current
+		requireOK(t, b.enableBulkQueue(s, command{}, 1))
+		exhausted, follower := []byte{0, 13, 255}, []byte{10, 128}
+		requireOK(t, b.enqueueBulk(s, "retry", exhausted))
+		requireOK(t, b.enqueueBulk(s, "retry", follower))
+		checkDeadline := func(delay time.Duration, before, after int) {
+			t.Helper()
+			time.Sleep(delay - time.Nanosecond)
+			synctest.Wait()
+			if len(lane.sent) != before {
+				t.Fatalf("just before %s deadline: got %d entries, want %d", delay, len(lane.sent), before)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if len(lane.sent) != after {
+				t.Fatalf("at %s deadline: got %d entries, want %d", delay, len(lane.sent), after)
+			}
+		}
+		for retry := 1; retry <= 32; retry++ {
+			delay := 750 * time.Millisecond
+			if retry <= 3 {
+				delay = (100 * time.Millisecond) << (retry - 1)
+			}
+			after := retry + 1
+			if retry == 32 {
+				after++ // Terminal rejection frees the one slot; the follower enters immediately.
+			}
+			checkDeadline(delay, retry, after)
+		}
+		checkDeadline(750*time.Millisecond, 34, 35)
+		for i, payload := range lane.sent {
+			want := exhausted
+			if i >= 33 {
+				want = follower
+			}
+			if !bytes.Equal(payload, want) {
+				t.Fatalf("SDK entry %d: got %x, want %x", i+1, payload, want)
+			}
+		}
+		if diag.String() != "Bulk queue send failed: send rejected.\n" || len(s.bulk.waiting) != 0 ||
+			s.bulk.bytes != 0 || s.bulk.inFlight != 0 || s.bulk.inFlightBytes != 0 {
+			t.Fatalf("wrong exhaustion result: %q / %v", diag.String(), s.bulk.snapshot(0))
+		}
+	})
+}
+
 // Delay the first send before it claims the shared destination, not after.
 type contendedBulkLane struct {
 	recordingLane
