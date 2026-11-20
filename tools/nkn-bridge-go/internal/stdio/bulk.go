@@ -3,6 +3,7 @@ package stdio
 import (
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 const (
 	roundRobinSlots  = 4
+	bulkSampleWindow = 2 * time.Second
 	firstBulkBackoff = 100 * time.Millisecond
 	maxBulkBackoff   = 750 * time.Millisecond
 	maxBulkRetries   = 32
@@ -117,9 +119,13 @@ func (q *bulkQueue) takeSendSummary() record {
 	if q.rotation != nil {
 		mode = "round_robin"
 	}
+	// Like Node, normalize by the nominal interval even for a retirement flush.
+	payloadRate := func(n int64) int64 { return int64(math.Round(float64(n) / bulkSampleWindow.Seconds())) }
 	return record{"event": "bridge_bulk_send_summary", "send_mode": mode,
 		"configured_concurrency": q.concurrency, "frames_enqueued": w.enqueued,
 		"payload_bytes_enqueued": w.payloadBytesEnqueued, "payload_bytes_sent": w.payloadBytesSent,
+		"payload_bytes_enqueued_per_second": payloadRate(w.payloadBytesEnqueued),
+		"payload_bytes_per_second":          payloadRate(w.payloadBytesSent), "sample_window_ms": bulkSampleWindow.Milliseconds(),
 		"frames_sent": w.roundRobin + w.fanout, "send_mode_round_robin_frames": w.roundRobin,
 		"send_mode_fanout_frames": w.fanout, "send_mode_fallback_frames": w.fallback, "send_failures": w.failures}
 }
@@ -145,7 +151,7 @@ func (b *bridge) enableBulkQueue(s *session, c command, concurrency int, rotatio
 func (b *bridge) sampleBulkAge(s *session) {
 	q := s.bulk
 	defer q.workers.Done()
-	tick := time.NewTicker(2 * time.Second) // Node's bulk observation interval.
+	tick := time.NewTicker(bulkSampleWindow)
 	defer tick.Stop()
 	for {
 		select {

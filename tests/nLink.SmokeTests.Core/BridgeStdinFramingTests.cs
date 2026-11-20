@@ -397,6 +397,15 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(notReadyOnce ? 0 : 1, Total("send_failures"));
         Assert.Equal(payload.Length, Total("payload_bytes_enqueued"));
         Assert.Equal(notReadyOnce ? payload.Length : 0, Total("payload_bytes_sent"));
+        Assert.All(summaries, s =>
+        {
+            Assert.Equal(2000, s.GetProperty("sample_window_ms").GetInt32());
+            // Node rounds half up: five bytes in one nominal two-second window reports 3 B/s.
+            Assert.Equal((s.GetProperty("payload_bytes_sent").GetInt64() + 1) / 2,
+                s.GetProperty("payload_bytes_per_second").GetInt64());
+            Assert.Equal((s.GetProperty("payload_bytes_enqueued").GetInt64() + 1) / 2,
+                s.GetProperty("payload_bytes_enqueued_per_second").GetInt64());
+        });
 
         var terminal = child.Errors.Where(line => line.Contains("Bulk queue send failed:", StringComparison.Ordinal));
         Assert.Equal(notReadyOnce ? 1 : 0, child.CountEvent("bulk_transient_not_ready"));
