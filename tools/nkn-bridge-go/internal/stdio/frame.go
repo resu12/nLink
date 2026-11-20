@@ -12,6 +12,13 @@ import (
 
 const maxPayload = 64 * 1024
 
+func trimJSWhitespace(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		// JavaScript String.trim includes BOM but excludes NEXT LINE.
+		return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r))
+	})
+}
+
 func writeMessage(w io.Writer, lane byte, source, topic string, payload []byte, observed int64) error {
 	secondary := topic
 	if observed > 0 {
@@ -63,10 +70,7 @@ func (b *bridge) readSend(r *bufio.Reader) error {
 	if err := b.out.failure(); err != nil {
 		return err // The interrupted read may still have supplied the final byte.
 	}
-	destination := strings.TrimFunc(string(body[:dst]), func(r rune) bool {
-		// JavaScript String.trim includes BOM but excludes NEXT LINE.
-		return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r))
-	})
+	destination := trimJSWhitespace(string(body[:dst]))
 	if h[2] == 1 && destination == "" {
 		return b.diagnostic("Binary frame failed (1): binary send destination is required.\n")
 	}

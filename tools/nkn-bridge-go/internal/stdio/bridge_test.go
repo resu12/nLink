@@ -649,6 +649,53 @@ func TestShortJSONWriteStopsLaterCallbackAndReply(t *testing.T) {
 	}
 }
 
+type blockedUnsubscribeLane struct {
+	recordingLane
+	calls  chan [2]string
+	result chan error
+}
+
+func (l *blockedUnsubscribeLane) Unsubscribe(topic, identifier string) error {
+	l.calls <- [2]string{topic, identifier}
+	return <-l.result
+}
+
+func TestUnsubscribeWaitsForReplacementControlLaneAndRedactsPrivateFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag bytes.Buffer
+		lane := &blockedUnsubscribeLane{calls: make(chan [2]string, 1), result: make(chan error, 1)}
+		in := strings.NewReader("{\"cmd\":\"connect\",\"identifier\":\"old\"}\n" +
+			"{\"cmd\":\"connect\",\"identifier\":\" new \"}\n{\"cmd\":\"unsubscribe\",\"topic\":\" target \",\"id\":7}\n" +
+			"{\"cmd\":\"ping\",\"id\":8}\n")
+		done := make(chan error, 1)
+		go func() {
+			done <- runBuffered(in, &out, &diag, func(id string) Lane {
+				if id == "new" {
+					return lane
+				}
+				return &recordingLane{}
+			})
+		}()
+		synctest.Wait()
+		if len(lane.calls) != 1 || <-lane.calls != [2]string{"target", "new"} ||
+			bytes.Count(out.Bytes(), []byte{'\n'}) != 2 || len(done) != 0 {
+			t.Error("unsubscribe did not remain pending on the replacement control lane before the pipelined ping")
+		}
+		lane.result <- errors.New("private SDK detail")
+		requireOK(t, <-done)
+		dec := json.NewDecoder(&out)
+		var first, second, rejection, pong, end record
+		for _, r := range []*record{&first, &second, &rejection, &pong, &end} {
+			requireOK(t, dec.Decode(r))
+		}
+		if rejection["event"] != "error" || rejection["cmd"] != "unsubscribe" || rejection["id"] != float64(7) ||
+			rejection["reason"] != "unsubscribe failed." || pong["type"] != "pong" || pong["id"] != float64(8) ||
+			end["reason"] != "shutdown" || diag.Len() != 0 {
+			t.Fatalf("unexpected unsubscribe result or diagnostics: %v / %v / %v / %q", rejection, pong, end, &diag)
+		}
+	})
+}
+
 type rejectingLane struct{ recordingLane }
 
 func (*rejectingLane) Subscribe(string) error { return errors.New("private SDK detail") }

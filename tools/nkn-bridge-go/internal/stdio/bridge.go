@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -35,11 +36,12 @@ func awaitSend(wait func() error, err error) error {
 var channels = [...]string{"control", "media", "bulk"}
 
 type session struct {
-	lanes        [3]Lane
-	addresses    [3]string
-	readyEmitted bool
-	media        mediaQueue
-	bulk         *bulkQueue // Only selected by an explicitly supported fanout policy.
+	lanes             [3]Lane
+	controlIdentifier string
+	addresses         [3]string
+	readyEmitted      bool
+	media             mediaQueue
+	bulk              *bulkQueue // Only selected by an explicitly supported fanout policy.
 }
 
 type bridge struct {
@@ -302,8 +304,8 @@ func (b *bridge) connect(c command) error {
 	if err := b.closeSession(); err != nil {
 		return err
 	}
-	s := new(session)
-	base := strings.TrimSpace(c.Identifier)
+	base := trimJSWhitespace(c.Identifier)
+	s := &session{controlIdentifier: base}
 	for i, name := range channels {
 		id := base
 		if i != 0 {
@@ -391,6 +393,21 @@ func (b *bridge) connect(c command) error {
 
 func ack(c command) record { return record{"event": "ok", "id": c.ID, "cmd": c.Cmd} }
 
+// UnsubscribeRejection is a lane-approved public reason, not a raw SDK error.
+type UnsubscribeRejection string
+
+func (e UnsubscribeRejection) Error() string { return string(e) }
+
+func benignUnsubscribeError(err error) bool {
+	// JavaScript lowercases İ to i + combining dot; Go's simple lowercase would
+	// turn it into plain i and falsely match the ASCII subscription phrases.
+	msg := strings.ToLower(strings.ReplaceAll(err.Error(), "\u0130", "i\u0307"))
+	return strings.Contains(msg, "duplicate subscription exist in block") ||
+		strings.Contains(msg, "subscription does not exist") ||
+		(strings.Contains(msg, "subscription") && strings.Contains(msg, "doesn't exist")) ||
+		strings.Contains(msg, "no subscription")
+}
+
 func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	if err := b.out.failure(); err != nil {
 		return false, err
@@ -434,16 +451,32 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 			return false, reject("Invalid screen share policy.")
 		}
 		return false, b.setMediaPolicy(c, strings.EqualFold(strings.TrimSpace(policy.Mode), "catch_up_only"), policy.Generation, policy.FlushQueued)
-	case "subscribe":
-		topic := strings.TrimSpace(c.Topic)
+	case "subscribe", "unsubscribe":
+		topic := trimJSWhitespace(c.Topic)
 		if topic == "" {
 			return false, reject("topic is required.")
 		}
 		if b.current == nil {
 			return false, reject("Not connected.")
 		}
-		if err := b.current.lanes[0].Subscribe(topic); err != nil {
-			return false, reject("subscribe failed.")
+		if c.Cmd == "subscribe" {
+			if err := b.current.lanes[0].Subscribe(topic); err != nil {
+				return false, reject("subscribe failed.")
+			}
+		} else {
+			lane, ok := b.current.lanes[0].(interface {
+				Unsubscribe(topic, identifier string) error
+			})
+			if !ok {
+				return false, reject("unsubscribe is not supported by this SDK client type.")
+			}
+			if err := lane.Unsubscribe(topic, b.current.controlIdentifier); err != nil && !benignUnsubscribeError(err) {
+				var public UnsubscribeRejection
+				if errors.As(err, &public) && public != "" {
+					return false, reject(string(public))
+				}
+				return false, reject("unsubscribe failed.")
+			}
 		}
 		return false, b.emit(ack(c))
 	case "shutdown":

@@ -22,6 +22,7 @@ exports.MultiClient = class extends EventEmitter {
   constructor({ identifier }) {
     super();
     this.addr = identifier + '.fixture';
+    if (identifier === 'no-unsubscribe-fixture') this.unsubscribe = undefined;
     if (nextLane === 0) {
       this.releaseGates = nextGates = { media: new Map(), bulk: new Map() };
     } else {
@@ -35,6 +36,14 @@ exports.MultiClient = class extends EventEmitter {
   onMessage(handler) { this.receive = handler; }
   subscribe(topic) {
     this.receive({ src: 'sender.fixture', topic, data: Buffer.from([0, 10, 13, 128, 255]) });
+  }
+  async unsubscribe(...args) {
+    const data = Buffer.from(JSON.stringify(args));
+    this.receive({ src: 'unsubscribe-enter.fixture', data });
+    await new Promise(resolve => setImmediate(resolve));
+    const failure = args[0].startsWith('reject:') ? args[0].slice('reject:'.length) : null;
+    this.receive({ src: failure ? 'unsubscribe-reject.fixture' : 'unsubscribe-return.fixture', data });
+    if (failure) throw new Error(failure);
   }
   send(destination, data) {
     if (this.closed) throw new Error('fixture lane closed');

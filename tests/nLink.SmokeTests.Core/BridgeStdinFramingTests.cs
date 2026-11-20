@@ -100,6 +100,111 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }, replies);
     }
 
+    private static byte[] UnsubscribeCommand(string topic, string id) =>
+        Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { cmd = "unsubscribe", id, topic }) + "\n");
+
+    private const string DottedIUnsubscribeError = "NO SUBSCR\u0130PTION";
+
+    public static IEnumerable<object?[]> UnsubscribeOutcomes() =>
+        from child in TranscriptChildren()
+        from outcome in new (string? Error, string? ExpectedReason)[] { (null, null), ("Duplicate subscription exist in block", null),
+            ("Subscription does not exist", null), ("Subscription for this topic doesn't exist", null),
+            ("No subscription for this topic", null), ("NO SUBSCRIPTION for \u0130", null),
+            ("Duplicate subscription", "Duplicate subscription"), ("SDK refused the operation", "SDK refused the operation"),
+            (DottedIUnsubscribeError, child[0] is "go-fixture" ? "unsubscribe failed." : DottedIUnsubscribeError) }
+        select new object?[] { child[0], outcome.Error, outcome.ExpectedReason };
+
+    [Theory]
+    [MemberData(nameof(UnsubscribeOutcomes))]
+    public async Task Unsubscribe_WaitsForControlSdkOutcomeAndCorrelatesReply(string implementation, string? sdkError, string? expectedReason)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        var topic = sdkError is null ? "fixture-topic" : $"reject:{sdkError}";
+        int offset = child.Transcript.Count;
+        // No prior subscribe: Node asks the SDK even if the local set does not contain the topic.
+        await child.WriteAsync(UnsubscribeCommand($"  {topic}  ", "unsub-ref").Concat(Ping("after-unsub")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-unsub"));
+        await child.ShutdownAsync();
+
+        var observed = new List<string>();
+        foreach (var (json, frame) in child.Transcript.Skip(offset))
+        {
+            if (frame is not null)
+            {
+                Assert.Equal(NknBridgeChannel.Control, frame.Channel);
+                Assert.Equal(new[] { topic, "framing-regression" }, JsonSerializer.Deserialize<string[]>(frame.Payload));
+                observed.Add(frame.PrimaryText);
+            }
+            else if (json is { } r && r.TryGetProperty("event", out var e) &&
+                     (e.ValueEquals("ok") || e.ValueEquals("error")))
+            {
+                Assert.Equal("unsubscribe", r.GetProperty("cmd").GetString());
+                Assert.Equal("unsub-ref", r.GetProperty("id").GetString());
+                Assert.Equal(expectedReason is null ? "ok" : "error", e.GetString());
+                if (expectedReason is not null) Assert.Equal(expectedReason, r.GetProperty("reason").GetString());
+                observed.Add(e.GetString()!);
+            }
+            else if (json is { } p && p.TryGetProperty("type", out var type) && type.ValueEquals("pong"))
+            {
+                Assert.Equal("after-unsub", p.GetProperty("id").GetString());
+                observed.Add("pong");
+            }
+        }
+        Assert.Equal(new[] { "unsubscribe-enter.fixture", sdkError is null ? "unsubscribe-return.fixture" : "unsubscribe-reject.fixture",
+            expectedReason is null ? "ok" : "error", "pong" }, observed);
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Unsubscribe_UsesJavaScriptWhitespaceForTopicAndControlIdentifier(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        var connect = new { cmd = "connect", id = "connect", connectId = "attempt-1", identifier = "\uFEFFcontrol\u0085" };
+        await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(connect) + "\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        await child.WriteAsync(UnsubscribeCommand("\uFEFF", "bom-only")
+            .Concat(UnsubscribeCommand("\uFEFF topic \uFEFF", "trim-bom"))
+            .Concat(UnsubscribeCommand("\u0085topic\u0085", "keep-nel"))
+            .Concat(Ping("after-whitespace")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-whitespace"));
+        await child.ShutdownAsync();
+
+        var replies = WithTextField(child.Output, "cmd", "unsubscribe").ToArray();
+        Assert.Equal(new[] { ("bom-only", "error"), ("trim-bom", "ok"), ("keep-nel", "ok") },
+            replies.Select(r => (r.GetProperty("id").GetString(), r.GetProperty("event").GetString())));
+        Assert.Equal("topic is required.", replies[0].GetProperty("reason").GetString());
+        var frames = child.Transcript.Where(e => e.Frame is not null).Select(e => e.Frame!).ToArray();
+        Assert.Equal(new[] { "unsubscribe-enter.fixture", "unsubscribe-return.fixture",
+            "unsubscribe-enter.fixture", "unsubscribe-return.fixture" }, frames.Select(f => f.PrimaryText));
+        for (var i = 0; i < frames.Length; i++)
+        {
+            Assert.Equal(NknBridgeChannel.Control, frames[i].Channel);
+            Assert.Equal(new[] { i < 2 ? "topic" : "\u0085topic\u0085", "control\u0085" },
+                JsonSerializer.Deserialize<string[]>(frames[i].Payload));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task Unsubscribe_RejectsBlankDisconnectedAndUnsupportedWithoutCallingSdk(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true), connect: false);
+        await child.WriteAsync(UnsubscribeCommand("   ", "blank")
+            .Concat(UnsubscribeCommand("fixture-topic", "no-client"))
+            .Concat(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"connect\",\"connectId\":\"attempt-1\",\"identifier\":\"no-unsubscribe-fixture\"}\n"))
+            .ToArray());
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        await child.WriteAsync(UnsubscribeCommand("fixture-topic", "no-method").Concat(Ping("after-guards")).ToArray());
+        await child.WaitAsync(() => child.HasPong("after-guards"));
+        await child.ShutdownAsync();
+        var replies = WithTextField(child.Output, "cmd", "unsubscribe").ToArray();
+        Assert.All(replies, r => Assert.Equal("error", r.GetProperty("event").GetString()));
+        Assert.Equal(new[] { ("blank", "topic is required."), ("no-client", "Not connected."),
+            ("no-method", "unsubscribe is not supported by this SDK client type.") },
+            replies.Select(r => (r.GetProperty("id").GetString(), r.GetProperty("reason").GetString())));
+        Assert.DoesNotContain(child.Transcript, e => e.Frame is not null);
+    }
+
     [Theory]
     [InlineData("json", 1)]
     [InlineData("json", -1)]

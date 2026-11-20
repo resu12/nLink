@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -42,6 +43,9 @@ func newFixtureLanes() func(string) stdio.Lane {
 		}
 		l.gates = gates
 		next = (next + 1) % 3
+		if id == "no-unsubscribe-fixture" && l.heldLane == "" {
+			return struct{ stdio.Lane }{l} // Expose only the base SDK methods, as in the Node fixture.
+		}
 		return l
 	}
 }
@@ -54,6 +58,29 @@ func (l *fixtureLane) Start(ready func(string) error, receive func(string, strin
 func (l *fixtureLane) Subscribe(topic string) error {
 	// Same SDK stimulus as tests/nLink.SmokeTests.Core/Fixtures/bridge-receive-sdk.cjs.
 	return l.receive("sender.fixture", topic, []byte{0, 10, 13, 128, 255})
+}
+
+func (l *fixtureLane) Unsubscribe(topic, identifier string) error {
+	args, err := json.Marshal([]string{topic, identifier})
+	if err != nil {
+		return err
+	}
+	if err := l.receive("unsubscribe-enter.fixture", "", args); err != nil {
+		return err
+	}
+	reason, rejected := strings.CutPrefix(topic, "reject:")
+	if !rejected || reason == "" {
+		return l.receive("unsubscribe-return.fixture", "", args)
+	}
+	if err := l.receive("unsubscribe-reject.fixture", "", args); err != nil {
+		return err
+	}
+	switch reason {
+	case "Duplicate subscription", "SDK refused the operation":
+		return stdio.UnsubscribeRejection(reason) // Fixed public test stimuli only.
+	default:
+		return errors.New(reason)
+	}
 }
 
 func (l *fixtureLane) BeginSend(destination string, data []byte) (func() error, error) {
