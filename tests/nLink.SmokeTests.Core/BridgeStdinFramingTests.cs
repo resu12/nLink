@@ -61,6 +61,11 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(0, child.CountEvent("error"));
     }
 
+    private static void AssertMediaSendDuration(JsonElement w, int avgMedian, int p95Max) =>
+        Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
+            (w.GetProperty("media_send_started_to_media_send_resolved_avg_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_median_ms").GetInt32(),
+             w.GetProperty("media_send_started_to_media_send_resolved_p95_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_max_ms").GetInt32()));
+
     [Fact]
     public async Task NodeMediaSummary_CountsSettledSendsOncePerWindow()
     {
@@ -69,7 +74,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         await using var child = await FramingChild.StartAsync(info);
         var media = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().Where(f => f.Channel == NknBridgeChannel.Media);
         var summaries = WithTextField(child.Output, "event", "bridge_media_send_summary");
-        async Task CheckWindow(int number, int sent, int failures)
+        async Task CheckWindow(int number, int sent, int failures, int durationAvgMedian, int durationP95Max)
         {
             // Tick through control so the clock neither waits behind nor counts as a media send.
             await child.AdvanceSummaryClockAsync(2000);
@@ -77,6 +82,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             var windows = summaries.ToArray();
             Assert.Equal(number, windows.Length);
             var w = windows[^1];
+            AssertMediaSendDuration(w, durationAvgMedian, durationP95Max);
             Assert.Equal((2000, sent, failures), (w.GetProperty("sample_window_ms").GetInt32(),
                 w.GetProperty("frames_sent").GetInt32(), w.GetProperty("send_failures").GetInt32()));
         }
@@ -84,14 +90,14 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         byte[] held = [7], rejected = [11];
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("hold-media.fixture", held, NknBridgeChannel.Media));
         await child.WaitAsync(() => media.Any(f => f.PrimaryText == "entered-media.fixture"));
-        await CheckWindow(1, 0, 0);
+        await CheckWindow(1, 0, 0, -1, -1);
         Assert.Equal("entered-media.fixture", Assert.Single(media).PrimaryText);
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("release-media.fixture", [1], NknBridgeChannel.Control));
         await child.WaitAsync(() => media.Any(f => f.PrimaryText == "hold-media.fixture"));
         await child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame("json-send-reject.fixture", rejected, NknBridgeChannel.Media));
         await child.WaitAsync(() => child.Errors.Any(e => e.Contains("ScreenShare queue send failed:", StringComparison.Ordinal)));
-        await CheckWindow(2, 1, 1);
-        await CheckWindow(3, 0, 0);
+        await CheckWindow(2, 1, 1, 1000, 2000); // One 2000 ms success and one immediate rejection.
+        await CheckWindow(3, 0, 0, -1, -1);
         await child.ShutdownAsync();
         Assert.Equal(new[] { "entered-media.fixture", "hold-media.fixture", "json-send-enter.fixture", "json-send-rejected.fixture" },
             media.Select(f => f.PrimaryText));
@@ -151,8 +157,10 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Empty(child.Errors);
     }
 
-    [Fact]
-    public async Task NodeMediaSummary_QueueWaitIsSampledOnlyAtDispatch()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NodeMediaSummary_QueueWaitAndSendDuration(bool holdAcrossTick)
     {
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
@@ -168,7 +176,7 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(cmd) + "\n"));
             await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", id).Any());
         }
-        async Task Check(int ms, int window, int avgMedian, int p95Max, int drops)
+        async Task Check(int ms, int window, int avgMedian, int p95Max, int durationAvgMedian, int durationP95Max, int sent, int drops)
         {
             await child.AdvanceSummaryClockAsync(ms); // Tick over control, not the held media lane.
             await child.WaitAsync(() => summaries.Count() >= window);
@@ -178,7 +186,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
             Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
                 (w.GetProperty("queue_enqueue_to_queue_dequeue_avg_ms").GetInt32(), w.GetProperty("queue_enqueue_to_queue_dequeue_median_ms").GetInt32(),
                  w.GetProperty("queue_enqueue_to_queue_dequeue_p95_ms").GetInt32(), w.GetProperty("queue_enqueue_to_queue_dequeue_max_ms").GetInt32()));
-            Assert.Equal((2000, 1, 0, drops), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent").GetInt32(),
+            AssertMediaSendDuration(w, durationAvgMedian, durationP95Max);
+            Assert.Equal((2000, sent, 0, drops), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent").GetInt32(),
                 w.GetProperty("send_failures").GetInt32(), w.GetProperty("queue_drops").GetInt32()));
         }
 
@@ -191,14 +200,19 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(entered, Assert.Single(media).PrimaryText);
         await Send("release-media.fixture", 1, NknBridgeChannel.Control);
         await child.WaitAsync(() => media.Any(f => f.PrimaryText == entered && f.Payload.SequenceEqual(new byte[] { 11 })));
-        await Check(1900, 1, 50, 100, 0); // Both dequeued; only the head has completed.
+        if (holdAcrossTick)
+            await Check(1900, 1, 50, 100, 100, 100, 1, 0); // Follower still in the SDK.
+        else
+            await child.AdvanceSummaryClockAsync(250);
 
         await Policy("limit", false);
         for (byte i = 0; i < 5; i++) await Send("loopback.fixture", i);
         await Policy("clear", true); // One overflow eviction, four flushed, no dispatch.
         await Send("release-media.fixture", 1, NknBridgeChannel.Control);
         await child.WaitAsync(() => media.Any(f => f.PrimaryText == hold && f.Payload.SequenceEqual(new byte[] { 11 })));
-        await Check(2000, 2, -1, -1, 5);
+        if (!holdAcrossTick)
+            await Check(1650, 1, 50, 100, 175, 250, 2, 5);
+        await Check(2000, 2, -1, -1, holdAcrossTick ? 1900 : -1, holdAcrossTick ? 1900 : -1, holdAcrossTick ? 1 : 0, holdAcrossTick ? 5 : 0);
         await child.ShutdownAsync();
         Assert.Equal(new[] { entered, hold, entered, hold }, media.Select(f => f.PrimaryText));
         Assert.Equal(new byte[] { 7, 7, 11, 11 }, media.Select(f => Assert.Single(f.Payload)));

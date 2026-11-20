@@ -39,6 +39,14 @@ func (l *rejectingMediaLane) BeginSend(dst string, p []byte) (func() error, erro
 	return l.gatedMediaLane.BeginSend(dst, p)
 }
 
+func checkMediaSendDuration(t *testing.T, w record, avgMedian, p95Max int) {
+	t.Helper()
+	if w["media_send_started_to_media_send_resolved_avg_ms"] != float64(avgMedian) || w["media_send_started_to_media_send_resolved_median_ms"] != float64(avgMedian) ||
+		w["media_send_started_to_media_send_resolved_p95_ms"] != float64(p95Max) || w["media_send_started_to_media_send_resolved_max_ms"] != float64(p95Max) {
+		t.Fatalf("want media send duration %d/%d/%d/%d ms, got %v", avgMedian, avgMedian, p95Max, p95Max, w)
+	}
+}
+
 func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reader, input := io.Pipe()
@@ -78,7 +86,7 @@ func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 			requireOK(t, err)
 			synctest.Wait()
 		}
-		check := func(window, sent, failures int) {
+		check := func(window, sent, failures, durationAvgMedian, durationP95Max int) {
 			t.Helper()
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
@@ -86,18 +94,19 @@ func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 				t.Fatalf("want %d media summaries, got %v", window, summaries)
 			}
 			r := summaries[window-1]
+			checkMediaSendDuration(t, r, durationAvgMedian, durationP95Max)
 			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(sent) || r["send_failures"] != float64(failures) {
 				t.Fatalf("window %d: want sent/failed %d/%d in 2000 ms, got %v", window, sent, failures, r)
 			}
 		}
 		send("hold", 7)
 		<-lane.entered
-		check(1, 0, 0)
+		check(1, 0, 0, -1, -1)
 		release()
 		synctest.Wait()
 		send("reject", 11)
-		check(2, 1, 1)
-		check(3, 0, 0)
+		check(2, 1, 1, 1000, 2000) // One 2000 ms success and one immediate rejection.
+		check(3, 0, 0, -1, -1)
 		if !slices.Equal(lane.destinations, []string{"hold", "reject"}) || diag.String() != "ScreenShare queue send failed: send rejected.\n" {
 			t.Fatalf("SDK entries %v, diagnostics %q", lane.destinations, &diag)
 		}
@@ -167,6 +176,15 @@ func TestMediaSummaryReportsWaitingQueueAndCountsFlushOnce(t *testing.T) {
 }
 
 func TestMediaSummaryQueueWaitIsSampledOnlyAtDispatch(t *testing.T) {
+	testMediaQueueWaitAndSendDuration(t, true)
+}
+
+func TestMediaSummarySendDurationExcludesQueueWaitAndDrops(t *testing.T) {
+	testMediaQueueWaitAndSendDuration(t, false)
+}
+
+func testMediaQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		names := []string{"head", "follower"}
 		payloads := [][]byte{{7}, {11}}
@@ -196,15 +214,16 @@ func TestMediaSummaryQueueWaitIsSampledOnlyAtDispatch(t *testing.T) {
 		stop := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
 		defer stop()
 		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
-		check := func(avgMedian, p95Max, drops int) {
+		check := func(avgMedian, p95Max, durationAvgMedian, durationP95Max, sent, drops int) {
 			t.Helper()
 			var w record
 			requireOK(t, json.Unmarshal(out.Bytes(), &w))
 			out.Reset()
+			checkMediaSendDuration(t, w, durationAvgMedian, durationP95Max)
 			if w["queue_enqueue_to_queue_dequeue_avg_ms"] != float64(avgMedian) || w["queue_enqueue_to_queue_dequeue_median_ms"] != float64(avgMedian) ||
 				w["queue_enqueue_to_queue_dequeue_p95_ms"] != float64(p95Max) || w["queue_enqueue_to_queue_dequeue_max_ms"] != float64(p95Max) ||
-				w["sample_window_ms"] != float64(2000) || w["frames_sent"] != float64(1) || w["send_failures"] != float64(0) || w["queue_drops"] != float64(drops) {
-				t.Fatalf("want wait %d/%d/%d/%d, one send and %d drops, got %v", avgMedian, avgMedian, p95Max, p95Max, drops, w)
+				w["sample_window_ms"] != float64(2000) || w["frames_sent"] != float64(sent) || w["send_failures"] != float64(0) || w["queue_drops"] != float64(drops) {
+				t.Fatalf("want wait %d/%d/%d/%d, %d sends and %d drops, got %v", avgMedian, avgMedian, p95Max, p95Max, sent, drops, w)
 			}
 		}
 		for i, name := range names {
@@ -219,8 +238,12 @@ func TestMediaSummaryQueueWaitIsSampledOnlyAtDispatch(t *testing.T) {
 		if !slices.Equal(lane.destinations, names) {
 			t.Fatalf("at handoff: SDK calls %v", lane.destinations)
 		}
-		tick(1900 * time.Millisecond)
-		check(50, 100, 0)
+		if holdAcrossTick {
+			tick(1900 * time.Millisecond)
+			check(50, 100, 100, 100, 1, 0)
+		} else {
+			tick(250 * time.Millisecond)
+		}
 		requireOK(t, b.setMediaPolicy(command{}, true, nil, false))
 		for i := 0; i < 5; i++ {
 			requireOK(t, b.enqueueMedia(b.current, "drop", []byte{byte(i)}))
@@ -228,8 +251,15 @@ func TestMediaSummaryQueueWaitIsSampledOnlyAtDispatch(t *testing.T) {
 		requireOK(t, b.setMediaPolicy(command{}, true, nil, true)) // One evicted and four flushed.
 		lane.results["follower"] <- nil
 		synctest.Wait()
-		tick(2 * time.Second)
-		check(-1, -1, 5)
+		if holdAcrossTick {
+			tick(2 * time.Second)
+			check(-1, -1, 1900, 1900, 1, 5)
+		} else {
+			tick(1650 * time.Millisecond)
+			check(50, 100, 175, 250, 2, 5)
+			tick(2 * time.Second)
+			check(-1, -1, -1, -1, 0, 0)
+		}
 		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
 			t.Fatalf("SDK calls %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
 		}

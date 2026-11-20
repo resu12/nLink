@@ -15,11 +15,13 @@ type mediaSendWindow struct {
 	depth                 int
 	oldest                time.Time
 	queueWaitMs           []int64
+	sendDurationMs        []int64
 }
 
-func (w *mediaSendWindow) finish(err error) {
+func (w *mediaSendWindow) finish(err error, durationMs int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.sendDurationMs = append(w.sendDurationMs, durationMs)
 	if err != nil {
 		w.failures++
 	} else {
@@ -57,11 +59,13 @@ func (w *mediaSendWindow) take() record {
 		"frames_sent": w.sent, "send_failures": w.failures, "queue_drops": w.drops,
 		"queue_mode": mediaQueueMode(w.catchUp), "queue_depth": w.depth, "oldest_queued_age_ms": age}
 	w.sent, w.failures, w.drops = 0, 0, 0
-	waits := w.queueWaitMs
-	w.queueWaitMs = nil
+	waits, durations := w.queueWaitMs, w.sendDurationMs
+	w.queueWaitMs, w.sendDurationMs = nil, nil
 	w.mu.Unlock()
 	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],
 		r["queue_enqueue_to_queue_dequeue_p95_ms"], r["queue_enqueue_to_queue_dequeue_max_ms"] = bulkDurationStats(waits)
+	r["media_send_started_to_media_send_resolved_avg_ms"], r["media_send_started_to_media_send_resolved_median_ms"],
+		r["media_send_started_to_media_send_resolved_p95_ms"], r["media_send_started_to_media_send_resolved_max_ms"] = bulkDurationStats(durations)
 	return r
 }
 
@@ -179,8 +183,9 @@ func (b *bridge) drainMedia(s *session, item queuedSend) {
 	q := &s.media
 	defer q.worker.Done()
 	for {
+		startedMs := time.Now().UnixMilli()
 		sendErr := awaitSend(s.lanes[1].BeginSend(item.destination, item.payload)) // May block or call back inline.
-		b.mediaWindow.finish(sendErr)
+		b.mediaWindow.finish(sendErr, max(0, time.Now().UnixMilli()-startedMs))
 		b.lockPublication()
 		if b.current != s || b.out.failure() != nil {
 			b.unlockPublication()
