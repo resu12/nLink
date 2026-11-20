@@ -227,6 +227,35 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.EndsWith("Connect failed (SDK reported onConnectFailed)", Assert.Single(child.Errors));
     }
 
+    [Fact]
+    public async Task NodeTransportHealth_ConnectIdentityFollowsReconnectWithoutTraffic()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        // Literal members keep the later lookalike on the wire after the exact key.
+        foreach (var (window, members, expectedId, key) in new[] {
+            (1, ",\"connectId\":\" attempt-A \"", " attempt-A ", "fc3a54c3"),
+            (2, ",\"connectId\":\"attempt-B\"", "attempt-B", "7c4d25c3"),
+            (3, "", "(none)", "3c6b183d"),
+            (4, ",\"connectId\":\"attempt-A\",\"ConnectID\":\"attempt-B\"", "attempt-A", "fc3a54c3"),
+            (5, ",\"ConnectID\":\"attempt-B\"", "(none)", "3c6b183d") })
+        {
+            await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"identifier\":\"peer\",\"id\":\"request\"" + members + "}\n"));
+            await child.WaitAsync(() => child.CountEvent("ready") == window);
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal(expectedId, w.GetProperty("connect_id").GetString());
+            Assert.Equal(key, w.GetProperty("connect_key").GetString());
+            Assert.Equal((2000, 0, 0, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32(),
+                w.GetProperty("total_messages_received_since_last").GetInt32(), w.GetProperty("total_bytes_received_since_last").GetInt32()));
+            Assert.Equal(0, child.CountEvent("disconnected"));
+        }
+        await child.ShutdownAsync();
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+    }
+
     private static void AssertMediaSendDuration(JsonElement w, int avgMedian, int p95Max) =>
         Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
             (w.GetProperty("media_send_started_to_media_send_resolved_avg_ms").GetInt32(), w.GetProperty("media_send_started_to_media_send_resolved_median_ms").GetInt32(),

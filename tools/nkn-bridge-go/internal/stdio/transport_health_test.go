@@ -18,6 +18,86 @@ func TestFixtureTransportHealthCountsInjectedReceivesWithoutSending(t *testing.T
 	testFixtureTransportHealth(t, true)
 }
 
+func TestFixtureTransportHealthConnectIdentityAcrossReconnect(t *testing.T) {
+	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
+			synctest.Test(t, func(t *testing.T) {
+				reader, input := io.Pipe()
+				var out bytes.Buffer
+				var lanes []*recordingLane
+				done := make(chan error, 1)
+				go func() {
+					done <- Run(reader, &out, bufferSink{io.Discard}, func(id string) Lane {
+						l := &recordingLane{id: id}
+						lanes = append(lanes, l)
+						return l
+					})
+				}()
+				defer func() { input.Close(); requireOK(t, <-done) }()
+				for i, want := range []struct {
+					members, id, key string
+					readyID          any // Legacy Go ready-event projection, independent of telemetry.
+				}{
+					{`,"connectId":" attempt-A "`, " attempt-A ", "fc3a54c3", " attempt-A "},
+					{`,"connectId":"attempt-B"`, "attempt-B", "7c4d25c3", "attempt-B"},
+					{"", "(none)", "3c6b183d", nil},
+					{`,"connectId":"attempt-A","ConnectID":"attempt-B"`, "attempt-A", "fc3a54c3", "attempt-B"},
+					{`,"ConnectID":"attempt-B"`, "(none)", "3c6b183d", "attempt-B"},
+				} {
+					// A map encoder would sort the lookalike before the exact key and miss the overwrite.
+					_, err := io.WriteString(input, `{"cmd":"connect","identifier":"peer","id":"request"`+want.members+"}\n")
+					requireOK(t, err)
+					synctest.Wait()
+					if len(lanes) != 3*(i+1) {
+						t.Fatalf("connect %d: got %d lanes", i+1, len(lanes))
+					}
+					for _, l := range lanes[3*i:] {
+						requireOK(t, l.ready(l.id))
+					}
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					var summaries, ready int
+					for dec := json.NewDecoder(&out); ; {
+						var r record
+						err := dec.Decode(&r)
+						if err == io.EOF {
+							break
+						}
+						requireOK(t, err) // A binary payload is not a JSON protocol record.
+						switch r["event"] {
+						case "ready":
+							ready++
+							if got := r["connectId"]; got != want.readyID {
+								t.Errorf("tick %d: ready connectId = %v, want %v", i+1, got, want.readyID)
+							}
+						case "error", "disconnected":
+							t.Fatalf("unexpected protocol record: %v", r)
+						case "bridge_transport_health_summary":
+							summaries++
+							if r["connect_id"] != want.id || r["connect_key"] != want.key {
+								t.Errorf("tick %d: got identity %v / %v, want %q / %s", i+1, r["connect_id"], r["connect_key"], want.id, want.key)
+							}
+							if r["sample_window_ms"] != 2000.0 || r["frames_sent_since_last"] != 0.0 ||
+								r["total_messages_received_since_last"] != 0.0 || r["total_bytes_received_since_last"] != 0.0 {
+								t.Errorf("unexpected window or traffic: %v", r)
+							}
+						}
+					}
+					if ready != 1 || (tc.optIn == "" && summaries != 0) || (tc.optIn == "1" && summaries != 1) {
+						t.Fatalf("tick %d: got %d ready events and %d health summaries", i+1, ready, summaries)
+					}
+				}
+				for _, l := range lanes {
+					if len(l.sent) != 0 {
+						t.Fatalf("unexpected SDK send on %s", l.id)
+					}
+				}
+			})
+		})
+	}
+}
+
 type sdkErrorTestLane struct {
 	recordingLane
 	connectFailed, wsError func()
@@ -138,7 +218,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 23 {
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 25 {
 						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {

@@ -137,6 +137,7 @@ type command struct {
 	Identifier, ConnectID, Topic string
 	Protocol                     json.RawMessage
 	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
+	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
 }
 
 type record = map[string]any
@@ -376,6 +377,11 @@ func (b *bridge) connect(c command) error {
 	if err := b.closeSession(); err != nil {
 		return err
 	}
+	if w := b.transportHealth; w != nil {
+		w.mu.Lock()
+		w.connectID = c.healthConnectID
+		w.mu.Unlock()
+	}
 	if retired != nil && retired.bulk != nil && retired.bulk.counts != (bulkSendCounts{}) {
 		if err := b.emit(retired.bulk.takeSendSummary()); err != nil {
 			return err
@@ -553,6 +559,9 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
+		if raw := fields["connectId"]; b.transportHealth != nil && raw != nil {
+			_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
+		}
 		return false, b.connect(c)
 	case "setBulkSendPolicy":
 		var mode string

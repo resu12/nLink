@@ -1,6 +1,8 @@
 package stdio
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"sync"
 	"time"
 )
@@ -11,6 +13,7 @@ type transportReceiveCounts struct{ messages, bytes int64 }
 
 type transportHealthWindow struct {
 	mu                   sync.Mutex
+	connectID            string
 	framesSent           int64
 	received             [len(channels)]transportReceiveCounts
 	lastReceived         [len(channels)]time.Time // Process-wide; not cleared with the window's counts.
@@ -87,6 +90,7 @@ func (w *transportHealthWindow) receive(lane, payloadBytes int, arrived time.Tim
 func (w *transportHealthWindow) take() record {
 	w.mu.Lock()
 	nowMs := time.Now().UnixMilli()
+	connectID := w.connectID
 	sent, received, last := w.framesSent, w.received, w.lastReceived
 	ready, readyAt := w.ready, w.readyAt
 	disconnects, reason := w.disconnects, w.lastDisconnectReason
@@ -104,7 +108,17 @@ func (w *transportHealthWindow) take() record {
 	if reason == "" {
 		reason = "(none)"
 	}
+	if connectID == "" {
+		connectID = "(none)"
+	}
+	connectKey := "(none)"
+	if normalized := trimJSWhitespace(connectID); normalized != "" {
+		// Node's diagnostic label, not an authentication or ownership check.
+		sum := sha1.Sum([]byte(normalized))
+		connectKey = hex.EncodeToString(sum[:4])
+	}
 	r := record{"event": "bridge_transport_health_summary", "sample_window_ms": transportHealthInterval.Milliseconds(),
+		"connect_id": connectID, "connect_key": connectKey,
 		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge,
 		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason,
 		"connect_failed_count_since_last": connectFailed, "ws_error_count_since_last": wsErrors}
