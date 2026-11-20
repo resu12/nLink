@@ -101,6 +101,57 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeMediaSummary_ReportsWaitingQueueAndCountsFlushOnce()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info);
+        var media = child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().Where(f => f.Channel == NknBridgeChannel.Media);
+        var summaries = WithTextField(child.Output, "event", "bridge_media_send_summary");
+        Task Send(string dst, byte value, NknBridgeChannel lane = NknBridgeChannel.Media) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, [value], lane));
+        async Task SetPolicy(string id, bool flush)
+        {
+            var cmd = new { cmd = "setScreenSharePolicy", id, mode = "catch_up_only", generation = 0, flushQueued = flush };
+            await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(cmd) + "\n"));
+            await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", id).Any());
+        }
+        async Task Check(int advanceMs, int window, string mode, int depth, int age, int drops, int sent)
+        {
+            await child.AdvanceSummaryClockAsync(advanceMs); // Independent control lane.
+            await child.WaitAsync(() => summaries.Count() >= window);
+            var records = summaries.ToArray();
+            Assert.Equal(window, records.Length);
+            var r = records[^1];
+            Assert.Equal((mode, depth, age, drops, sent, 0, 2000),
+                (r.GetProperty("queue_mode").GetString(), r.GetProperty("queue_depth").GetInt32(),
+                 r.GetProperty("oldest_queued_age_ms").GetInt32(), r.GetProperty("queue_drops").GetInt32(),
+                 r.GetProperty("frames_sent").GetInt32(), r.GetProperty("send_failures").GetInt32(), r.GetProperty("sample_window_ms").GetInt32()));
+        }
+
+        await Send("hold-media.fixture", 7);
+        await child.WaitAsync(() => media.Any(f => f.PrimaryText == "entered-media.fixture"));
+        await Check(2000, 1, "normal", 0, 0, 0, 0);
+        await child.AdvanceSummaryClockAsync(500);
+        await Send("loopback.fixture", 11); // 2.5 s
+        await child.WriteAsync(Ping("first-waiting"));
+        await child.WaitAsync(() => child.HasPong("first-waiting"));
+        await child.AdvanceSummaryClockAsync(1000);
+        await Send("topic-loopback.fixture", 13); // 3.5 s
+        await SetPolicy("keep", false);
+        await Check(500, 2, "catch_up_only", 2, 1500, 0, 0);
+        await SetPolicy("flush", true);
+        await Send("release-media.fixture", 1, NknBridgeChannel.Control);
+        await child.WaitAsync(() => media.Any(f => f.PrimaryText == "hold-media.fixture"));
+        await Check(2000, 3, "catch_up_only", 0, 0, 2, 1);
+        await Check(2000, 4, "catch_up_only", 0, 0, 0, 0);
+        await child.ShutdownAsync();
+        Assert.Equal(new[] { "entered-media.fixture", "hold-media.fixture" }, media.Select(f => f.PrimaryText));
+        Assert.Equal(new byte[] { 7 }, media.Last().Payload);
+        Assert.Empty(child.Errors);
+    }
+
+    [Fact]
     public async Task NodeControlTimeout_AdvancesFifoOnceAndIgnoresLateSettlement()
     {
         var info = NodeReference(receiveFixture: true);

@@ -104,6 +104,68 @@ func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 	})
 }
 
+func TestMediaSummaryReportsWaitingQueueAndCountsFlushOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(lane.stopped) })
+		lane.onClose = release
+		var diag bytes.Buffer
+		var windows []record
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if p[0] == '{' {
+				var r record
+				if err := json.Unmarshal(p, &r); err != nil {
+					return 0, err
+				}
+				if r["event"] == "bridge_media_send_summary" {
+					windows = append(windows, r)
+				}
+			}
+			return len(p), nil
+		}), bufferSink{&diag}, func(id string) Lane {
+			if id == "peer-media" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "peer"}))
+		defer b.closeSession()
+		stop := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
+		defer stop()
+		tick := func(ms int) { time.Sleep(time.Duration(ms) * time.Millisecond); synctest.Wait() }
+		check := func(ms, window int, mode string, depth, age, drops, sent int) {
+			t.Helper()
+			tick(ms)
+			if len(windows) != window {
+				t.Fatalf("want %d media summaries, got %v", window, windows)
+			}
+			w := windows[window-1]
+			if w["queue_mode"] != mode || w["queue_depth"] != float64(depth) || w["oldest_queued_age_ms"] != float64(age) ||
+				w["queue_drops"] != float64(drops) || w["frames_sent"] != float64(sent) || w["send_failures"] != float64(0) || w["sample_window_ms"] != float64(2000) {
+				t.Fatalf("window %d: want mode/depth/age/drops/sent %s/%d/%d/%d/%d, got %v", window, mode, depth, age, drops, sent, w)
+			}
+		}
+		requireOK(t, b.enqueueMedia(b.current, "hold", []byte{7}))
+		<-lane.entered
+		check(2000, 1, "normal", 0, 0, 0, 0)
+		tick(500)
+		requireOK(t, b.enqueueMedia(b.current, "first", []byte{11}))
+		tick(1000)
+		requireOK(t, b.enqueueMedia(b.current, "second", []byte{13}))
+		generation := int64(0)
+		requireOK(t, b.setMediaPolicy(command{}, true, &generation, false))
+		check(500, 2, "catch_up_only", 2, 1500, 0, 0)
+		requireOK(t, b.setMediaPolicy(command{}, true, &generation, true))
+		release()
+		synctest.Wait()
+		check(2000, 3, "catch_up_only", 0, 0, 2, 1)
+		check(2000, 4, "catch_up_only", 0, 0, 0, 0)
+		if !slices.Equal(lane.destinations, []string{"hold"}) || len(lane.sent) != 1 || !bytes.Equal(lane.sent[0], []byte{7}) || diag.Len() != 0 {
+			t.Fatalf("SDK entries %v, payloads %v, diagnostics %q", lane.destinations, lane.sent, &diag)
+		}
+	})
+}
+
 func TestRetirementWriteFailureClosesLanesWithoutStartingReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lanes []*gatedMediaLane
@@ -247,8 +309,14 @@ func TestMediaQueueLimitAndRetirement(t *testing.T) {
 					}
 				}
 				requireOK(t, b.setMediaPolicy(command{Cmd: "setScreenSharePolicy"}, true, nil, false))
+				if w := b.mediaWindow.take(); w["queue_drops"] != int64(tc.count-tc.keep) || w["queue_depth"] != tc.keep || w["queue_mode"] != "catch_up_only" {
+					t.Fatalf("overflow summary: %v", w)
+				}
 				out.Reset() // Old sender is held until connect closes its lane.
 				requireOK(t, b.connect(c))
+				if w := b.mediaWindow.take(); w["queue_drops"] != int64(tc.keep) || w["queue_depth"] != 0 || w["queue_mode"] != "normal" {
+					t.Fatalf("retirement summary: %v", w)
+				}
 				dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
 				var retired, ack map[string]any
 				requireOK(t, dec.Decode(&retired))

@@ -303,13 +303,15 @@ func (b *bridge) closeSession() error {
 		q.retryAt = time.Time{}
 		bulkRetirement = q.retirementSnapshot(cleared)
 	}
+	mediaDropped := 0
 	if s != nil && len(s.media.waiting) > 0 {
 		// Snapshot before Close: only waiting frames are drops; the send is still in flight.
 		q := &s.media
-		dropped := len(q.waiting)
+		mediaDropped = len(q.waiting)
 		q.waiting, q.bytes, q.catchUp = nil, 0, false
-		retirement = q.snapshot(dropped)
+		retirement = q.snapshot(mediaDropped)
 	}
+	b.mediaWindow.observeQueue(&mediaQueue{}, mediaDropped) // Retirement restores normal even with no waiting frames.
 	b.unlockPublication()
 	if s != nil {
 		for i, lane := range s.lanes {

@@ -7,10 +7,13 @@ import (
 
 const mediaSampleWindow = 2 * time.Second
 
-// Process-wide diagnostics: count settled SDK calls, never queue entries or peer deliveries.
+// Process-wide diagnostics. Outcomes and drops reset each window; queue gauges do not.
 type mediaSendWindow struct {
-	mu             sync.Mutex
-	sent, failures int64
+	mu                    sync.Mutex
+	sent, failures, drops int64
+	catchUp               bool
+	depth                 int
+	oldest                time.Time
 }
 
 func (w *mediaSendWindow) finish(err error) {
@@ -23,12 +26,30 @@ func (w *mediaSendWindow) finish(err error) {
 	}
 }
 
+// Called under publication, where the queue mutation and its drop count are known.
+func (w *mediaSendWindow) observeQueue(q *mediaQueue, dropped int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.catchUp, w.depth = q.catchUp, len(q.waiting)
+	w.drops += int64(dropped)
+	if w.depth > 0 {
+		w.oldest = q.waiting[0].queuedAt
+	} else {
+		w.oldest = time.Time{}
+	}
+}
+
 func (w *mediaSendWindow) take() record {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var age int64
+	if w.depth > 0 {
+		age = max(0, time.Now().UnixMilli()-w.oldest.UnixMilli())
+	}
 	r := record{"event": "bridge_media_send_summary", "sample_window_ms": mediaSampleWindow.Milliseconds(),
-		"frames_sent": w.sent, "send_failures": w.failures}
-	w.sent, w.failures = 0, 0
+		"frames_sent": w.sent, "send_failures": w.failures, "queue_drops": w.drops,
+		"queue_mode": mediaQueueMode(w.catchUp), "queue_depth": w.depth, "oldest_queued_age_ms": age}
+	w.sent, w.failures, w.drops = 0, 0, 0
 	return r
 }
 
@@ -56,16 +77,19 @@ func (q *mediaQueue) pop() queuedSend {
 	return item
 }
 
+func mediaQueueMode(catchUp bool) string {
+	if catchUp {
+		return "catch_up_only"
+	}
+	return "normal"
+}
+
 func (q *mediaQueue) snapshot(dropped int) record {
 	var age int64
 	if len(q.waiting) > 0 {
 		age = time.Since(q.waiting[0].queuedAt).Milliseconds()
 	}
-	mode := "normal"
-	if q.catchUp {
-		mode = "catch_up_only"
-	}
-	return record{"event": "screen_share_queue_state", "mode": mode,
+	return record{"event": "screen_share_queue_state", "mode": mediaQueueMode(q.catchUp),
 		"queueDepth": len(q.waiting), "queuedBytes": q.bytes, "inFlight": q.inFlight,
 		"droppedSinceLast": dropped, "oldestQueuedAgeMs": age,
 		"congested": len(q.waiting) >= 8 || q.bytes >= 128*1024 || age >= 250,
@@ -73,6 +97,7 @@ func (q *mediaQueue) snapshot(dropped int) record {
 }
 
 func (b *bridge) mediaStateLocked(q *mediaQueue, dropped int) error {
+	b.mediaWindow.observeQueue(q, dropped)
 	return b.emitLocked(q.snapshot(dropped))
 }
 
