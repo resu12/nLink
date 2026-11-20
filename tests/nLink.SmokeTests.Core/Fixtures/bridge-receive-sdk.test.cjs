@@ -1,0 +1,38 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MultiClient } = require('./bridge-receive-sdk.cjs');
+
+test('closing before the next turn suppresses only the retired ready callbacks', async () => {
+  const lanes = ['peer', 'peer-media', 'peer-bulk'];
+  const seen = [];
+  const retired = lanes.map(id => new MultiClient({ identifier: id }));
+  retired.forEach((client, i) => client.onConnect(() => seen.push('retired:' + lanes[i])));
+  retired.forEach(client => client.close());
+  lanes.forEach(id => new MultiClient({ identifier: id }).onConnect(() => seen.push('current:' + id)));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, lanes.map(id => 'current:' + id));
+});
+
+test('a control release and a media close affect only their own connection', async () => {
+  function connection() {
+    const [control, media] = ['peer', 'peer-media', 'peer-bulk'].map(identifier => new MultiClient({ identifier }));
+    const frames = [];
+    media.onMessage(({ src, data }) => frames.push([src, ...data]));
+    return { control, media, frames };
+  }
+
+  const old = connection();
+  const first = old.media.send('hold-media.fixture', Buffer.from([1]));
+  const next = connection(); // Same identifiers, different client objects.
+  assert.throws(() => next.control.send('release-media.fixture'), /media gate not occupied/);
+  const second = next.media.send('hold-media.fixture', Buffer.from([42]));
+  const canceled = assert.rejects(first, /fixture media lane closed/);
+  old.media.close();
+  await canceled;
+  assert.throws(() => old.control.send('release-media.fixture'), /media gate not occupied/);
+  assert.deepEqual(old.frames, [['entered-media.fixture', 1]]);
+  assert.deepEqual(next.frames, [['entered-media.fixture', 42]]);
+  next.control.send('release-media.fixture');
+  await second;
+  assert.deepEqual(next.frames, [['entered-media.fixture', 42], ['hold-media.fixture', 42]]);
+});

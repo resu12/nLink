@@ -14,7 +14,8 @@ import (
 	"time"
 )
 
-// Lanes may call back synchronously from a method or from another goroutine.
+// Lanes may call back synchronously or from another goroutine. On the media
+// lane, Close must interrupt a blocked Send and reject sends after closure.
 type Lane interface {
 	Start(ready func(address string) error, message func(source, topic string, data []byte) error, disconnected func(closed bool) error) error
 	Subscribe(topic string) error
@@ -28,6 +29,7 @@ type session struct {
 	lanes        [3]Lane
 	addresses    [3]string
 	readyEmitted bool
+	media        mediaQueue
 }
 
 type bridge struct {
@@ -235,20 +237,36 @@ func (b *bridge) finishLosses() {
 	}
 }
 
-func (b *bridge) closeSession() {
+func (b *bridge) closeSession() error {
 	b.lockPublication()
 	s := b.current
 	b.current = nil // Invalidate before Close: a retiring lane can still call back.
+	var retirement record
+	if s != nil && len(s.media.waiting) > 0 {
+		// Snapshot before Close: only waiting frames are drops; the send is still in flight.
+		q := &s.media
+		dropped := len(q.waiting)
+		q.waiting, q.bytes, q.catchUp = nil, 0, false
+		retirement = q.snapshot(dropped)
+	}
 	b.unlockPublication()
 	if s != nil {
 		for _, lane := range s.lanes {
 			lane.Close()
 		}
+		s.media.worker.Wait()
 	}
+	if retirement != nil {
+		// Backpressure can delay the replacement ACK, but must not delay lane cleanup.
+		return b.emit(retirement)
+	}
+	return nil
 }
 
 func (b *bridge) connect(c command) error {
-	b.closeSession()
+	if err := b.closeSession(); err != nil {
+		return err
+	}
 	s := new(session)
 	base := strings.TrimSpace(c.Identifier)
 	for i, name := range channels {
@@ -295,7 +313,12 @@ func (b *bridge) connect(c command) error {
 			if c.ConnectID != "" {
 				r["connectId"] = c.ConnectID
 			}
-			return b.emitLocked(r)
+			if err := b.emitLocked(r); err != nil {
+				return err
+			}
+			// A same-process reconnect must clear the adapter's old backpressure
+			// before it will submit the first media frame to this session.
+			return b.mediaStateLocked(&s.media, 0)
 		}, func(source, topic string, data []byte) error {
 			var observed int64
 			if i == 1 && topic == "" {
@@ -354,6 +377,16 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
 		return false, b.connect(c)
+	case "setScreenSharePolicy":
+		var policy struct {
+			Mode        string
+			Generation  *int64
+			FlushQueued bool
+		}
+		if err := json.Unmarshal(line, &policy); err != nil {
+			return false, reject("Invalid screen share policy.")
+		}
+		return false, b.setMediaPolicy(c, strings.EqualFold(strings.TrimSpace(policy.Mode), "catch_up_only"), policy.Generation, policy.FlushQueued)
 	case "subscribe":
 		topic := strings.TrimSpace(c.Topic)
 		if topic == "" {
@@ -423,6 +456,8 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 		}
 		break
 	}
-	b.closeSession()
+	if err := b.closeSession(); err != nil {
+		return err
+	}
 	return b.emit(record{"event": "disconnected", "reason": "shutdown"})
 }

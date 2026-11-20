@@ -18,11 +18,11 @@ import (
 )
 
 type countedLane struct {
-	fixtureLane
+	*fixtureLane
 	closes int
 }
 
-func (l *countedLane) Close() { l.closes++ }
+func (l *countedLane) Close() { l.closes++; l.fixtureLane.Close() }
 
 func TestRejectedSendBehindBlockedLossStillShutsDown(t *testing.T) {
 	in, input := io.Pipe()
@@ -33,8 +33,9 @@ func TestRejectedSendBehindBlockedLossStillShutsDown(t *testing.T) {
 	var lanes []*countedLane
 	done := make(chan error, 1)
 	go func() {
+		makeLane := newFixtureLanes()
 		done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
-			l := &countedLane{fixtureLane: fixtureLane{id: id}}
+			l := &countedLane{fixtureLane: makeLane(id).(*fixtureLane)}
 			lanes = append(lanes, l)
 			return l
 		})
@@ -52,7 +53,9 @@ func TestRejectedSendBehindBlockedLossStillShutsDown(t *testing.T) {
 	if _, err := io.ReadFull(stderr, first[:]); err != nil || first[0] != 'I' {
 		t.Fatalf("expected a blocked loss diagnostic, got %q, %v", first, err)
 	}
-	stream := append(bytes.Repeat(send("reject.fixture"), 8), "{\"cmd\":\"ping\",\"id\":9}\n{\"cmd\":\"shutdown\"}\n"...)
+	rejected := send("reject.fixture")
+	rejected[3] = 0 // Exercise a rejection on the stdin command loop, not the media worker.
+	stream := append(bytes.Repeat(rejected, 8), "{\"cmd\":\"ping\",\"id\":9}\n{\"cmd\":\"shutdown\"}\n"...)
 	if _, err := input.Write(stream); err != nil {
 		t.Fatal(err)
 	}
@@ -143,14 +146,14 @@ func TestInlineDisconnectDoesNotBlockCommands(t *testing.T) {
 		var out bytes.Buffer
 		done := make(chan error, 1)
 		go func() {
-			done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane { return &fixtureLane{id: id} })
+			done <- stdio.Run(in, &out, diagnostic, newFixtureLanes())
 		}()
 		const dest = "disconnect.fixture"
 		h := make([]byte, 16)
 		h[1], h[2], h[3] = 2, 1, 1 // A media SEND invokes the disconnect callback inline.
 		binary.LittleEndian.PutUint16(h[6:], uint16(len(dest)))
-		stream := append([]byte("{\"cmd\":\"connect\",\"id\":1}\n"), bytes.Repeat(append(h, dest...), 32)...)
-		stream = append(stream, "{\"cmd\":\"ping\",\"id\":2}\n{\"cmd\":\"connect\",\"id\":3}\n"...)
+		send := append(h, dest...)
+		stream := append([]byte("{\"cmd\":\"connect\",\"id\":1}\n"), send...)
 		if _, err := input.Write(stream); err != nil {
 			t.Fatal(err)
 		}
@@ -158,11 +161,19 @@ func TestInlineDisconnectDoesNotBlockCommands(t *testing.T) {
 		if _, err := io.ReadFull(stderr, first[:]); err != nil || first[0] != 'I' {
 			t.Fatalf("loss diagnostic did not start: %q, %v", first, err)
 		}
+		if _, err := input.Write(append(bytes.Repeat(send, 31), "{\"cmd\":\"ping\",\"id\":2}\n{\"cmd\":\"connect\",\"id\":3}\n"...)); err != nil {
+			t.Fatal(err)
+		}
 		synctest.Wait() // Only one byte drained: the first stderr write is still blocked.
 		dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
 		for _, want := range []string{"ok", "ready", "pong", "ok", "ready"} {
 			var r map[string]any
-			if err := dec.Decode(&r); err != nil || (r["event"] != want && r["type"] != want) {
+			err := dec.Decode(&r)
+			for err == nil && r["event"] == "screen_share_queue_state" {
+				r = nil
+				err = dec.Decode(&r)
+			}
+			if err != nil || (r["event"] != want && r["type"] != want) {
 				t.Errorf("while stderr blocked: wanted %s, got %v (%v)", want, r, err)
 				break
 			}

@@ -1,0 +1,193 @@
+package stdio
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+	"testing/synctest"
+)
+
+type gatedMediaLane struct {
+	recordingLane
+	entered, stopped chan struct{}
+}
+
+func (l *gatedMediaLane) Send(dst string, p []byte) error {
+	_ = l.recordingLane.Send(dst, p)
+	if dst == "hold" {
+		close(l.entered)
+		<-l.stopped
+	}
+	return l.message(dst, "", p)
+}
+
+func TestRetirementWriteFailureClosesLanesWithoutStartingReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lanes []*gatedMediaLane
+		failWrite := false
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if failWrite {
+				return 0, io.ErrClosedPipe
+			}
+			return len(p), nil
+		}), bufferSink{io.Discard}, func(id string) Lane {
+			l := &gatedMediaLane{recordingLane: recordingLane{id: id}, entered: make(chan struct{}), stopped: make(chan struct{})}
+			l.onClose = func() { close(l.stopped) }
+			lanes = append(lanes, l)
+			return l
+		})
+		c := command{Cmd: "connect"}
+		requireOK(t, b.connect(c))
+		requireOK(t, b.enqueueMedia(b.current, "hold", []byte{1}))
+		<-lanes[1].entered
+		requireOK(t, b.enqueueMedia(b.current, "queued", []byte{2}))
+		failWrite = true
+		if err := b.connect(c); !errors.Is(err, io.ErrClosedPipe) || b.current != nil || len(lanes) != 3 {
+			t.Fatalf("retirement failure: err=%v, replacement installed=%t, lanes=%d", err, b.current != nil, len(lanes))
+		}
+		for _, l := range lanes {
+			if l.closed != 1 {
+				t.Fatalf("lane %s closed %d times", l.id, l.closed)
+			}
+		}
+	})
+}
+
+func TestBlockedRetirementReportDoesNotHoldOldLanesOrWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		var lanes []*gatedMediaLane
+		reportEntered, drainReport := make(chan struct{}), make(chan struct{})
+		b := newBridge(writeFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte(`"droppedSinceLast":1`)) {
+				close(reportEntered)
+				<-drainReport
+			}
+			return out.Write(p)
+		}), bufferSink{io.Discard}, func(id string) Lane {
+			l := &gatedMediaLane{recordingLane: recordingLane{id: id}, entered: make(chan struct{}), stopped: make(chan struct{})}
+			l.onClose = func() { close(l.stopped) }
+			lanes = append(lanes, l)
+			return l
+		})
+		c := command{Cmd: "connect", ConnectID: "same-id"}
+		requireOK(t, b.connect(c))
+		old := b.current
+		// Hold the send's final callback even after the lane has been closed.
+		finishSend := make(chan struct{})
+		callback := lanes[1].message
+		lanes[1].message = func(src, topic string, p []byte) error {
+			<-finishSend
+			return callback(src, topic, p)
+		}
+		requireOK(t, b.enqueueMedia(old, "hold", []byte{1}))
+		<-lanes[1].entered
+		requireOK(t, b.enqueueMedia(old, "queued", []byte{2}))
+		out.Reset()
+		reconnected := make(chan error, 1)
+		go func() { reconnected <- b.connect(c) }()
+		synctest.Wait()
+		for _, l := range lanes[:3] {
+			if l.closed != 1 {
+				t.Errorf("lane %s not closed before the retirement write", l.id)
+			}
+		}
+		select {
+		case <-reportEntered:
+			t.Error("retirement write started before the held send finished")
+		default:
+		}
+		close(finishSend)
+		joined := make(chan struct{})
+		go func() { old.media.worker.Wait(); close(joined) }()
+		synctest.Wait()
+		select {
+		case <-joined:
+		default:
+			t.Error("old worker still running with the retirement write blocked")
+		}
+		select {
+		case <-reportEntered:
+		default:
+			t.Error("retirement report not offered to stdout")
+		}
+		if b.current != nil || len(lanes) != 3 || out.Len() != 0 {
+			t.Error("replacement or stale output appeared before stdout drained")
+		}
+		close(drainReport)
+		requireOK(t, <-reconnected)
+		dec := json.NewDecoder(&out)
+		var report, ack map[string]any
+		requireOK(t, dec.Decode(&report))
+		requireOK(t, dec.Decode(&ack))
+		if report["event"] != "screen_share_queue_state" || report["inFlight"] != true || report["droppedSinceLast"] != float64(1) ||
+			ack["event"] != "ok" || ack["cmd"] != "connect" || dec.Decode(&ack) != io.EOF || len(lanes) != 6 {
+			t.Fatalf("unexpected retirement report or replacement ACK: %v / %v", report, ack)
+		}
+		requireOK(t, b.closeSession())
+	})
+}
+
+func TestMediaQueueLimitAndRetirement(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		count, size, keep int
+	}{
+		{"normal-count", 25, 1, 24}, {"normal-bytes", 7, 64 * 1024, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				var lanes []*gatedMediaLane
+				b := newBridge(&out, bufferSink{io.Discard}, func(id string) Lane {
+					l := &gatedMediaLane{recordingLane: recordingLane{id: id}, entered: make(chan struct{}), stopped: make(chan struct{})}
+					l.onClose = func() { close(l.stopped) }
+					lanes = append(lanes, l)
+					return l
+				})
+				defer b.finishLosses()
+				defer b.closeSession()
+				c := command{Cmd: "connect", ConnectID: "same-id"}
+				requireOK(t, b.connect(c))
+				requireOK(t, b.enqueueMedia(b.current, "hold", []byte{0}))
+				<-lanes[1].entered
+				for n := 1; n <= tc.count; n++ {
+					requireOK(t, b.enqueueMedia(b.current, "old-queued", bytes.Repeat([]byte{byte(n)}, tc.size)))
+				}
+				q := &b.current.media
+				if !q.inFlight || len(q.waiting) != tc.keep || q.bytes != tc.keep*tc.size {
+					t.Fatal("wrong waiting limits")
+				}
+				for i, item := range q.waiting {
+					if item.payload[0] != byte(tc.count-tc.keep+i+1) {
+						t.Fatal("did not evict oldest first")
+					}
+				}
+				requireOK(t, b.setMediaPolicy(command{Cmd: "setScreenSharePolicy"}, true, nil, false))
+				out.Reset() // Old sender is held until connect closes its lane.
+				requireOK(t, b.connect(c))
+				dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
+				var retired, ack map[string]any
+				requireOK(t, dec.Decode(&retired))
+				requireOK(t, dec.Decode(&ack))
+				if retired["event"] != "screen_share_queue_state" || retired["droppedSinceLast"] != float64(tc.keep) ||
+					retired["queueDepth"] != float64(0) || retired["queuedBytes"] != float64(0) || retired["inFlight"] != true ||
+					retired["mode"] != "normal" || ack["event"] != "ok" || ack["cmd"] != "connect" || dec.Decode(&ack) != io.EOF ||
+					lanes[1].closed != 1 || !slices.Equal(lanes[1].destinations, []string{"hold"}) {
+					t.Fatal("retiring send published a callback or drained old frames into the successor")
+				}
+				if q := &b.current.media; q.catchUp || q.inFlight || len(q.waiting) != 0 || q.bytes != 0 {
+					t.Fatal("successor inherited old queue")
+				}
+				requireOK(t, b.enqueueMedia(b.current, "survivor", []byte{42}))
+				b.current.media.worker.Wait()
+				if !slices.Equal(lanes[4].destinations, []string{"survivor"}) || !bytes.Contains(out.Bytes(), []byte("survivor")) {
+					t.Fatal("new media lane did not send and publish")
+				}
+			})
+		})
+	}
+}

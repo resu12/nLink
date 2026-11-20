@@ -73,6 +73,9 @@ func (b *bridge) readSend(r *bufio.Reader) error {
 	if h[2] != 1 || h[3] >= byte(len(channels)) || b.current == nil {
 		return b.diagnostic("Binary frame failed: invalid or unconnected send.\n")
 	}
+	if h[3] == 1 {
+		return b.enqueueMedia(b.current, destination, body[offset:])
+	}
 	err := b.current.lanes[h[3]].Send(destination, body[offset:])
 	if outputErr := b.out.failure(); outputErr != nil {
 		return outputErr

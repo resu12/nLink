@@ -162,6 +162,156 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         from signal in new[] { "disconnect", "close" }
         select new object[] { child[0], lane, signal };
 
+    public static IEnumerable<object[]> MediaPolicyCases()
+    {
+        foreach (var child in TranscriptChildren())
+        {
+            yield return [child[0], 0, false, 6, 4, false, new[] { 0, 1, 2, 3, 4, 5, 6 }]; // Mode alone does not trim.
+            yield return [child[0], 0, false, 6, 4, true, new[] { 0, 4, 5, 6, 7 }];        // Next enqueue: newest four.
+            yield return [child[0], 0, false, 3, 32 * 1024, true, new[] { 0, 2, 3, 4 }];  // Exactly 96 KiB fits.
+            yield return [child[0], 1, false, 6, 4, true, new[] { 0, 7 }];                // New generation.
+            yield return [child[0], 0, true, 6, 4, true, new[] { 0, 7 }];                 // Explicit flush.
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(MediaPolicyCases))]
+    public async Task MediaPolicy_WithBlockedSend_PreservesControlAndExpectedFrames(
+        string implementation, int generation, bool flush, int queued, int size, bool enqueueAfterPolicy, int[] expected)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        byte[] Payload(int id) => Enumerable.Repeat((byte)id, size).ToArray();
+        Task Send(string destination, NknBridgeChannel channel, byte[] payload) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(destination, payload, channel));
+        BridgeBinaryFrame[] Frames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+        IEnumerable<JsonElement> States() => WithTextField(child.Output, "event", "screen_share_queue_state");
+        void AssertWaiting(string mode, int count)
+        {
+            var state = States().Last();
+            Assert.Equal(mode, state.GetProperty("mode").GetString());
+            Assert.True(state.GetProperty("inFlight").GetBoolean());
+            Assert.Equal(count, state.GetProperty("queueDepth").GetInt32());
+            Assert.Equal(count * size, state.GetProperty("queuedBytes").GetInt32());
+        }
+
+        await Send("hold-media.fixture", NknBridgeChannel.Media, Payload(0));
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-media.fixture"));
+        var entered = Assert.Single(Frames());
+        Assert.Equal(NknBridgeChannel.Media, entered.Channel);
+        Assert.Equal(Payload(0), entered.Payload);
+        for (int i = 1; i <= queued; i++)
+            await Send("loopback.fixture", NknBridgeChannel.Media, Payload(i));
+        await child.WriteAsync(Ping("queued"));
+        await child.WaitAsync(() => child.HasPong("queued"));
+        AssertWaiting("normal", queued);
+
+        var command = new { cmd = "setScreenSharePolicy", id = "policy", mode = "catch_up_only", generation, flushQueued = flush };
+        await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(command) + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "policy").Any());
+        AssertWaiting("catch_up_only", flush || generation != 0 ? 0 : queued);
+
+        if (enqueueAfterPolicy)
+            await Send("loopback.fixture", NknBridgeChannel.Media, Payload(queued + 1));
+        byte[] control = [0xff, 0, 10];
+        await Send("loopback.fixture", NknBridgeChannel.Control, control);
+        await child.WriteAsync(Ping("while-held"));
+        await child.WaitAsync(() => child.HasPong("while-held") && Frames().Any(f => f.Channel == NknBridgeChannel.Control));
+        var controlFrame = Assert.Single(Frames(), f => f.Channel == NknBridgeChannel.Control);
+        Assert.Equal("loopback.fixture", controlFrame.PrimaryText);
+        Assert.Equal(control, controlFrame.Payload);
+        Assert.Equal("entered-media.fixture", Assert.Single(Frames(), f => f.Channel == NknBridgeChannel.Media).PrimaryText);
+        AssertWaiting("catch_up_only", expected.Length - 1);
+        Assert.Equal(1 + queued + (enqueueAfterPolicy ? 1 : 0) - expected.Length,
+            States().Sum(s => s.GetProperty("droppedSinceLast").GetInt32()));
+
+        await Send("release-media.fixture", NknBridgeChannel.Control, [1]);
+        await child.WaitAsync(() =>
+        {
+            var last = States().Last();
+            return !last.GetProperty("inFlight").GetBoolean() && last.GetProperty("queueDepth").GetInt32() == 0;
+        });
+        await child.ShutdownAsync();
+        var frames = Frames();
+        Assert.All(frames, f => Assert.Equal(BridgeBinaryFrameKind.Message, f.Kind));
+        Assert.Equal(expected.Length + 2, frames.Length); // SDK entry, control echo, then only the surviving media.
+        Assert.Same(entered, frames[0]);
+        Assert.Same(controlFrame, frames[1]);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            var frame = frames[i + 2];
+            Assert.Equal(NknBridgeChannel.Media, frame.Channel);
+            Assert.Equal(i == 0 ? "hold-media.fixture" : "loopback.fixture", frame.PrimaryText);
+            Assert.Equal(Payload(expected[i]), frame.Payload);
+        }
+        Assert.Empty(child.Errors);
+        Assert.Equal(0, child.CountEvent("error"));
+    }
+
+    [Theory]
+    [MemberData(nameof(TranscriptChildren))]
+    public async Task MediaReconnect_ResetsSevereQueueAndRetiresHeldSend(string implementation)
+    {
+        await using var child = await FramingChild.StartAsync(TranscriptStart(implementation, receiveFixture: true));
+        Task Send(string dst, NknBridgeChannel channel, byte value) =>
+            child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(dst, new[] { value }, channel));
+        BridgeBinaryFrame[] Frames() => child.Transcript.Select(e => e.Frame).OfType<BridgeBinaryFrame>().ToArray();
+
+        await Send("hold-media.fixture", NknBridgeChannel.Media, 1);
+        await child.WaitAsync(() => Frames().Length == 1);
+        for (byte i = 2; i < 18; i++)
+            await Send("loopback.fixture", NknBridgeChannel.Media, i);
+        await child.WriteAsync(Ping("old-queued"));
+        await child.WaitAsync(() => child.HasPong("old-queued"));
+        var oldState = WithTextField(child.Output, "event", "screen_share_queue_state").Last();
+        var identity = new NknIdentity("media-reconnect", "media-reconnect.fixture");
+        var options = LoadNknOptionsWithOverrides(Path.Combine(Path.GetTempPath(), $"nlink-{Guid.NewGuid():N}", "id.json"), identity.Identifier);
+        using var adapter = new RealNknClientAdapter(identity, options); // Feed wire observations only.
+        adapter.HandleStdoutJsonLineForTests(oldState.GetRawText());
+        var blocked = adapter.GetScreenShareQueueStateForTests();
+        Assert.True(blocked.IsSevere && blocked.InFlight);
+        Assert.Equal(16, blocked.QueueDepth);
+
+        // Reuse the original IDs. No new media or policy command may be needed to clear backpressure.
+        var beforeReconnect = child.Output.Count();
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"replacement\",\"connectId\":\"attempt-1\",\"identifier\":\"framing-regression\"}\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 2);
+        await child.WriteAsync(Ping("replacement-ready"));
+        await child.WaitAsync(() => child.HasPong("replacement-ready"));
+        var records = child.Output.ToArray();
+        var ready = Array.FindLastIndex(records, r => r.TryGetProperty("event", out var e) && e.ValueEquals("ready"));
+        var ack = Array.FindIndex(records, beforeReconnect, r => r.TryGetProperty("event", out var e) && e.ValueEquals("ok") &&
+            r.TryGetProperty("id", out var id) && id.ValueEquals("replacement"));
+        Assert.InRange(ack, beforeReconnect, ready - 1);
+        var retired = Assert.Single(WithTextField(records[beforeReconnect..ack], "event", "screen_share_queue_state"),
+            r => r.GetProperty("droppedSinceLast").GetInt32() > 0);
+        adapter.HandleStdoutJsonLineForTests(retired.GetRawText());
+        Assert.Equal(new BridgeScreenShareQueueState(0, 0, 0, true, 16, false, false, BridgeScreenShareQueueMode.Normal),
+            adapter.GetScreenShareQueueStateForTests());
+        var reset = records[ready + 1];
+        Assert.True(reset.TryGetProperty("event", out var name) && name.ValueEquals("screen_share_queue_state"),
+            "The replacement did not publish queue state immediately after ready.");
+        adapter.HandleStdoutJsonLineForTests(reset.GetRawText());
+        Assert.Equal(new BridgeScreenShareQueueState(0, 0, 0, false, 0, false, false, BridgeScreenShareQueueMode.Normal),
+            adapter.GetScreenShareQueueStateForTests());
+
+        await Send("hold-media.fixture", NknBridgeChannel.Media, 42);
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "entered-media.fixture" && f.Payload.SequenceEqual(new byte[] { 42 })));
+        await Send("release-media.fixture", NknBridgeChannel.Control, 0);
+        await child.WaitAsync(() => Frames().Any(f => f.PrimaryText == "hold-media.fixture"));
+        await child.ShutdownAsync();
+        var frames = Frames();
+        Assert.Equal(new[] { "entered-media.fixture", "entered-media.fixture", "hold-media.fixture" }, frames.Select(f => f.PrimaryText));
+        Assert.Equal(new byte[] { 1, 42, 42 }, frames.Select(f => Assert.Single(f.Payload)));
+        Assert.All(frames, f => Assert.Equal(NknBridgeChannel.Media, f.Channel));
+        Assert.Equal(new[] { 16 }, WithTextField(child.Output, "event", "screen_share_queue_state")
+            .Select(s => s.GetProperty("droppedSinceLast").GetInt32()).Where(count => count != 0));
+        Assert.Equal(0, child.CountEvent("error"));
+        if (implementation == "node")
+            Assert.EndsWith("ScreenShare queue send failed: fixture media lane closed", Assert.Single(child.Errors));
+        else
+            Assert.Empty(child.Errors);
+    }
+
     [Theory]
     [MemberData(nameof(LaneLossCases))]
     public async Task LaneLoss_OnlyControlSignalsAdapterDisconnect(string implementation, string lane, string signal)

@@ -102,6 +102,12 @@ func TestReadinessBelongsToThreeLanesOfCurrentAttempt(t *testing.T) {
 		ready["mediaAddress"] != "m" || ready["bulkAddress"] != "b2" {
 		t.Fatalf("wrong ready: %v", ready)
 	}
+	var state map[string]any
+	requireOK(t, dec.Decode(&state))
+	if state["event"] != "screen_share_queue_state" || state["mode"] != "normal" ||
+		state["queueDepth"] != float64(0) || state["inFlight"] != false || state["severe"] != false {
+		t.Fatalf("wrong queue state after ready: %v", state)
+	}
 	if err := dec.Decode(&ready); err != io.EOF {
 		t.Fatalf("unexpected extra output: %v, %v", ready, err)
 	}
