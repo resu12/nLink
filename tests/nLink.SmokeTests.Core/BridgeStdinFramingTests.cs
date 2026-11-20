@@ -102,6 +102,8 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(new[] { (1, follower.Length, 1, 2000), (0, 0, 0, 2000) }, summaries.Select(s =>
             (s.GetProperty("frames_sent").GetInt32(), s.GetProperty("payload_bytes_sent").GetInt32(),
              s.GetProperty("send_failures").GetInt32(), s.GetProperty("sample_window_ms").GetInt32())));
+        AssertControlSendDuration(summaries.First(), 500, 1000); // One timeout and one immediate follower.
+        AssertControlSendDuration(summaries.Last(), -1, -1); // Late SDK settlement is not a second bridge outcome.
         Assert.Single(child.Errors);
         Assert.Equal(1, child.CountEvent("ready"));
     }
@@ -217,8 +219,20 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Empty(child.Errors);
     }
 
-    [Fact]
-    public async Task NodeControlSummary_QueueWaitIsSampledAtDequeue()
+    private static void AssertControlSendDuration(JsonElement w, int avgMedian, int p95Max)
+    {
+        Assert.Equal((avgMedian, avgMedian, p95Max, p95Max, p95Max, p95Max),
+            (w.GetProperty("control_send_started_to_control_send_resolved_avg_ms").GetInt32(),
+             w.GetProperty("control_send_started_to_control_send_resolved_median_ms").GetInt32(),
+             w.GetProperty("control_send_started_to_control_send_resolved_p95_ms").GetInt32(),
+             w.GetProperty("control_send_started_to_control_send_resolved_max_ms").GetInt32(),
+             w.GetProperty("send_p95_ms").GetInt32(), w.GetProperty("send_max_ms").GetInt32()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NodeControlSummary_QueueWaitIsSampledAtDequeue(bool holdAcrossTick)
     {
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
@@ -232,12 +246,13 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         byte[] head = [1], follower = [2, 3];
         Task Send(string destination, byte[] data, NknBridgeChannel lane = NknBridgeChannel.Control) =>
             child.WriteAsync(BridgeBinaryProtocol.BuildSendFrame(destination, data, lane));
-        static void Check(JsonElement w, int avgMedian, int p95Max, int inFlight, int sentBytes)
+        static void Check(JsonElement w, int avgMedian, int p95Max, int sendAvgMedian, int sendP95Max, int inFlight, int sent, int sentBytes)
         {
             Assert.Equal((avgMedian, avgMedian, p95Max, p95Max),
                 (w.GetProperty("queue_enqueue_to_queue_dequeue_avg_ms").GetInt32(), w.GetProperty("queue_enqueue_to_queue_dequeue_median_ms").GetInt32(),
                  w.GetProperty("queue_enqueue_to_queue_dequeue_p95_ms").GetInt32(), w.GetProperty("queue_enqueue_to_queue_dequeue_max_ms").GetInt32()));
-            Assert.Equal((2000, 0, inFlight, 1, sentBytes, 0),
+            AssertControlSendDuration(w, sendAvgMedian, sendP95Max);
+            Assert.Equal((2000, 0, inFlight, sent, sentBytes, 0),
                 (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("queue_depth").GetInt32(), w.GetProperty("in_flight").GetInt32(),
                  w.GetProperty("frames_sent").GetInt32(), w.GetProperty("payload_bytes_sent").GetInt32(), w.GetProperty("send_failures").GetInt32()));
         }
@@ -251,14 +266,29 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.Equal(entered, Assert.Single(control).PrimaryText);
         await Send("release-control.fixture", [1], NknBridgeChannel.Media);
         await child.WaitAsync(() => control.Any(f => f.PrimaryText == entered && f.Payload.SequenceEqual(follower)));
-        await child.TickControlClockAsync(1900);
-        await child.WaitAsync(() => summaries.Any());
-        Check(Assert.Single(summaries), 50, 100, 1, head.Length);
+        if (holdAcrossTick)
+        {
+            await child.TickControlClockAsync(1900);
+            await child.WaitAsync(() => summaries.Any());
+            Check(Assert.Single(summaries), 50, 100, 100, 100, 1, 1, head.Length);
+        }
+        else
+            await child.TickControlClockAsync(250);
         await Send("release-control.fixture", [1], NknBridgeChannel.Media);
         await child.WaitAsync(() => control.Any(f => f.PrimaryText == hold && f.Payload.SequenceEqual(follower)));
+        if (!holdAcrossTick)
+        {
+            await child.TickControlClockAsync(1650); // Both SDK waits settled before the first 2 s tick.
+            await child.WaitAsync(() => summaries.Any());
+            Check(Assert.Single(summaries), 50, 100, 175, 250, 0, 2, head.Length + follower.Length);
+        }
         await child.TickControlClockAsync(2000);
         await child.WaitAsync(() => summaries.Count() >= 2);
-        Check(Assert.Single(summaries.Skip(1)), -1, -1, 0, follower.Length);
+        var next = Assert.Single(summaries.Skip(1));
+        if (holdAcrossTick)
+            Check(next, -1, -1, 1900, 1900, 0, 1, follower.Length);
+        else
+            Check(next, -1, -1, -1, -1, 0, 0, 0);
         await Send("read-control-entries.fixture", [1], NknBridgeChannel.Media);
         await child.WaitAsync(() => frames.Any(f => f.PrimaryText == "read-control-entries.fixture"));
         await child.ShutdownAsync();

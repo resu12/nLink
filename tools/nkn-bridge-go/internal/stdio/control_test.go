@@ -204,12 +204,14 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 		}
 		tick(time.Millisecond)
 		check(1, 1, 2, 1)
-		release() // The original SDK wait now settles in the otherwise idle window.
+		checkControlSendDuration(t, summaries[0], 500, 1000) // One 1000 ms timeout and one immediate follower.
+		release()                                            // The original SDK wait now settles in the otherwise idle window.
 		synctest.Wait()
 		tick(1999 * time.Millisecond)
 		check(1, 1, 2, 1)
 		tick(time.Millisecond)
 		check(2, 0, 0, 0)
+		checkControlSendDuration(t, summaries[1], -1, -1)
 		if lane.closed != 0 || !slices.Equal(lane.destinations, []string{"hold", "follower"}) {
 			t.Fatalf("late release closed the lane or retried a send: closes=%d calls=%v", lane.closed, lane.destinations)
 		}
@@ -221,6 +223,7 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 		check(2, 0, 0, 0)
 		tick(time.Second)
 		check(3, 1, 1, 0)
+		checkControlSendDuration(t, summaries[2], 0, 0)
 	})
 }
 
@@ -374,7 +377,27 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 	})
 }
 
+func checkControlSendDuration(t *testing.T, w record, avgMedian, p95Max int) {
+	t.Helper()
+	if w["control_send_started_to_control_send_resolved_avg_ms"] != float64(avgMedian) ||
+		w["control_send_started_to_control_send_resolved_median_ms"] != float64(avgMedian) ||
+		w["control_send_started_to_control_send_resolved_p95_ms"] != float64(p95Max) ||
+		w["control_send_started_to_control_send_resolved_max_ms"] != float64(p95Max) ||
+		w["send_p95_ms"] != float64(p95Max) || w["send_max_ms"] != float64(p95Max) {
+		t.Fatalf("want control send duration %d/%d/%d/%d ms with matching aliases: %v", avgMedian, avgMedian, p95Max, p95Max, w)
+	}
+}
+
 func TestControlSummaryQueueWaitIsSampledAtDequeue(t *testing.T) {
+	testControlQueueWaitAndSendDuration(t, true)
+}
+
+func TestControlSummarySendDurationExcludesQueueWait(t *testing.T) {
+	testControlQueueWaitAndSendDuration(t, false)
+}
+
+func testControlQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
+	t.Helper()
 	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "5000")
 	synctest.Test(t, func(t *testing.T) {
 		var summaries, diag bytes.Buffer
@@ -407,16 +430,17 @@ func TestControlSummaryQueueWaitIsSampledAtDequeue(t *testing.T) {
 			requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(frame))))
 		}
 		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
-		check := func(avgMedian, p95Max, inFlight, sentBytes int) {
+		check := func(avgMedian, p95Max, sendAvgMedian, sendP95Max, inFlight, sent, sentBytes int) {
 			t.Helper()
 			var w record
 			requireOK(t, json.Unmarshal(summaries.Bytes(), &w)) // Exactly one summary at this tick.
 			if w["queue_enqueue_to_queue_dequeue_avg_ms"] != float64(avgMedian) || w["queue_enqueue_to_queue_dequeue_median_ms"] != float64(avgMedian) ||
 				w["queue_enqueue_to_queue_dequeue_p95_ms"] != float64(p95Max) || w["queue_enqueue_to_queue_dequeue_max_ms"] != float64(p95Max) ||
 				w["sample_window_ms"] != float64(2000) || w["queue_depth"] != float64(0) || w["in_flight"] != float64(inFlight) ||
-				w["frames_sent"] != float64(1) || w["payload_bytes_sent"] != float64(sentBytes) || w["send_failures"] != float64(0) {
-				t.Fatalf("want wait %d/%d/%d/%d ms, in-flight %d, one send of %d bytes: %v", avgMedian, avgMedian, p95Max, p95Max, inFlight, sentBytes, w)
+				w["frames_sent"] != float64(sent) || w["payload_bytes_sent"] != float64(sentBytes) || w["send_failures"] != float64(0) {
+				t.Fatalf("want wait %d/%d/%d/%d ms, in-flight %d, %d sends totaling %d bytes: %v", avgMedian, avgMedian, p95Max, p95Max, inFlight, sent, sentBytes, w)
 			}
+			checkControlSendDuration(t, w, sendAvgMedian, sendP95Max)
 			summaries.Reset()
 		}
 		tick(100 * time.Millisecond)
@@ -428,12 +452,24 @@ func TestControlSummaryQueueWaitIsSampledAtDequeue(t *testing.T) {
 		if !slices.Equal(lane.destinations, names) {
 			t.Fatalf("expected follower at 100 ms handoff: %v", lane.destinations)
 		}
-		tick(1900 * time.Millisecond)
-		check(50, 100, 1, len(payloads[0]))
+		if holdAcrossTick {
+			tick(1900 * time.Millisecond)
+			check(50, 100, 100, 100, 1, 1, len(payloads[0]))
+		} else {
+			tick(250 * time.Millisecond)
+		}
 		lane.results["follower"] <- nil
 		synctest.Wait()
+		if !holdAcrossTick {
+			tick(1650 * time.Millisecond)
+			check(50, 100, 175, 250, 0, 2, len(payloads[0])+len(payloads[1]))
+		}
 		tick(2 * time.Second)
-		check(-1, -1, 0, len(payloads[1]))
+		if holdAcrossTick {
+			check(-1, -1, 1900, 1900, 0, 1, len(payloads[1]))
+		} else {
+			check(-1, -1, -1, -1, 0, 0, 0)
+		}
 		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
 			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
 		}
@@ -526,6 +562,7 @@ func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
 					t.Fatalf("want %s queue wait %v after %d clears, got %v", stat, wait, want, r)
 				}
 			}
+			checkControlSendDuration(t, r, -1, -1) // Neither the retired head nor cleared followers settled as current sends.
 			out.Reset()
 		}
 		tick(time.Millisecond)

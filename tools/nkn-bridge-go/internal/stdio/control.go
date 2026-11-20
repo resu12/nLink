@@ -24,7 +24,7 @@ type controlSendWindow struct {
 	frames, bytes, failures, clears int64
 	depth, inFlight                 int
 	queuedBytes, oldestQueuedAtMs   int64
-	queueWaitMs                     []int64
+	queueWaitMs, sendDurationMs     []int64
 }
 
 // Gauges describe the current FIFO, not totals for the two-second window.
@@ -54,13 +54,14 @@ func (w *controlSendWindow) dispatch(waiting []controlSend, removedBytes int, wa
 	w.mu.Unlock()
 }
 
-func (w *controlSendWindow) finishSend(payloadBytes int, failed, retiredOrBroken bool) {
+func (w *controlSendWindow) finishSend(payloadBytes int, failed, retiredOrBroken bool, durationMs int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.inFlight = 0
 	if retiredOrBroken {
 		return
 	}
+	w.sendDurationMs = append(w.sendDurationMs, durationMs)
 	if failed {
 		w.failures++
 	} else {
@@ -79,11 +80,15 @@ func (w *controlSendWindow) take() record {
 		"frames_sent": w.frames, "payload_bytes_sent": w.bytes, "send_failures": w.failures, "queue_clears": w.clears,
 		"queue_depth": w.depth, "queued_bytes": w.queuedBytes, "in_flight": w.inFlight, "oldest_queued_age_ms": oldestAgeMs}
 	w.frames, w.bytes, w.failures, w.clears = 0, 0, 0, 0
-	waits := w.queueWaitMs
-	w.queueWaitMs = nil
+	waits, durations := w.queueWaitMs, w.sendDurationMs
+	w.queueWaitMs, w.sendDurationMs = nil, nil
 	w.mu.Unlock() // Sort the completed window without holding up control dispatch.
 	r["queue_enqueue_to_queue_dequeue_avg_ms"], r["queue_enqueue_to_queue_dequeue_median_ms"],
 		r["queue_enqueue_to_queue_dequeue_p95_ms"], r["queue_enqueue_to_queue_dequeue_max_ms"] = bulkDurationStats(waits)
+	avg, median, p95, maximum := bulkDurationStats(durations)
+	r["control_send_started_to_control_send_resolved_avg_ms"], r["control_send_started_to_control_send_resolved_median_ms"] = avg, median
+	r["control_send_started_to_control_send_resolved_p95_ms"], r["control_send_started_to_control_send_resolved_max_ms"] = p95, maximum
+	r["send_p95_ms"], r["send_max_ms"] = p95, maximum
 	return r
 }
 
@@ -229,11 +234,12 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 		q.admission <- struct{}{}
 		if q.retiring.Load() {
 			<-q.admission
-			b.controlWindow.finishSend(0, false, true) // Dequeued but never admitted to the SDK.
+			b.controlWindow.finishSend(0, false, true, 0) // Dequeued but never admitted to the SDK.
 			return
 		}
 		timeout := controlSendTimeout()
-		deadline := time.Now().Add(timeout)
+		startedAt := time.Now()
+		deadline := startedAt.Add(timeout)
 		wait, err := s.lanes[0].BeginSend(item.destination, item.payload)
 		hasWait := err == nil && wait != nil
 		if hasWait {
@@ -272,7 +278,8 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 			}
 		}
 		retiredOrBroken := q.retiring.Load() || b.out.failure() != nil
-		b.controlWindow.finishSend(len(item.payload), timedOut || err != nil, retiredOrBroken)
+		// The FIFO settles once, even if the SDK wait returns after a timeout.
+		b.controlWindow.finishSend(len(item.payload), timedOut || err != nil, retiredOrBroken, max(0, time.Now().UnixMilli()-startedAt.UnixMilli()))
 		if retiredOrBroken {
 			return
 		}
