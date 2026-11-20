@@ -120,6 +120,11 @@ exports.MultiClient = class extends EventEmitter {
       this.receive({ src: destination, data });
       return;
     }
+    if (this.lane === 'media' && retryClock && destination === 'tick-control-clock.fixture') {
+      retryClock.tick(data.readUInt16LE());
+      this.receive({ src: destination, data });
+      return;
+    }
     const key = destination === 'release-bulk-fanout.fixture' ? 'bulk-fanout' : gateCommand?.[2];
     const lane = key === 'control' || key === 'media' ? key : 'bulk';
     if (gateCommand?.[1] === 'hold') {

@@ -1,6 +1,11 @@
 package stdio
 
 import (
+	"math"
+	"math/big"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,6 +15,39 @@ import (
 // to return before stdin can dispatch reconnect or reconnect can call Close.
 // This grace covers admission only, not delivery or asynchronous completion.
 const controlAdmissionGrace = 100 * time.Millisecond
+
+func controlSendTimeout() time.Duration {
+	const fallback = 5 * time.Second
+	raw, ok := os.LookupEnv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS")
+	if !ok {
+		return fallback
+	}
+	raw = trimJSWhitespace(raw)
+	if raw == "" {
+		return time.Second // Number("") is zero, then Node clamps to its minimum.
+	}
+	if strings.ContainsAny(raw, "_pP") {
+		return fallback // Neither digit separators nor hexadecimal floats are JS numeric strings.
+	}
+	var ms float64
+	if len(raw) > 2 && raw[0] == '0' && strings.ContainsRune("xXoObB", rune(raw[1])) {
+		n, ok := new(big.Int).SetString(raw, 0)
+		if !ok {
+			return fallback
+		}
+		ms, _ = n.Float64()
+	} else {
+		var err error
+		ms, err = strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return fallback
+		}
+	}
+	if math.IsNaN(ms) || math.IsInf(ms, 0) {
+		return fallback
+	}
+	return time.Duration(max(1000, min(30000, ms))) * time.Millisecond
+}
 
 type controlSend struct {
 	destination string
@@ -23,8 +61,8 @@ type controlQueue struct {
 	worker       sync.WaitGroup
 	admission    chan struct{} // Guards synchronous SDK entry, not its asynchronous completion.
 	retiring     atomic.Bool
-	completing   atomic.Bool // A returned SDK wait may hold publication until lane Close.
-	interrupting atomic.Bool // Suppress callbacks from a forced old-lane Close.
+	completing   atomic.Int64 // Includes timed-out SDK waits that still need lane Close.
+	interrupting atomic.Bool  // Suppress callbacks from a forced old-lane Close.
 }
 
 func (q *controlQueue) retireAdmissions() bool {
@@ -89,26 +127,56 @@ func (b *bridge) drainControl(s *session, item controlSend, head chan<- error) {
 			<-q.admission
 			return
 		}
+		timeout := controlSendTimeout()
+		deadline := time.Now().Add(timeout)
 		wait, err := s.lanes[0].BeginSend(item.destination, item.payload)
 		hasWait := err == nil && wait != nil
 		if hasWait {
 			// Publish the completion phase before retirement can acquire the entry gate.
-			q.completing.Store(true)
+			q.completing.Add(1)
 		}
 		<-q.admission
+		timedOut := false
 		if hasWait {
+			done := make(chan struct{})
+			var result error
+			var finishedAt time.Time
+			q.worker.Add(1)
+			go func() {
+				defer q.worker.Done()
+				result = wait()
+				finishedAt = time.Now()
+				close(done) // Publishes both fields, even if the FIFO has already timed out.
+				q.completing.Add(-1)
+			}()
+			timer := time.NewTimer(time.Until(deadline))
 			handoff(nil)
-			err = wait()
-			q.completing.Store(false)
+			select {
+			case <-done:
+			case <-timer.C:
+			}
+			timer.Stop()
+			// Either signal can wake us when both are ready. Only a completion
+			// observed strictly before the deadline can supply the SDK outcome.
+			select {
+			case <-done:
+				timedOut = !finishedAt.Before(deadline)
+				err = result
+			default:
+				timedOut = true
+			}
 		}
 		if q.retiring.Load() || b.out.failure() != nil {
 			return
 		}
-		if err != nil {
-			diagErr := b.diagnostic("Binary frame failed: send rejected.\n")
-			if diagErr != nil {
-				handoff(diagErr)
-			}
+		var diagErr error
+		if timedOut {
+			diagErr = b.diagnostic("Control queue send failed: send_timeout_after_%dms\n", timeout.Milliseconds())
+		} else if err != nil {
+			diagErr = b.diagnostic("Binary frame failed: send rejected.\n")
+		}
+		if diagErr != nil {
+			handoff(diagErr)
 		}
 		q.mu.Lock()
 		if q.retiring.Load() || b.out.failure() != nil {

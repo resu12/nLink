@@ -19,6 +19,127 @@ type closeOnlyControlLane struct {
 	publishing                 bool
 }
 
+func TestControlSendTimeoutAdvancesFollowerOnce(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "1000")
+	synctest.Test(t, func(t *testing.T) {
+		var out, diag, want bytes.Buffer
+		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(lane.stopped) })
+		lane.onClose = release
+		b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+			if id == "control" {
+				return lane
+			}
+			return &recordingLane{}
+		})
+		requireOK(t, b.connect(command{Identifier: "control"}))
+		defer b.closeSession()
+		defer release()
+		out.Reset()
+		s := b.current
+		send := func(dst string, data []byte) error {
+			frame := sendFrameTo(dst, data)
+			frame[3] = 0 // binary control lane
+			return b.readSend(bufio.NewReader(bytes.NewReader(frame)))
+		}
+		requireOK(t, send("hold", []byte{1}))
+		<-lane.entered
+		requireOK(t, send("follower", []byte{2}))
+		synctest.Wait()
+		time.Sleep(999 * time.Millisecond)
+		synctest.Wait()
+		if !slices.Equal(lane.destinations, []string{"hold"}) || diag.Len() != 0 || out.Len() != 0 {
+			t.Fatalf("at 999 ms: SDK entries %v, diagnostics %q, output %q", lane.destinations, &diag, &out)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		const timeout = "Control queue send failed: send_timeout_after_1000ms\n"
+		entries := []string{"hold", "follower"}
+		requireOK(t, writeMessage(&want, 0, "follower", "", []byte{2}, 0))
+		if !slices.Equal(lane.destinations, entries) || diag.String() != timeout || !bytes.Equal(out.Bytes(), want.Bytes()) {
+			t.Fatalf("at 1000 ms: SDK entries %v, diagnostics %q, output %q", lane.destinations, &diag, &out)
+		}
+		release()
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		requireOK(t, writeMessage(&want, 0, "hold", "", []byte{1}, 0))
+		if !slices.Equal(lane.destinations, entries) || diag.String() != timeout || !bytes.Equal(out.Bytes(), want.Bytes()) || lane.closed != 0 || b.current != s {
+			t.Fatalf("after late settlement: SDK entries %v, closes %d, diagnostics %q, output %q", lane.destinations, lane.closed, &diag, &out)
+		}
+	})
+}
+
+func TestControlSendDeadlineWithBothSignalsReady(t *testing.T) {
+	t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "1000")
+	for _, tc := range []struct {
+		name     string
+		settleAt time.Duration
+		wantDiag string
+	}{
+		{"before", 999 * time.Millisecond, ""},
+		{"at", time.Second, "Control queue send failed: send_timeout_after_1000ms\n"},
+		{"after", 1001 * time.Millisecond, "Control queue send failed: send_timeout_after_1000ms\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out, diag, want bytes.Buffer
+				lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(lane.stopped) })
+				lane.onClose = release
+				b := newBridge(&out, bufferSink{&diag}, func(id string) Lane {
+					if id == "control" {
+						return lane
+					}
+					return &recordingLane{}
+				})
+				requireOK(t, b.connect(command{Identifier: "control"}))
+				defer b.closeSession()
+				defer release()
+				out.Reset()
+				s := b.current
+				q := &s.control
+				q.active, q.admission = true, make(chan struct{}, 1)
+				// Use the worker's ordinary head handoff, but leave it unbuffered.
+				// It blocks after arming the timer and before deciding which signal won.
+				head := make(chan error)
+				q.worker.Add(1)
+				go b.drainControl(s, controlSend{"hold", []byte{1}}, head)
+				decide := sync.OnceFunc(func() { requireOK(t, <-head) })
+				defer decide()
+				<-lane.entered
+				requireOK(t, b.enqueueControl(s, "follower", []byte{2}))
+				synctest.Wait()
+				time.Sleep(tc.settleAt)
+				release()
+				synctest.Wait() // The SDK result has been published while the decision is gated.
+				time.Sleep(1002*time.Millisecond - tc.settleAt)
+				synctest.Wait() // The timer is due in every case.
+				requireOK(t, writeMessage(&want, 0, "hold", "", []byte{1}, 0))
+				if q.completing.Load() != 0 || !slices.Equal(lane.destinations, []string{"hold"}) || diag.Len() != 0 || !bytes.Equal(out.Bytes(), want.Bytes()) {
+					t.Fatalf("before decision: outstanding %d, SDK entries %v, diagnostics %q, output %q", q.completing.Load(), lane.destinations, &diag, &out)
+				}
+				decide()
+				synctest.Wait()
+				requireOK(t, writeMessage(&want, 0, "follower", "", []byte{2}, 0))
+				if diag.String() != tc.wantDiag || !slices.Equal(lane.destinations, []string{"hold", "follower"}) || !bytes.Equal(out.Bytes(), want.Bytes()) || lane.closed != 0 || b.current != s {
+					t.Fatalf("after decision: SDK entries %v, diagnostics %q (want %q), output %q, closes %d", lane.destinations, &diag, tc.wantDiag, &out, lane.closed)
+				}
+			})
+		})
+	}
+}
+
+func TestControlSendTimeoutSetting(t *testing.T) {
+	for raw, ms := range map[string]int{"": 1000, "999": 1000, "1250.9": 1250, " 2e3 ": 2000,
+		"0x800": 2048, "40000": 30000, "invalid": 5000, "Infinity": 5000, "1_500": 5000} {
+		t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", raw)
+		if got := controlSendTimeout(); got != time.Duration(ms)*time.Millisecond {
+			t.Errorf("setting %q: got %s, want %d ms", raw, got, ms)
+		}
+	}
+}
+
 func (l *closeOnlyControlLane) BeginSend(dst string, p []byte) (func() error, error) {
 	l.recordingLane.BeginSend(dst, p)
 	switch dst {
@@ -39,15 +160,20 @@ func (l *closeOnlyControlLane) BeginSend(dst string, p []byte) (func() error, er
 }
 
 func TestControlReconnectInterruptsCloseOnlySend(t *testing.T) {
-	for _, position := range []string{"head", "follower", "publishing-head", "publishing-wait"} {
+	for _, position := range []string{"head", "follower", "publishing-head", "publishing-wait", "timed-out-publishing-wait"} {
 		t.Run(position, func(t *testing.T) {
+			timedOut := position == "timed-out-publishing-wait"
+			publishingWait := timedOut || position == "publishing-wait"
+			if timedOut {
+				t.Setenv("NLINK_NKN_CONTROL_SEND_TIMEOUT_MS", "1000")
+			}
 			synctest.Test(t, func(t *testing.T) {
 				var output, diag bytes.Buffer
 				blocked := "blocked"
-				if position == "publishing-wait" {
+				if publishingWait {
 					blocked = "blocked-wait"
 				}
-				old := &closeOnlyControlLane{headDone: make(chan struct{}), entered: make(chan struct{}), stopped: make(chan struct{}), publishing: position == "publishing-head" || position == "publishing-wait"}
+				old := &closeOnlyControlLane{headDone: make(chan struct{}), entered: make(chan struct{}), stopped: make(chan struct{}), publishing: position == "publishing-head" || publishingWait}
 				unstop := sync.OnceFunc(func() { close(old.stopped) })
 				var closeErr error
 				old.onClose = sync.OnceFunc(func() {
@@ -95,7 +221,7 @@ func TestControlReconnectInterruptsCloseOnlySend(t *testing.T) {
 						close(old.headDone)
 					}
 					<-old.entered
-					if position == "publishing-wait" {
+					if publishingWait {
 						// Exercise completion, not the existing stuck-BeginSend interrupt.
 						select {
 						case b.current.control.admission <- struct{}{}:
@@ -105,7 +231,18 @@ func TestControlReconnectInterruptsCloseOnlySend(t *testing.T) {
 							return
 						}
 					}
-					if err := send("must-not-send", []byte{3}); err != nil {
+					if timedOut {
+						// The timed-out publisher still holds stdout. Its follower returns
+						// a separate SDK wait that finishes before reconnect.
+						if err := send("head", []byte{3}); err != nil {
+							done <- err
+							return
+						}
+						time.Sleep(time.Second)
+						synctest.Wait()
+						close(old.headDone)
+						synctest.Wait()
+					} else if err := send("must-not-send", []byte{3}); err != nil {
 						done <- err
 						return
 					}
@@ -133,7 +270,12 @@ func TestControlReconnectInterruptsCloseOnlySend(t *testing.T) {
 				if position == "follower" {
 					want = []string{"head", "blocked"}
 				}
-				if !slices.Equal(old.destinations, want) || old.closed != 1 || diag.Len() != 0 {
+				wantDiag := ""
+				if timedOut {
+					want = append(want, "head")
+					wantDiag = "Control queue send failed: send_timeout_after_1000ms\n"
+				}
+				if !slices.Equal(old.destinations, want) || old.closed != 1 || diag.String() != wantDiag {
 					t.Fatalf("old SDK entries %v, closes %d, diagnostics %q", old.destinations, old.closed, &diag)
 				}
 				output.Reset()

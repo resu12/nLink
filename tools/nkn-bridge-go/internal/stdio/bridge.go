@@ -280,7 +280,7 @@ func (b *bridge) finishLosses() {
 
 func (b *bridge) closeSession() error {
 	s := b.current
-	if s != nil && (!s.control.retireAdmissions() || s.control.completing.Load()) {
+	if s != nil && (!s.control.retireAdmissions() || s.control.completing.Load() != 0) {
 		// A stuck entry or its returned wait can own publication until Close.
 		// Interrupt outside publication; do not grant the replacement ownership yet.
 		s.control.interrupting.Store(true)
