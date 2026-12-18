@@ -139,6 +139,7 @@ type command struct {
 	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
 	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
 	healthSubclients             [3]int          // Diagnostics only; never used to construct lanes or size queues.
+	healthRPCs                   []string        // Fixture labels only; never passed to a lane.
 }
 
 type record = map[string]any
@@ -424,6 +425,7 @@ func (b *bridge) connect(c command) error {
 	if w := b.transportHealth; w != nil {
 		w.mu.Lock()
 		w.connectID = c.healthConnectID
+		w.selectInitialRPCLocked(c.healthRPCs)
 		if c.healthSubclients != [3]int{} {
 			w.subclients = c.healthSubclients
 		}
@@ -575,6 +577,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 				_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
 			}
 			c.healthSubclients = configuredSubclients(fields)
+			c.healthRPCs = configuredRPCs(fields["seedRpc"])
 		}
 		return false, b.connect(c)
 	case "setBulkSendPolicy":

@@ -6,11 +6,35 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 const transportHealthInterval = 2 * time.Second
+
+// Mirror Node's parseRpcCandidates for diagnostics only. No endpoint is contacted.
+func configuredRPCs(raw json.RawMessage) []string {
+	var seed string
+	if json.Unmarshal(raw, &seed) != nil || trimJSWhitespace(seed) == "" {
+		return []string{"https://mainnet-rpc-node-0001.nkn.org/mainnet/api/wallet", "http://seed.nkn.org:30003"}
+	}
+	var candidates []string
+	seen := make(map[string]bool)
+	for _, field := range strings.FieldsFunc(seed, func(r rune) bool { return r == ';' || r == ',' }) {
+		rpc := trimJSWhitespace(field)
+		key := jsLowerForASCIIKeywords(rpc)
+		if strings.TrimSuffix(key, "/") == "https://seed.nkn.org:30003" {
+			rpc = "http://seed.nkn.org:30003"
+			key = rpc
+		}
+		if rpc != "" && !seen[key] {
+			seen[key] = true
+			candidates = append(candidates, rpc)
+		}
+	}
+	return candidates
+}
 
 func defaultSubclients() [3]int { return [3]int{4, 8, 4} }
 
@@ -48,6 +72,8 @@ type transportReceiveCounts struct{ messages, bytes int64 }
 type transportHealthWindow struct {
 	mu                   sync.Locker
 	connectID            string
+	selectedRPC          string
+	rpcCursor            int // Per bridge, not reset by reconnect or a summary tick.
 	subclients           [3]int
 	bulkMode             string
 	bulkConcurrency      int
@@ -65,6 +91,17 @@ type transportHealthWindow struct {
 
 func newTransportHealthWindow() *transportHealthWindow {
 	return &transportHealthWindow{mu: new(sync.Mutex), subclients: defaultSubclients(), bulkMode: "fanout", bulkConcurrency: defaultFanoutSlots}
+}
+
+// Node rotates only multi-candidate lists, after connect validation succeeds.
+func (w *transportHealthWindow) selectInitialRPCLocked(candidates []string) {
+	if len(candidates) == 0 {
+		return
+	}
+	w.selectedRPC = candidates[w.rpcCursor%len(candidates)]
+	if len(candidates) > 1 {
+		w.rpcCursor = (w.rpcCursor + 1) % len(candidates)
+	}
 }
 
 // Copy only the installed policy values; sampling never creates a queue or touches its rotation.
@@ -150,10 +187,20 @@ func (w *transportHealthWindow) receive(lane, payloadBytes int, arrived time.Tim
 	w.mu.Unlock()
 }
 
+// Node's diagnostic label, not an authentication or ownership check.
+func healthKey(value string) string {
+	normalized := trimJSWhitespace(value)
+	if normalized == "" {
+		return "(none)"
+	}
+	sum := sha1.Sum([]byte(normalized))
+	return hex.EncodeToString(sum[:4])
+}
+
 func (w *transportHealthWindow) take() record {
 	w.mu.Lock()
 	nowMs := time.Now().UnixMilli()
-	connectID := w.connectID
+	connectID, rpc := w.connectID, w.selectedRPC
 	subclients := w.subclients
 	bulkMode, bulkConcurrency := w.bulkMode, w.bulkConcurrency
 	sent, received, last := w.framesSent, w.received, w.lastReceived
@@ -176,14 +223,13 @@ func (w *transportHealthWindow) take() record {
 	if connectID == "" {
 		connectID = "(none)"
 	}
-	connectKey := "(none)"
-	if normalized := trimJSWhitespace(connectID); normalized != "" {
-		// Node's diagnostic label, not an authentication or ownership check.
-		sum := sha1.Sum([]byte(normalized))
-		connectKey = hex.EncodeToString(sum[:4])
+	rpcKey, rpcStage := healthKey(rpc), "initial"
+	if rpc == "" {
+		rpc, rpcStage = "(none)", "none"
 	}
 	r := record{"event": "bridge_transport_health_summary", "sample_window_ms": transportHealthInterval.Milliseconds(),
-		"connect_id": connectID, "connect_key": connectKey,
+		"connect_id": connectID, "connect_key": healthKey(connectID),
+		"selected_rpc": rpc, "selected_rpc_key": rpcKey, "selected_rpc_stage": rpcStage,
 		"bulk_send_mode": bulkMode, "bulk_send_concurrency": bulkConcurrency,
 		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge,
 		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason,

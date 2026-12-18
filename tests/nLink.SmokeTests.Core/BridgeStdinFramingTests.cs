@@ -228,6 +228,32 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeTransportHealth_InitialRpcRotatesAcrossReconnectWithoutTraffic()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        const string a = "https://rpc-a.test", b = "https://rpc-b.test";
+        var connect = new { cmd = "connect", identifier = "peer", id = "request", seedRpc = $" {a} ; {b} " };
+        foreach (var (window, rpc, key) in new[] { (1, a, "abaaf283"), (2, b, "6a213cc8"), (3, a, "abaaf283") })
+        {
+            await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(connect) + "\n"));
+            await child.WaitAsync(() => child.CountEvent("ready") == window);
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal(rpc, w.GetProperty("selected_rpc").GetString());
+            Assert.Equal(key, w.GetProperty("selected_rpc_key").GetString());
+            Assert.Equal("initial", w.GetProperty("selected_rpc_stage").GetString());
+            Assert.Equal((2000, 0, 0, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32(),
+                w.GetProperty("total_messages_received_since_last").GetInt32(), w.GetProperty("total_bytes_received_since_last").GetInt32()));
+            Assert.Equal(0, child.CountEvent("disconnected"));
+        }
+        await child.ShutdownAsync();
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+    }
+
+    [Fact]
     public async Task NodeTransportHealth_SubclientCountsFollowConnectOverridesWithoutTraffic()
     {
         var info = NodeReference(receiveFixture: true);

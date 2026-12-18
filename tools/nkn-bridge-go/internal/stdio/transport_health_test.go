@@ -198,6 +198,26 @@ type healthConnectStep struct {
 	rejected         bool
 }
 
+type expectedRPC struct{ rpc, key string }
+
+func TestFixtureTransportHealthInitialRPCRotatesAcrossReconnectWithoutTraffic(t *testing.T) {
+	a := expectedRPC{"https://rpc-a.test", "abaaf283"}
+	b := expectedRPC{"https://rpc-b.test", "6a213cc8"}
+	step := healthConnectStep{`,"seedRpc":" ` + a.rpc + ` ; ` + b.rpc + ` "`, "(none)", "3c6b183d", nil, [3]float64{4, 8, 4}, false}
+	checkHealthReconnects(t, []healthConnectStep{step, step, step}, a, b, a)
+}
+
+func TestFixtureTransportHealthRPCSelectionSkipsRejectedReconnect(t *testing.T) {
+	const pair = `,"seedRpc":"https://rpc-a.test,HTTPS://RPC-A.TEST;https://rpc-b.test"`
+	step := healthConnectStep{pair, "(none)", "3c6b183d", nil, [3]float64{4, 8, 4}, false}
+	rejected := step
+	rejected.members += `,"bulkSendConcurrency":{"toString":null}`
+	rejected.rejected = true
+	a := expectedRPC{"https://rpc-a.test", "abaaf283"}
+	b := expectedRPC{"https://rpc-b.test", "6a213cc8"}
+	checkHealthReconnects(t, []healthConnectStep{step, rejected, step}, a, a, b)
+}
+
 func TestFixtureTransportHealthSubclientsAcrossReconnect(t *testing.T) {
 	checkHealthReconnects(t, []healthConnectStep{
 		{"", "(none)", "3c6b183d", nil, [3]float64{4, 8, 4}, false},
@@ -224,8 +244,11 @@ func TestFixtureTransportHealthConnectIdentityAcrossReconnect(t *testing.T) {
 	})
 }
 
-func checkHealthReconnects(t *testing.T, steps []healthConnectStep) {
+func checkHealthReconnects(t *testing.T, steps []healthConnectStep, wantRPC ...expectedRPC) {
 	t.Helper()
+	if len(wantRPC) != 0 && len(wantRPC) != len(steps) {
+		t.Fatal("expected one RPC per reconnect step")
+	}
 	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
@@ -283,6 +306,12 @@ func checkHealthReconnects(t *testing.T, steps []healthConnectStep) {
 							t.Fatalf("unexpected protocol record: %v", r)
 						case "bridge_transport_health_summary":
 							summaries++
+							if tc.optIn == "1" && len(wantRPC) != 0 {
+								expected := wantRPC[i]
+								if r["selected_rpc"] != expected.rpc || r["selected_rpc_key"] != expected.key || r["selected_rpc_stage"] != "initial" {
+									t.Errorf("tick %d: got RPC %v / %v / %v, want %s / %s / initial", i+1, r["selected_rpc"], r["selected_rpc_key"], r["selected_rpc_stage"], expected.rpc, expected.key)
+								}
+							}
 							if r["ready_emitted"] != float64(wantReady) {
 								t.Errorf("tick %d: ready_emitted = %v, want %d", i+1, r["ready_emitted"], wantReady)
 							}
@@ -434,7 +463,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 30 {
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 33 {
 						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {
