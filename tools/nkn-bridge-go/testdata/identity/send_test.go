@@ -1,0 +1,221 @@
+package identity
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/golang/protobuf/proto"
+	"github.com/gorilla/websocket"
+	nkn "github.com/nknorg/nkn-sdk-go"
+	"github.com/nknorg/nkn-sdk-go/payloads"
+	"github.com/nknorg/nkn/v2/crypto/ed25519"
+	"github.com/nknorg/nkn/v2/pb"
+	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/stdio"
+	"golang.org/x/crypto/nacl/box"
+)
+
+// Both SDK dial hooks terminate at net.Pipe. No listener, DNS or network.
+type upgradePipe struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+	buf  *bufio.ReadWriter
+}
+
+func (p upgradePipe) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return p.conn, p.buf, nil
+}
+
+type sdkSendLane struct {
+	identityLane
+	client *nkn.MultiClient
+	packet chan []byte
+}
+
+func (l *sdkSendLane) BeginDirectSend(dst string, data []byte, noReply bool) (func() error, error) {
+	if !noReply {
+		return nil, errors.New("bridge omitted noReply")
+	}
+	// The SDK returns an OnMessage even for NoReply; never wait on it.
+	_, err := l.client.Send(nkn.NewStringArray(dst), data, &nkn.MessageConfig{NoReply: noReply})
+	return nil, err
+}
+
+func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSendLane {
+	t.Helper()
+	cfg := nkn.GetDefaultClientConfig()
+	cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
+	cfg.ConnectRetries, cfg.RPCConcurrency = 1, 1
+	cfg.HttpDialContext = func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			req, err := http.ReadRequest(bufio.NewReader(server))
+			if err != nil {
+				return
+			}
+			defer req.Body.Close()
+			var rpc struct{ Method string }
+			if json.NewDecoder(req.Body).Decode(&rpc) != nil || rpc.Method != "getwsaddr" {
+				return
+			}
+			fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+`{"result":{"addr":"127.0.0.1:2","pubkey":"%s"}}`, nodeKey)
+		}()
+		return client, nil
+	}
+	sockets := make(chan *websocket.Conn, 1)
+	cfg.WsDialContext = func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			buf := bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server))
+			req, err := http.ReadRequest(buf.Reader)
+			if err != nil {
+				server.Close()
+				return
+			}
+			ws, err := (&websocket.Upgrader{}).Upgrade(upgradePipe{httptest.NewRecorder(), server, buf}, req, nil)
+			if err != nil {
+				server.Close()
+				return
+			}
+			sockets <- ws
+		}()
+		return client, nil
+	}
+	// As on Node, only the unprefixed original client sends on each lane.
+	mc, err := nkn.NewMultiClient(account, id, 0, true, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := <-sockets
+	t.Cleanup(func() {
+		mc.Close()
+		mc.GetDefaultClient().Close()
+		ws.Close()
+	})
+	if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": "0123"}); err != nil {
+		t.Fatal(err)
+	}
+	var hello struct{ Action, Addr string }
+	if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" || hello.Addr != mc.Address() {
+		t.Fatal("invalid SDK registration")
+	}
+	if err := ws.WriteJSON(map[string]any{"Action": "setClient", "Error": 0, "Result": struct{}{}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-mc.OnConnect.C:
+	case <-time.After(2 * time.Second):
+		t.Fatal("offline SDK did not become ready")
+	}
+	lane := &sdkSendLane{identityLane{mc.Address()}, mc, make(chan []byte, 1)}
+	go func() {
+		defer close(lane.packet)
+		kind, data, err := ws.ReadMessage()
+		if err == nil && kind == websocket.BinaryMessage {
+			lane.packet <- data
+		}
+	}()
+	return lane
+}
+
+func TestSDKSendParity(t *testing.T) {
+	v := readIdentityVectors(t)
+	a, b := identitySeeds()
+	sender, err := nkn.NewAccount(a)
+	if err != nil || hex.EncodeToString(sender.PubKey()) != v.PublicKey {
+		t.Fatal("invalid synthetic sender")
+	}
+	receiver, err := nkn.NewAccount(b)
+	if err != nil || hex.EncodeToString(receiver.PubKey()) != v.PublicKeyB {
+		t.Fatal("invalid synthetic recipient")
+	}
+	pub, ok := ed25519.PublicKeyToCurve25519PublicKey((*[32]byte)(sender.PubKey()))
+	if !ok {
+		t.Fatal("invalid sender public key")
+	}
+	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(receiver.PrivKey()))
+	var sends []struct{ Channel, Sender, Recipient, Hex string }
+	raw, err := os.ReadFile("send-vectors.json")
+	if err != nil || json.Unmarshal(raw, &sends) != nil || len(sends) != 3 {
+		t.Fatal("invalid send vectors")
+	}
+
+	lanes := make(map[string]*sdkSendLane)
+	var input, out bytes.Buffer
+	var diag diagnostics
+	input.WriteString("{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n")
+	for _, send := range sends {
+		lanes[send.Sender] = newSendLane(t, sender, send.Sender, v.PublicKeyB)
+		data, err := hex.DecodeString(send.Hex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(&input).Encode(map[string]any{
+			"cmd": "send", "id": send.Channel, "channel": send.Channel,
+			"destination": send.Recipient + "." + v.PublicKeyB, "payloadBase64": data,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input.WriteString("{\"cmd\":\"shutdown\"}\n")
+	if err := stdio.Run(io.NopCloser(&input), &out, &diag, func(id string) stdio.Lane { return lanes[id] }); err != nil {
+		t.Fatal(err)
+	}
+	var acks []string
+	dec := json.NewDecoder(&out)
+	for {
+		var r struct{ Event, Cmd, ID string }
+		if err := dec.Decode(&r); err == io.EOF {
+			break
+		} else if err != nil || r.Event == "error" {
+			t.Fatal("unexpected bridge error or malformed response")
+		}
+		if r.Event == "ok" && r.Cmd == "send" {
+			acks = append(acks, r.ID)
+		}
+	}
+	if !slices.Equal(acks, []string{"control", "media", "bulk"}) {
+		t.Fatal("expected exactly one send ACK per lane")
+	}
+	for _, send := range sends {
+		lane := lanes[send.Sender]
+		// v1.4.8 registers waiters before writing. Inspect the idle original
+		// client's cache after success, with no inbound response or expiry.
+		cache := reflect.ValueOf(lane.client.GetDefaultClient()).Elem().FieldByName("responseChannels")
+		if cache.Elem().FieldByName("items").Len() != 0 {
+			t.Fatalf("%s registered a reply waiter", send.Channel)
+		}
+		var frame pb.ClientMessage
+		var outbound pb.OutboundMessage
+		if proto.Unmarshal(<-lane.packet, &frame) != nil || frame.MessageType != pb.ClientMessageType_OUTBOUND_MESSAGE ||
+			proto.Unmarshal(frame.Message, &outbound) != nil || len(outbound.Payloads) != 1 ||
+			!slices.Equal(outbound.Dests, []string{send.Recipient + "." + v.PublicKeyB}) {
+			t.Fatalf("%s: wrong destination or frame", send.Channel)
+		}
+		var envelope payloads.Message
+		if proto.Unmarshal(outbound.Payloads[0], &envelope) != nil || !envelope.Encrypted || len(envelope.Nonce) != 24 {
+			t.Fatalf("%s: expected encrypted envelope", send.Channel)
+		}
+		clear, ok := box.Open(nil, envelope.Payload, (*[24]byte)(envelope.Nonce), pub, priv)
+		var payload payloads.Payload
+		if !ok || proto.Unmarshal(clear, &payload) != nil || payload.Type != payloads.PayloadType_BINARY ||
+			!payload.NoReply || hex.EncodeToString(payload.Data) != send.Hex {
+			t.Fatalf("%s: invalid decrypted payload or missing NoReply", send.Channel)
+		}
+	}
+	t.Log("Go: control/media/bulk encrypted, exact destinations and bytes, noReply=true, no waiters; wire NoReply=true/true/true")
+}

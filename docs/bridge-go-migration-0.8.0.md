@@ -308,6 +308,18 @@ node tools/nkn-bridge-go/testdata/identity/node.cjs --stale-bulk
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -run '^TestSDKIdentityStaleBulk$' .
 ```
 
+**Direct SDK sends (offline, sender behavior matches; wire flag differs):** The [Node](../tools/nkn-bridge-go/testdata/identity/send.cjs) and [Go](../tools/nkn-bridge-go/testdata/identity/send_test.go) fixtures sent the same [three binary payloads](../tools/nkn-bridge-go/testdata/identity/send-vectors.json) through JSON `send`, one per control, media and bulk lane. Only the original client was available on each lane. Node captured WebSocket writes in memory; Go used `net.Pipe` for both RPC and WebSocket traffic. Both SDKs encrypted each message, preserved the exact destination and yielded the original bytes after decryption with the synthetic recipient key. Each bridge acknowledged each send once without a peer response.
+
+Both senders used `noReply=true` and registered no reply waiter. Node SDK 1.3.6 returned `null` without calling `responseManager.add`, but left the serialized payload’s `NoReply` flag unset (decodes as `false`) on all three lanes. Go SDK v1.4.8 serialized `true` on all three. Its returned `OnMessage` handle did not imply a pending reply: the response cache stayed empty. This does not establish identical receiver ACK behavior, delivery or live interoperability.
+
+```powershell
+node tools/nkn-bridge-go/testdata/identity/send.cjs
+$env:GOPROXY = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKSendParity$' .
+```
+
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 
 Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms to enter in order; reconnect gives an already-admitted entry the same grace to finish inline. Neither is a delivery timeout. If entry still blocks, reconnect closes the old control lane and joins its worker before acknowledging the replacement. Close-only fake lanes exercised a blocked head, a blocked follower, and a head blocked during publication. In each case, the trailing frame made zero old SDK calls and the replacement sent once.

@@ -1,0 +1,5 @@
+[
+  { "channel": "control", "sender": "peer", "recipient": "receiver", "hex": "00ff0a01" },
+  { "channel": "media", "sender": "peer-media", "recipient": "receiver-media", "hex": "020d0080ff" },
+  { "channel": "bulk", "sender": "peer-bulk", "recipient": "receiver-bulk", "hex": "ff030a00fe00" }
+]
