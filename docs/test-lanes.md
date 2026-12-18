@@ -59,7 +59,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\Test-Lanes.ps1 -Lane GuiSmoke -
 | `FileTransferAnalyzerRuntimeUnlock` | `OpsSuite=RetainedRuntimeUnlock` | Runtime-unlock and retry proof-chain analyzer shard. |
 | `FileTransferAnalyzerV4Transport` | `OpsSuite=RetainedV4Transport` | V4 transport and efficiency analyzer shard. |
 | `FileTransferEvidenceIntegrity` | `FileTransferEvidenceSuite=OperationalLogIntegrity` | Operational-log integrity and evidence-provenance contracts. |
-| `FileTransferAcceptanceFake` | File-transfer script, fake acceptance, provenance, and harness `OpsSuite` filters | Deterministic wrapper and artifact-contract coverage without GUI/network execution. |
+| `FileTransferAcceptanceScenarios` | File-transfer script, fake acceptance, harness and soak-runner tests | CI runs this separately from evidence integrity to fit the hosted runner time limit. |
+| `FileTransferAcceptanceFake` | `FileTransferAcceptanceScenarios` and `FileTransferEvidenceIntegrity` | Local aggregate for the same deterministic coverage CI requires before packaging. |
 | `Smoke` | Non-Core domain-project filter `Category=Smoke` | Release smoke compatibility lane; deterministic Core coverage is owned by explicit contract lanes. |
 | `NonGui` | `Core`, `ScreenShare`, `RemoteControl`, and `Contracts` lanes | Beta readiness non-Gui domain gate. |
 | `GuiSmoke` | Gui project filter `Category=GuiSmoke` | Interactive Windows GUI smoke; the script sets `NLINK_RUN_GUI_SMOKE=1`. |
@@ -82,14 +83,14 @@ The old performance category is not an active lane. Reintroduce it only with rea
 
 ### v0.7.0 bounded release qualification
 
-Automatic Core-batch continuation is stopped. The following two optional positive-report tests are explicitly deferred for this release, not passed, skipped, disabled, or removed from the normal lanes:
+During this historical qualification, automatic Core-batch continuation stopped. The following two optional positive-report tests were deferred for that release only, not passed, skipped, disabled, or removed from the normal lanes:
 
 - `FileTransferPublicationUseConsumerTests.PublicationPositiveIntegration_PrimarySelectsSeededOfflineFailure`
 - `FileTransferPublicationUseConsumerTests.PublicationPersistence_RealAdoptedFailurePersistsWithoutChangingPrimaryOutcome`
 
 Their retained Core-083 failures request two-activation analysis for a non-cycle fixture, leaving no eligible primary publication witness. Receipt/source hashes and snapshot parity remain valid, and the original runtime-proof rejection is preserved. Residual risk is unavailable optional diagnostic companion reporting. Original-receipt identity, tamper rejection, source provenance, and optional-report non-interference remain mandatory; no other failing test is deferred by this decision.
 
-The October 15 strict seven-scenario GUI gate on runtime source `cf8ea296` passed correctness, including helper-to-helpee payer handoff and the required `regular-v4-live-activation-off-on-off-256mb` target: actual authenticated Tuna payload delivery in both activations, SHA integrity, both terminal GUIs, and coordinator-published `regular_nkn_v4_fast -> file_tuna_v4 -> post_tuna_fallback_v6 -> file_tuna_v4 -> post_tuna_fallback_v6`. Neither SHA nor fallback completion substitutes for the second Tuna publication or delivery proof. Offline security closeout binds all 10 required Tuna delivery stages; separate performance FAIL/WARN results remain retained. See [ReleaseRunbook.md](ReleaseRunbook.md#current-qualification-update-2026-10-15) for exact-payload provenance and remaining sign-off. This result does not implicitly pass every optional Core batch or erase historical failures.
+The October 15 strict seven-scenario GUI gate on runtime source `cf8ea296` passed correctness, including helper-to-helpee payer handoff and the required `regular-v4-live-activation-off-on-off-256mb` target: actual authenticated Tuna payload delivery in both activations, SHA integrity, both terminal GUIs, and coordinator-published `regular_nkn_v4_fast -> file_tuna_v4 -> post_tuna_fallback_v6 -> file_tuna_v4 -> post_tuna_fallback_v6`. Neither SHA nor fallback completion substitutes for the second Tuna publication or delivery proof. Offline security closeout binds all 10 required Tuna delivery stages; separate performance FAIL/WARN results remain retained. See the [historical qualification record](ReleaseRunbook.md#historical-qualification-update-2026-10-15) for its exact-payload provenance. It does not qualify [0.7.1](ReleaseRunbook.md#published-071-2026-11-22), pass every optional Core batch, or erase historical failures.
 
 For a new affected runtime path, use focused regressions and applicable retained mandatory coverage, a reviewed clean checkpoint, a freshly rebuilt portable package, and escalated live preflights before a targeted rerun. Do not bypass a failed preflight. Reserve one broad mandatory regression gate and the complete GUI matrix for a stable candidate; retain still-applicable completed evidence rather than repeating unrelated batches. Remaining unqualified coverage is not implicitly accepted. After two focused fix-and-validation iterations without closing a blocker, stop patch expansion and review the first implicated authority-to-delivery boundary.
 

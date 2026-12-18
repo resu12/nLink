@@ -15,11 +15,16 @@ public sealed partial class NknAccelerationTransportTests
     {
         public BridgeStdioWriter? Writer;
         public Action? AfterFrameWritten;
+        public Func<MsgType, NknBridgeChannel, Task>? BeforeOwnedWrite;
+        public Func<Envelope, Task>? AfterOwnedWrite;
+        public Action<Envelope>? OwnedWriteRejected;
         public readonly TaskCompletionSource Arrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource<bool> WriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async Task<bool> SendOwnedHandshakeAsync(string destination, byte[] bytes, NknBridgeChannel channel, bool priority,
             OwnedHandshakeWrite admit, CancellationToken ct)
         {
+            if (BeforeOwnedWrite is { } before && EnvelopeCodec.TryDeserialize(bytes, out var envelope))
+                await before(envelope.Type, channel);
             if (Writer is { } writer)
             {
                 Arrived.TrySetResult();
@@ -28,8 +33,14 @@ public sealed partial class NknAccelerationTransportTests
                 WriteCompleted.TrySetResult(written);
                 return written;
             }
-            if (admit(() => new ValueTask(SendAsync(destination, bytes, ct))) is not { } write) return false;
+            if (admit(() => new ValueTask(channel == NknBridgeChannel.Bulk ? SendBulkAsync(destination, bytes, ct)
+                : SendAsync(destination, bytes, ct))) is not { } write)
+            {
+                if (OwnedWriteRejected is { } rejected && EnvelopeCodec.TryDeserialize(bytes, out var denied)) rejected(denied);
+                return false;
+            }
             await write;
+            if (AfterOwnedWrite is { } after && EnvelopeCodec.TryDeserialize(bytes, out var sent)) await after(sent);
             return true;
         }
     }
@@ -69,6 +80,331 @@ public sealed partial class NknAccelerationTransportTests
         Assert.Equal(!revoke, await client.WriteCompleted.Task.WaitAsync(ct));
         Assert.Equal(!revoke, bytes.Length != 0);
         Assert.Equal(before + (revoke ? 0 : 1), NknRuntimeDiagnostics.Snapshot().MessagesSent);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task FixedLaneFinalAck_QueuedOrdinaryHandoffIsConsumedOnlyAfterCurrentAck(
+        bool failAck, bool gateWrites = false, bool installSuccessor = false)
+    {
+        FakeNknClient.ResetNetwork();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var options = NknTransportOptions.Load();
+        var hostClient = new FakeNknClient("host.fixed-ack.address");
+        var peerClient = new FakeNknClient("helper.fixed-ack.address");
+        using var listener = new RetryableTunaAccelerationSession(true, 0) { StrictPayerHandoffForTests = true };
+        using var dialer = new RetryableTunaAccelerationSession(false, 0) { StrictPayerHandoffForTests = true };
+        using var payer = new NknSignalingTransport(hostClient, options, new NknIdentity("host", hostClient.Address),
+            NknTunaAccelerationOptions.CreateRuntimePilot("fake-sidecar.exe", NknAccelerationLaneKind.File), listener);
+        using var peer = new NknSignalingTransport(peerClient, options, new NknIdentity("helper", peerClient.Address),
+            NknTunaAccelerationOptions.CreateRuntimePilot("fake-sidecar.exe", NknAccelerationLaneKind.File, false), dialer);
+        using var files = new SessionFileTransferService();
+        using var peerFiles = new SessionFileTransferService();
+        files.AttachTransport(payer);
+        peerFiles.AttachTransport(peer);
+        var session = await ApproveNknSessionAsync(payer, peer, ct, InviteCapabilities.Chat | InviteCapabilities.FileTransfer,
+            suppressAutomaticAccelerationNegotiation: true);
+        using var data = await payer.OpenFileTransferDataSessionAsync(session, "before-fixed-ack", ct);
+        var beforeAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var submit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var consumed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishWrites = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new ConcurrentQueue<string>();
+        string? exactAckId = null;
+        Task<bool>? ackResult = null;
+        Task? coreDispatch = null;
+        Func<bool>? successorFence = null;
+        using var consume = new ManualResetEventSlim();
+        using var finishCleanup = new ManualResetEventSlim();
+        if (failAck) payer.BeforeOrdinaryFinalAckCleanupForTests = () => { cleanup.TrySetResult(); finishCleanup.Wait(ct); };
+        if (gateWrites)
+        {
+            hostClient.BeforeSendCoreAsync = async (_, bytes, _, _) =>
+            {
+                if (!EnvelopeCodec.TryDeserialize(bytes, out var env) || env.Type != MsgType.TransportAccelerationAnswerAck) return;
+                Interlocked.CompareExchange(ref exactAckId, env.MessageId, null);
+                firstWrite.TrySetResult();
+                await finishWrites.Task.WaitAsync(ct);
+                if (failAck) throw new IOException("fixture: final ACK not written");
+            };
+            hostClient.ShouldDeliverSendAsync = (_, bytes, _) =>
+            {
+                if (EnvelopeCodec.TryDeserialize(bytes, out var env) && env.Type == MsgType.TransportAccelerationAnswerAck)
+                    delivered.Enqueue(env.MessageId);
+                return Task.FromResult(true);
+            };
+        }
+        payer.IdleSessionBeforeAnswerAckForTests = async () => { beforeAck.TrySetResult(); await submit.Task.WaitAsync(ct); };
+        data.AvailabilityChanged += (_, e) =>
+        {
+            if (e.Reason == "test_accept") { successorFence = e.OrdinaryTunaHandoffIsCurrent; return; }
+            if (e.Reason != "tuna_activation_negotiated") return;
+            var fence = Assert.IsType<Func<bool>>(e.OrdinaryTunaHandoffIsCurrent);
+            ackResult = Assert.IsAssignableFrom<Task<bool>>(e.OrdinaryTunaFinalAck);
+            coreDispatch = Assert.IsAssignableFrom<Task>(InvokePrivateMethod(files, "HandleDataSessionAvailabilityChangedAsync", data, e));
+            var reads = 0;
+            var queued = new FileTransferDataSessionAvailabilityChangedEventArgs(e.IsAvailable, e.Reason,
+                e.RequiresResumeRequest, e.HandoffKind, e.TargetTransport)
+            {
+                OrdinaryTunaFinalAck = ackResult,
+                OrdinaryTunaHandoffIsCurrent = () =>
+                {
+                    if (Interlocked.Increment(ref reads) == 1) return fence(); // Core event entry
+                    worker.TrySetResult();
+                    consume.Wait(ct); // Core priority worker, before any transfer mutation
+                    var current = fence();
+                    consumed.TrySetResult(current);
+                    return current;
+                }
+            };
+            InvokePrivateMethod(files, "OnDataSessionAvailabilityChanged", data, queued);
+        };
+        try
+        {
+            await payer.RequestAccelerationNegotiationAsync("session_security_state_ready", ct);
+            await Task.WhenAll(beforeAck.Task, worker.Task).WaitAsync(ct);
+            Assert.Equal(NknAccelerationLaneKind.File, payer.AccelerationNegotiatedLanesForTests);
+            Assert.False(coreDispatch!.IsCompleted);
+            if (failAck && !gateWrites) payer.FinalAckUtcMs = () => long.MaxValue;
+            submit.TrySetResult();
+            var submission = Assert.IsAssignableFrom<Task<bool>>(payer.IdleSessionAnswerAckForTests);
+            if (gateWrites)
+            {
+                await firstWrite.Task.WaitAsync(ct);
+                Assert.False(submission.IsCompleted);
+                Assert.False(ackResult!.IsCompleted);
+                Assert.False(coreDispatch.IsCompleted);
+                Assert.Empty(delivered);
+                finishWrites.TrySetResult();
+            }
+            if (failAck)
+            {
+                await cleanup.Task.WaitAsync(ct);
+                Assert.False(submission.IsCompleted);
+                Assert.True(ackResult!.IsCompletedSuccessfully);
+                Assert.False(await ackResult);
+                consume.Set();
+                Assert.False(await consumed.Task.WaitAsync(ct));
+                await coreDispatch.WaitAsync(ct);
+                if (installSuccessor)
+                {
+                    payer.SetAccelerationAcceptedForTests(NknAccelerationLaneKind.File, session);
+                    Assert.True(successorFence!());
+                }
+                finishCleanup.Set();
+            }
+            Assert.Equal(!failAck, await submission.WaitAsync(ct));
+            Assert.Equal(!failAck || installSuccessor ? NknAccelerationLaneKind.File : NknAccelerationLaneKind.None, payer.AccelerationNegotiatedLanesForTests);
+            if (installSuccessor) Assert.True(successorFence!());
+            if (gateWrites && !failAck) { Assert.NotEmpty(delivered); Assert.All(delivered, id => Assert.Equal(exactAckId, id)); }
+            if (failAck) Assert.Empty(delivered);
+        }
+        finally { submit.TrySetResult(); finishWrites.TrySetResult(); consume.Set(); finishCleanup.Set(); }
+        Assert.Equal(!failAck, await consumed.Task.WaitAsync(ct));
+        await coreDispatch!.WaitAsync(ct);
+    }
+
+    [Fact]
+    public async Task LegacyFinalAck_DelayedBindCannotReplaceSuccessor()
+    {
+        FakeNknClient.ResetNetwork();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        var options = NknTransportOptions.Load();
+        var a = new FakeNknClient("host.legacy-bind.address");
+        var b = new FakeNknClient("helper.legacy-bind.address");
+        using var payer = new NknSignalingTransport(a, options, new NknIdentity("host", a.Address),
+            NknTunaAccelerationOptions.Disabled, new RetryableTunaAccelerationSession(false, 0));
+        using var peer = new NknSignalingTransport(b, options, new NknIdentity("helper", b.Address),
+            NknTunaAccelerationOptions.Disabled, new RetryableTunaAccelerationSession(false, 0));
+        var session = await ApproveNknSessionAsync(payer, peer, ct, InviteCapabilities.Chat | InviteCapabilities.FileTransfer,
+            suppressAutomaticAccelerationNegotiation: true);
+        var beforeBind = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldCanBind = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beforeWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempted = new ConcurrentQueue<string>();
+        var conflictingWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        payer.IdleSessionBeforeAnswerAckForTests = async () =>
+        {
+            if (Interlocked.Increment(ref calls) != 1) return;
+            beforeBind.TrySetResult();
+            await oldCanBind.Task.WaitAsync(ct);
+        };
+        a.BeforeSendCoreAsync = async (_, bytes, _, _) =>
+        {
+            if (!EnvelopeCodec.TryDeserialize(bytes, out var e) || e.Type != MsgType.TransportAccelerationAnswerAck) return;
+            attempted.Enqueue(e.MessageId);
+            if (attempted.TryPeek(out var firstId) && e.MessageId != firstId) conflictingWrite.TrySetResult();
+            beforeWrite.TrySetResult();
+            await canWrite.Task.WaitAsync(ct);
+        };
+        Task<bool> SendLegacyAck(string nonce) =>
+            Assert.IsAssignableFrom<Task<bool>>(InvokePrivateMethod(payer, "SendAccelerationAnswerAckAsync",
+                new TransportAccelerationAnswerPayload { SessionId = session, Accepted = true, Nonce = nonce,
+                    PayerDecisionId = 11, ExpiresAtUnixMs = DateTimeOffset.UtcNow.AddSeconds(10).ToUnixTimeMilliseconds() },
+                NknAccelerationLaneKind.File, ct));
+        try
+        {
+            payer.SetAccelerationAcceptedForTests(NknAccelerationLaneKind.File, session);
+            var old = SendLegacyAck("predecessor");
+            await beforeBind.Task.WaitAsync(ct);
+            payer.SetAccelerationAcceptedForTests(NknAccelerationLaneKind.File, session);
+            var successor = SendLegacyAck("successor");
+            await beforeWrite.Task.WaitAsync(ct);
+            var shadow = GetPrivateField(payer, "pendingAccelerationAnswerAckReplyShadow")!;
+            Assert.Equal("successor", GetPrivatePropertyValue<string>(shadow, "Nonce"));
+            var id = GetPrivatePropertyValue<Envelope>(shadow, "Envelope").MessageId;
+            oldCanBind.TrySetResult();
+            var first = await Task.WhenAny(old, conflictingWrite.Task).WaitAsync(ct);
+            Assert.Same(old, first);
+            Assert.False(await old);
+            Assert.Same(shadow, GetPrivateField(payer, "pendingAccelerationAnswerAckReplyShadow"));
+            canWrite.TrySetResult();
+            Assert.True(await successor.WaitAsync(ct));
+            Assert.All(attempted, x => Assert.Equal(id, x));
+        }
+        finally { oldCanBind.TrySetResult(); canWrite.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task DialerSuccessor_WaitingForAckRetiresQueuedOrdinaryHandoff()
+    {
+        FakeNknClient.ResetNetwork();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var ct = timeout.Token;
+        var options = NknTransportOptions.Load();
+        var a = new FakeNknClient("host.successor-ack.address");
+        var b = new FakeNknClient("helper.successor-ack.address");
+        var listener = new RetryableTunaAccelerationSession(false, 0);
+        using var payer = new NknSignalingTransport(a, options, new NknIdentity("host", a.Address),
+            NknTunaAccelerationOptions.Disabled, listener);
+        using var dialer = new NknSignalingTransport(b, options, new NknIdentity("helper", b.Address),
+            NknTunaAccelerationOptions.Disabled, new RetryableTunaAccelerationSession(false, 0));
+        var session = await ApproveNknSessionAsync(payer, dialer, ct, InviteCapabilities.Chat | InviteCapabilities.FileTransfer,
+            suppressAutomaticAccelerationNegotiation: true);
+        using var payerData = await payer.OpenFileTransferDataSessionAsync(session, "payer-current", ct);
+        using var data = await dialer.OpenFileTransferDataSessionAsync(session, "dialer-current", ct);
+        TrackAuthorizedRegularV4RouteForTests(payer, payerData.TransferId);
+        TrackAuthorizedRegularV4RouteForTests(dialer, data.TransferId);
+        using var core = new SessionFileTransferService();
+        using var consume = new ManualResetEventSlim();
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beforeAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.BeforeSendAsync = async (_, bytes, token) =>
+        {
+            if (!EnvelopeCodec.TryDeserialize(bytes, out var envelope) || envelope.Type != MsgType.TransportAccelerationAnswerAck) return;
+            beforeAck.TrySetResult();
+            await releaseAck.Task.WaitAsync(token);
+        };
+        data.AvailabilityChanged += (_, e) =>
+        {
+            if (e.Reason != "test_accept") return;
+            var current = Assert.IsType<Func<bool>>(e.OrdinaryTunaHandoffIsCurrent);
+            var reads = 0;
+            var queued = new FileTransferDataSessionAvailabilityChangedEventArgs(e.IsAvailable, e.Reason, e.RequiresResumeRequest,
+                e.HandoffKind, e.TargetTransport) { OrdinaryTunaHandoffIsCurrent = () =>
+                {
+                    if (Interlocked.Increment(ref reads) == 1) return current();
+                    waiting.TrySetResult();
+                    consume.Wait(ct);
+                    var allowed = current();
+                    admitted.TrySetResult(allowed);
+                    return allowed;
+                } };
+            InvokePrivateMethod(core, "OnDataSessionAvailabilityChanged", data, queued);
+        };
+        try
+        {
+            dialer.SetAccelerationAcceptedForTests(NknAccelerationLaneKind.File, session);
+            await waiting.Task.WaitAsync(ct);
+            listener.SetCanListen(true);
+            await payer.RequestAccelerationNegotiationAsync("runtime_unlock", ct);
+            await beforeAck.Task.WaitAsync(ct);
+            Assert.NotNull(GetPrivateField(dialer, "pendingAccelerationAnswerAckNonce"));
+            consume.Set();
+            Assert.False(await admitted.Task.WaitAsync(ct));
+        }
+        finally { consume.Set(); releaseAck.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyFinalAck_WriterRejectsStaleGenerationOrReplacedEnvelope(bool replaceEnvelope)
+    {
+        FakeNknClient.ResetNetwork();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var ct = timeout.Token;
+        var options = NknTransportOptions.Load();
+        var a = new WriterGatePeer("host.legacy-write.address");
+        var b = new FakeNknClient("helper.legacy-write.address");
+        using var payer = new NknSignalingTransport(a, options, new NknIdentity("host", a.Address),
+            NknTunaAccelerationOptions.Disabled, new RetryableTunaAccelerationSession(false, 0));
+        using var peer = new NknSignalingTransport(b, options, new NknIdentity("helper", b.Address),
+            NknTunaAccelerationOptions.Disabled, new RetryableTunaAccelerationSession(false, 0));
+        var session = await ApproveNknSessionAsync(payer, peer, ct, InviteCapabilities.Chat | InviteCapabilities.FileTransfer,
+            suppressAutomaticAccelerationNegotiation: true);
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var written = new ConcurrentQueue<string>();
+        a.BeforeOwnedWrite = async (type, _) =>
+        {
+            if (type != MsgType.TransportAccelerationAnswerAck) return;
+            arrived.TrySetResult();
+            await release.Task.WaitAsync(ct);
+        };
+        a.BeforeSendCoreAsync = (_, bytes, _, _) =>
+        {
+            if (EnvelopeCodec.TryDeserialize(bytes, out var frame) && frame.Type == MsgType.TransportAccelerationAnswerAck)
+            {
+                written.Enqueue(frame.MessageId);
+                arrived.TrySetResult(); // Also observe an incorrectly unguarded write.
+            }
+            return Task.CompletedTask;
+        };
+        Task<bool> Send(string nonce) => Assert.IsAssignableFrom<Task<bool>>(InvokePrivateMethod(payer,
+            "SendAccelerationAnswerAckAsync", new TransportAccelerationAnswerPayload { SessionId = session, Accepted = true,
+                Nonce = nonce, PayerDecisionId = 11, ExpiresAtUnixMs = DateTimeOffset.UtcNow.AddSeconds(10).ToUnixTimeMilliseconds() },
+            NknAccelerationLaneKind.File, ct));
+        object Shadow() => GetPrivateField(payer, "pendingAccelerationAnswerAckReplyShadow")!;
+        try
+        {
+            payer.SetAccelerationAcceptedForTests(NknAccelerationLaneKind.File, session);
+            var old = Send("old");
+            await arrived.Task.WaitAsync(ct);
+            var oldId = GetPrivatePropertyValue<Envelope>(Shadow(), "Envelope").MessageId;
+            Task<bool>? current = null;
+            if (replaceEnvelope)
+            {
+                current = Send("new"); // Same answer generation, different exact envelope.
+                await WaitUntilAsync(() => GetPrivatePropertyValue<string>(Shadow(), "Nonce") == "new", TimeSpan.FromSeconds(3));
+            }
+            else
+            {
+                payer.SetAccelerationAcceptedForTests(NknAccelerationLaneKind.File, session);
+                Assert.Equal(oldId, GetPrivatePropertyValue<Envelope>(Shadow(), "Envelope").MessageId);
+            }
+            release.TrySetResult();
+            Assert.False(await old.WaitAsync(ct));
+            Assert.True(await (current ?? Send("new")).WaitAsync(ct));
+            var newId = GetPrivatePropertyValue<Envelope>(Shadow(), "Envelope").MessageId;
+            Assert.NotEqual(oldId, newId);
+            Assert.NotEmpty(written);
+            Assert.All(written, id => Assert.Equal(newId, id));
+        }
+        finally { release.TrySetResult(); }
     }
 
     [Theory]
@@ -1839,6 +2175,7 @@ public sealed partial class NknAccelerationTransportTests
     public async Task LaneSelection_OrdinaryHandshakeKeepsExactOfferThroughFinalAck(string scenario)
     {
         FakeNknClient.ResetNetwork();
+        using var profile = NknTransportOptions.OverrideLocalAppDataPathForTests(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
         const NknAccelerationLaneKind both = NknAccelerationLaneKind.File | NknAccelerationLaneKind.Screen;
@@ -2130,6 +2467,7 @@ public sealed partial class NknAccelerationTransportTests
             await entered.Task.WaitAsync(ct);
             Assert.Equal(NknAccelerationLaneKind.None, payer.AccelerationNegotiatedLanesForTests);
             Assert.False(ack.Task.IsCompleted);
+            Assert.Null(GetPrivateField(payer, "initialTunaReadinessState"));
             SetPrivateField(payer, "accelerationNegotiationRetryAttempts", 3);
             if (payerClient is WriterGatePeer writerPeer)
             {
@@ -2173,6 +2511,7 @@ public sealed partial class NknAccelerationTransportTests
                 var published = await Assert.IsAssignableFrom<Task<bool>>(payer.IdleSessionAnswerAckForTests).WaitAsync(ct);
                 Assert.Equal(!leaseAck, published);
                 Assert.Equal(published ? both : NknAccelerationLaneKind.None, payer.AccelerationNegotiatedLanesForTests);
+                if (!published) Assert.Null(GetPrivateField(payer, "initialTunaReadinessState"));
                 Assert.Equal(scenario != "lease-before-ack", ack.Task.IsCompleted);
                 Assert.Equal(!leaseAck, originalLease == listener.CaptureCurrentLaneLease());
                 Assert.True(listener.IsLocalPaidListenerActive);
@@ -2290,6 +2629,7 @@ public sealed partial class NknAccelerationTransportTests
             {
                 Assert.False(await Assert.IsAssignableFrom<Task<bool>>(payer.IdleSessionAnswerAckForTests));
                 Assert.Equal(scenario != "expired-replacement-pause", data!.IsAvailable);
+                Assert.Null(GetPrivateField(payer, "initialTunaReadinessState"));
                 Assert.Null(GetPrivateField(payer, "finalAckPreferenceOffer"));
                 Assert.Equal(3, GetPrivateField(payer, "accelerationNegotiationRetryAttempts"));
                 Assert.Equal(NknAccelerationLaneKind.None, payer.AccelerationNegotiatedLanesForTests);
@@ -2601,6 +2941,660 @@ public sealed partial class NknAccelerationTransportTests
     [InlineData("offer_writer_new_transfer")]
     public Task IdleOfferAtWriter_RechecksOriginalUnlock(string change) =>
         RunIdleSessionReestablishmentAsync(false, false, switchPayer: true, stopBeforeAnswer: false, change);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ExplicitUnlock_WithUnfinishedFilesInBothDirections_ReconnectsWithoutChangingEitherFile(bool fileOnly)
+        => CheckDuplexUnlockAsync(fileOnly, deselectScreen: false);
+
+    [Fact]
+    public Task DuplexUnlock_ScreenDeselectionDoesNotGiveLateFileSubscribersAHandoff()
+        => CheckDuplexUnlockAsync(fileOnly: false, deselectScreen: true);
+
+    private static async Task OfferPausedFileAsync(SessionFileTransferService from, SessionFileTransferService to, string id, CancellationToken ct)
+    {
+        Assert.NotNull(await from.TryStartSendAsync(new(id + ".bin", 1024, id),
+            _ => Task.FromResult<Stream>(new MemoryStream(new byte[1024], writable: false)), ct));
+        await WaitUntilAsync(() => to.Snapshot.Inbound?.TransferId == id, TimeSpan.FromSeconds(3));
+        Assert.True((await from.PauseTransferAsync(id, "user_requested", ct))?.IsPaused);
+        Assert.NotNull(await to.AcceptIncomingTransferAsync(id, (_, _) => Task.FromResult<Stream>(new MemoryStream()), ct));
+    }
+
+    [Fact]
+    public async Task DuplexUnlock_OrdinaryOfferDeliveredAfterBothAdmissionsCannotPauseEitherFile()
+    {
+        FakeNknClient.ResetNetwork();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var ct = timeout.Token;
+        var a = new FakeNknClient("host.delayed-duplex.address");
+        var b = new FakeNknClient("helper.delayed-duplex.address");
+        var options = NknTransportOptions.Load();
+        using var lane = new RetryableTunaAccelerationSession(false, 0);
+        using var host = new NknSignalingTransport(a, options, new NknIdentity("host", a.Address), NknTunaAccelerationOptions.Disabled, lane);
+        using var helper = new NknSignalingTransport(b, options, new NknIdentity("helper", b.Address));
+        using var hostFiles = new SessionFileTransferService();
+        using var helperFiles = new SessionFileTransferService();
+        hostFiles.AttachTransport(host);
+        helperFiles.AttachTransport(helper);
+        var session = await ApproveNknSessionAsync(host, helper, ct, InviteCapabilities.Chat | InviteCapabilities.FileTransfer,
+            suppressAutomaticAccelerationNegotiation: true);
+        // The authenticated ordinary offer already exists before either file is admitted.
+        var offer = CreateOfferPayload(session, "delayed-ordinary-offer", ["file"], payerDecisionId: 7);
+        offer.Trigger = "session_ready";
+        var delayed = BuildSecureAccelerationEnvelope(helper, MsgType.TransportAccelerationOffer, offer,
+            "transport_acceleration_offer", offer.Nonce, sequence: 730);
+        await OfferPausedFileAsync(hostFiles, helperFiles, "outgoing", ct);
+        await OfferPausedFileAsync(helperFiles, hostFiles, "incoming", ct);
+        var pauses = new ConcurrentQueue<string>();
+        foreach (var id in new[] { "outgoing", "incoming" })
+        {
+            var channel = await host.OpenFileTransferDataSessionAsync(session, id, ct);
+            channel.AvailabilityChanged += (_, e) => { if (!e.IsAvailable && e.Reason == "tuna_activation_negotiating") pauses.Enqueue(id); };
+        }
+        var answer = new TaskCompletionSource<TransportAccelerationAnswerPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.ShouldDeliverSendAsync = (_, bytes, _) =>
+        {
+            if (!EnvelopeCodec.TryDeserialize(bytes, out var env) || env.Type != MsgType.TransportAccelerationAnswer)
+                return Task.FromResult(true);
+            var plain = SessionSecureEnvelopeCodec.Decrypt((byte[])InvokePrivateMethod(host, "GetControlSessionSharedKeyOrThrow")!, env.Payload);
+            answer.TrySetResult(JsonSerializer.Deserialize<TransportAccelerationAnswerPayload>(plain.Plaintext)!);
+            return Task.FromResult(false);
+        };
+        InvokePrivateMethod(host, "HandleTransportAccelerationOffer", b.Address, delayed);
+        var response = await answer.Task.WaitAsync(ct);
+        Assert.Equal(offer.Nonce, response.Nonce);
+        Assert.Empty(pauses);
+        Assert.False(response.Accepted);
+        Assert.Equal("duplex_session_unlock_required", response.RejectReason);
+        Assert.Equal(0, lane.StartDialerCalls);
+        Assert.Null(GetPrivateField(host, "fileTransferTunaActivationPauseSessionId"));
+        Assert.All(new[] { hostFiles.Snapshot.Outbound!, hostFiles.Snapshot.Inbound! },
+            file => Assert.Equal(FileTransferRouteResolver.RegularNknV4FastToken, file.RouteToken));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public Task DuplexUnlock_ReverseFileJoinsWhileOrdinaryFinalAckWaits(bool checkPause, bool fixedLanes)
+        => CheckReverseAdmissionAsync(checkPause, fixedLanes);
+
+    [Fact]
+    public Task DuplexUnlock_ReverseAdmissionAtDispatchVetoesBothPeersHandoffs()
+        => CheckReverseAdmissionAsync(false, false, holdDispatch: true);
+
+    [Theory]
+    [InlineData(false, false)] // Recovery overlaps the handshake and finishes last.
+    [InlineData(false, true)]  // Recovery finishes first; the handshake still owns its pause.
+    [InlineData(true, false)]  // The channel was already held before the handshake.
+    [InlineData(true, true)]   // The pre-existing recovery ends while the final ACK is still gated.
+    public Task DuplexUnlock_FinalAckReleasesOnlyItsOwnChannels(bool recoveryPrecedesHandshake, bool recoveryCompletesBeforeAck)
+        => CheckReverseAdmissionAsync(false, false, independentHold: true,
+            recoveryPrecedesHandshake: recoveryPrecedesHandshake, recoveryCompletesBeforeAck: recoveryCompletesBeforeAck);
+
+    [Fact]
+    public Task DuplexUnlock_NewChannelHeldByRecoveryWaitsForFinalAck()
+        => CheckReverseAdmissionAsync(false, false, independentHold: true,
+            recoveryCompletesBeforeAck: true, recoveryDuringOpen: true);
+
+    [Fact]
+    public Task DuplexUnlock_RecoveryFinishingInsideChannelOpenWaitsForFinalAck()
+        => CheckReverseAdmissionAsync(false, false, independentHold: true,
+            recoveryCompletesBeforeAck: true, recoveryDuringOpen: true, finishInsideOpen: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DuplexUnlock_ReverseOfferDuringReopenRetainsOnlyFirstFilesPause(bool finishInsideOpen)
+        => CheckReverseAdmissionAsync(false, false, independentHold: true, recoveryCompletesBeforeAck: true,
+            recoveryDuringOpen: true, finishInsideOpen: finishInsideOpen, admitReverseDuringOpen: true);
+
+    [Fact]
+    public Task DuplexUnlock_ConcurrentReopenNeverExposesFirstFileBeforeAck()
+        => CheckReverseAdmissionAsync(false, false, independentHold: true, recoveryCompletesBeforeAck: true,
+            recoveryDuringOpen: true, admitReverseDuringOpen: true, concurrentOrder: ConcurrentOpenOrder.OpenBeforeAck);
+
+    [Fact]
+    public Task DuplexUnlock_FinalAckBeforeConcurrentReopenFinishesDoesNotReinstallPause()
+        => CheckReverseAdmissionAsync(false, false, independentHold: true, recoveryCompletesBeforeAck: true,
+            recoveryDuringOpen: true, admitReverseDuringOpen: true, concurrentOrder: ConcurrentOpenOrder.AckBeforeOpen);
+
+    private enum ConcurrentOpenOrder { None, OpenBeforeAck, AckBeforeOpen }
+
+    private async Task CheckReverseAdmissionAsync(bool checkPause, bool fixedLanes, bool holdDispatch = false,
+        bool independentHold = false, bool recoveryPrecedesHandshake = false, bool recoveryCompletesBeforeAck = false,
+        bool recoveryDuringOpen = false, bool finishInsideOpen = false, bool admitReverseDuringOpen = false,
+        ConcurrentOpenOrder concurrentOrder = ConcurrentOpenOrder.None)
+    {
+        var concurrentReopen = concurrentOrder != ConcurrentOpenOrder.None;
+        var ackBeforeOpen = concurrentOrder == ConcurrentOpenOrder.AckBeforeOpen;
+        FakeNknClient.ResetNetwork();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var payerClient = new WriterGatePeer("host.duplex-ack.address");
+        var dialerClient = new FakeNknClient("helper.duplex-ack.address");
+        var both = NknAccelerationLaneKind.File | NknAccelerationLaneKind.Screen;
+        var laneOptions = NknTunaAccelerationOptions.CreateRuntimePilot("fake-sidecar.exe", both, runtimeLaneLimit: fixedLanes ? null : () => both);
+        using var listener = new RetryableTunaAccelerationSession(true, 0) { StrictPayerHandoffForTests = true };
+        using var dial = new RetryableTunaAccelerationSession(false, 0) { StrictPayerHandoffForTests = true };
+        using var payer = new NknSignalingTransport(payerClient, NknTransportOptions.Load(), new NknIdentity("host", payerClient.Address), laneOptions, listener);
+        using var responder = new NknSignalingTransport(dialerClient, NknTransportOptions.Load(), new NknIdentity("helper", dialerClient.Address), laneOptions, dial);
+        using var payerFiles = new SessionFileTransferService();
+        using var responderFiles = new SessionFileTransferService();
+        payerFiles.AttachTransport(payer);
+        responderFiles.AttachTransport(responder);
+        var session = await ApproveNknSessionAsync(payer, responder, ct,
+            InviteCapabilities.Chat | InviteCapabilities.ScreenShare | InviteCapabilities.FileTransfer, suppressAutomaticAccelerationNegotiation: true);
+        var offer = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var atAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ack = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        payerClient.ShouldDeliverSendAsync = (_, bytes, _) =>
+        {
+            if (!EnvelopeCodec.TryDeserialize(bytes, out var env)) return Task.FromResult(true);
+            if ((holdDispatch || independentHold) && env.Type == MsgType.TransportAccelerationAnswerAck)
+            {
+                ack.TrySetResult(env);
+                return Task.FromResult(false);
+            }
+            if (env.Type != MsgType.TransportAccelerationOffer)
+                return Task.FromResult(true);
+            offer.TrySetResult(env);
+            return Task.FromResult(false);
+        };
+        payer.IdleSessionBeforeAnswerAckForTests = async () =>
+        {
+            atAck.TrySetResult();
+            await release.Task.WaitAsync(ct);
+        };
+        await payer.RequestAccelerationNegotiationAsync("session_ready", ct);
+        var sent = await offer.Task.WaitAsync(ct);
+        await OfferPausedFileAsync(responderFiles, payerFiles, "first", ct);
+        var original = await responder.OpenFileTransferDataSessionAsync(session, "first", ct);
+        Assert.True(original.IsAvailable);
+        void HoldForRecovery() => InvokePrivateMethod(responder, "SetFileTransferDataSessionsAvailability",
+            false, "receive_stall_recovery", false, FileTransferTransportHandoffKind.None, FileTransferTransportKind.RegularNkn);
+        void FinishRecovery() => InvokePrivateMethod(responder, "SetFileTransferDataSessionsAvailability",
+            true, "transport_recovered", false, FileTransferTransportHandoffKind.None, FileTransferTransportKind.RegularNkn);
+        int originalReopened = 0;
+        string? lastHoldReason = null;
+        void ObserveAvailability(object? sender, FileTransferDataSessionAvailabilityChangedEventArgs e)
+        {
+            if (e.IsAvailable) Interlocked.Increment(ref originalReopened);
+            else Volatile.Write(ref lastHoldReason, e.Reason);
+        }
+        if (independentHold && !recoveryDuringOpen)
+            original.AvailabilityChanged += ObserveAvailability;
+        if (recoveryPrecedesHandshake)
+        {
+            HoldForRecovery();
+            Assert.False(original.IsAvailable);
+        }
+        InvokePrivateMethod(responder, "HandleTransportAccelerationOffer", payerClient.Address, sent);
+        await atAck.Task.WaitAsync(ct);
+        using var unblockDispatch = new ManualResetEventSlim();
+        var observed = new ConcurrentQueue<string>();
+        Task? responderAck = null;
+        IFileTransferDataSession? heldReverse = null;
+        int reversePauses = 0;
+        async Task AdmitReverseAsync()
+        {
+            // Deliver the ordinary reverse offer without waiting on the optional initial Tuna readiness.
+            await payer.SendFileTransferOfferAsync(new FileTransferOfferV2
+            {
+                SessionId = session, TransferId = "reverse", FileName = "reverse.bin", FileSizeBytes = 1024,
+                PreferredDataProtocolVersion = FileTransferProtocol.ProtocolVersionV4,
+            }, ct);
+            await WaitUntilAsync(() => responderFiles.Snapshot.Inbound?.TransferId == "reverse", TimeSpan.FromSeconds(3));
+            Assert.All(new[] { payer, responder }, peer => Assert.True((bool)InvokePrivateMethod(peer, "HasDuplexFileOffers", session)!));
+        }
+        try
+        {
+            Assert.False(original.IsAvailable);
+            if (recoveryDuringOpen)
+            {
+                // Reopen file A's channel while its ordinary handshake is waiting for the ACK.
+                original.Dispose();
+                IFileTransferDataSession? registered = null;
+                IFileTransferDataSession? registeredReverse = null;
+                var atOpenGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var continueOpen = new ManualResetEventSlim();
+                if (ackBeforeOpen)
+                {
+                    // Let A capture its retained pause, but hold the actual write until its ACK has retired that generation.
+                    responder.NewChannelPauseCapturedForTests = () =>
+                    {
+                        if (atOpenGate.TrySetResult()) continueOpen.Wait(ct);
+                    };
+                }
+                responder.NewChannelRegisteredForTests = channel =>
+                {
+                    if (admitReverseDuringOpen && channel.TransferId == "reverse")
+                    {
+                        registeredReverse = channel;
+                        channel.AvailabilityChanged += (_, e) => { if (!e.IsAvailable) Interlocked.Increment(ref reversePauses); };
+                        return;
+                    }
+                    Assert.Equal("first", channel.TransferId);
+                    Assert.Null(registered);
+                    registered = channel;
+                    channel.AvailabilityChanged += ObserveAvailability;
+                    if (!concurrentReopen) // A separate recovery hold would mask exposure of the uninitialized channel.
+                    {
+                        HoldForRecovery();
+                        Assert.False(channel.IsAvailable);
+                        Assert.Equal("receive_stall_recovery", Volatile.Read(ref lastHoldReason));
+                    }
+                    if (admitReverseDuringOpen && !ackBeforeOpen)
+                    {
+                        atOpenGate.TrySetResult();
+                        continueOpen.Wait(ct);
+                    }
+                    if (finishInsideOpen)
+                    {
+                        FinishRecovery();
+                        Assert.Equal(0, Volatile.Read(ref originalReopened));
+                        Assert.False(channel.IsAvailable);
+                    }
+                };
+                if (admitReverseDuringOpen)
+                {
+                    Task<IFileTransferDataSession>? secondOpen = null;
+                    var reopening = Task.Run(() => responder.OpenFileTransferDataSessionAsync(session, "first", ct), ct);
+                    try
+                    {
+                        await atOpenGate.Task.WaitAsync(ct);
+                        await AdmitReverseAsync();
+                        heldReverse = await responder.OpenFileTransferDataSessionAsync(session, "reverse", ct);
+                        Assert.Same(registeredReverse, heldReverse);
+                        Assert.True(heldReverse.IsAvailable);
+                        if (concurrentReopen)
+                        {
+                            secondOpen = responder.OpenFileTransferDataSessionAsync(session, "first", ct);
+                            Assert.False(secondOpen.IsCompleted);
+                            if (ackBeforeOpen)
+                            {
+                                Assert.False(responder.IsAccelerationAvailableForTests);
+                                Assert.False(ack.Task.IsCompleted);
+                                Assert.True(release.TrySetResult());
+                                var writtenAck = await ack.Task.WaitAsync(ct);
+                                Assert.True(await Assert.IsAssignableFrom<Task<bool>>(payer.IdleSessionAnswerAckForTests).WaitAsync(ct));
+                                InvokePrivateMethod(responder, "HandleTransportAccelerationAnswerAck", payerClient.Address, writtenAck);
+                                Assert.True(responder.IsAccelerationAvailableForTests);
+                                Assert.False(reopening.IsCompleted);
+                                Assert.True(heldReverse.IsAvailable);
+                            }
+                            else
+                            {
+                                using var cancelWait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                var canceledOpen = responder.OpenFileTransferDataSessionAsync(session, "first", cancelWait.Token);
+                                cancelWait.Cancel();
+                                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledOpen);
+                            }
+                            Assert.False(secondOpen.IsCompleted);
+                        }
+                    }
+                    finally
+                    {
+                        continueOpen.Set();
+                        try { original = await reopening; }
+                        finally { if (ackBeforeOpen) responder.NewChannelPauseCapturedForTests = null; }
+                    }
+                    if (secondOpen is not null)
+                    {
+                        var second = await secondOpen.WaitAsync(ct);
+                        Assert.Same(original, second);
+                        Assert.Equal(ackBeforeOpen, second.IsAvailable);
+                    }
+                }
+                else original = await responder.OpenFileTransferDataSessionAsync(session, "first", ct);
+                responder.NewChannelRegisteredForTests = null;
+                Assert.Same(registered, original);
+            }
+            if (holdDispatch)
+            {
+                var atPayer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var atResponder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                foreach (var (peer, at) in new[] { (payer, atPayer), (responder, atResponder) })
+                {
+                    var channel = await peer.OpenFileTransferDataSessionAsync(session, "first", ct);
+                    channel.AvailabilityChanged += (_, e) =>
+                    {
+                        if (e.HandoffKind == FileTransferTransportHandoffKind.NormalToTunaActivation) observed.Enqueue("first");
+                    };
+                    peer.OrdinaryFileHandoffBeforeDispatchForTests = () =>
+                    {
+                        if (at.TrySetResult()) unblockDispatch.Wait(ct);
+                    };
+                }
+                release.TrySetResult();
+                var writtenAck = await ack.Task.WaitAsync(ct);
+                responderAck = Task.Run(() => InvokePrivateMethod(responder, "HandleTransportAccelerationAnswerAck", payerClient.Address, writtenAck));
+                await Task.WhenAll(atPayer.Task, atResponder.Task).WaitAsync(ct);
+            }
+            if (!admitReverseDuringOpen) await AdmitReverseAsync();
+            if (independentHold && !recoveryPrecedesHandshake && !recoveryDuringOpen)
+            {
+                heldReverse = await responder.OpenFileTransferDataSessionAsync(session, "reverse", ct);
+                Assert.True(heldReverse.IsAvailable);
+                HoldForRecovery();
+                Assert.False(heldReverse.IsAvailable);
+            }
+            if (recoveryCompletesBeforeAck)
+            {
+                if (!finishInsideOpen && !concurrentReopen) FinishRecovery();
+                if (heldReverse is not null) Assert.True(heldReverse.IsAvailable);
+                Assert.Equal(0, Volatile.Read(ref originalReopened));
+                Assert.Equal(ackBeforeOpen, original.IsAvailable);
+                if (admitReverseDuringOpen)
+                {
+                    Assert.True(responderFiles.Snapshot.Outbound!.IsPaused);
+                    Assert.Equal(FileTransferRouteResolver.RegularNknV4FastToken, responderFiles.Snapshot.Outbound.RouteToken);
+                }
+            }
+            if (fixedLanes)
+            {
+                var early = new ConcurrentQueue<string>();
+                var reverse = await payer.OpenFileTransferDataSessionAsync(session, "reverse", ct);
+                reverse.AvailabilityChanged += (_, e) =>
+                {
+                    if (e.HandoffKind == FileTransferTransportHandoffKind.NormalToTunaActivation) early.Enqueue("reverse");
+                };
+                Assert.Empty(early);
+            }
+        }
+        finally { unblockDispatch.Set(); release.TrySetResult(); }
+        if (independentHold && !ackBeforeOpen)
+            InvokePrivateMethod(responder, "HandleTransportAccelerationAnswerAck", payerClient.Address, await ack.Task.WaitAsync(ct));
+        if (responderAck is not null) await responderAck.WaitAsync(ct);
+        if (holdDispatch || independentHold)
+        {
+            await payer.IdleSessionAnswerAckForTests!.WaitAsync(ct);
+            Assert.Empty(observed);
+            if (independentHold && !recoveryCompletesBeforeAck)
+            {
+                Assert.False(original.IsAvailable);
+                Assert.Equal(0, Volatile.Read(ref originalReopened));
+                if (heldReverse is not null) Assert.False(heldReverse.IsAvailable);
+                Assert.Equal("receive_stall_recovery", Volatile.Read(ref lastHoldReason));
+                FinishRecovery();
+            }
+            Assert.True(original.IsAvailable);
+            if (independentHold)
+            {
+                Assert.Equal(ackBeforeOpen ? 0 : 1, Volatile.Read(ref originalReopened));
+                if (ackBeforeOpen) Assert.Null(Volatile.Read(ref lastHoldReason));
+                Assert.True(responderFiles.Snapshot.Outbound!.IsPaused);
+            }
+            if (heldReverse is not null) Assert.True(heldReverse.IsAvailable);
+            if (admitReverseDuringOpen) Assert.Equal(0, Volatile.Read(ref reversePauses));
+            Assert.Equal(FileTransferRouteResolver.RegularNknV4FastToken, responderFiles.Snapshot.Outbound!.RouteToken);
+        }
+        await WaitUntilAsync(() => payer.IsAccelerationAvailableForTests && responder.IsAccelerationAvailableForTests, TimeSpan.FromSeconds(4));
+        if (checkPause)
+        {
+            await WaitUntilAsync(() => original.IsAvailable, TimeSpan.FromSeconds(2));
+            Assert.True(responderFiles.Snapshot.Outbound!.IsPaused); // Only the transport pause was released.
+            Assert.Equal(FileTransferRouteResolver.RegularNknV4FastToken, responderFiles.Snapshot.Outbound.RouteToken);
+            var regularData = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            dialerClient.BeforeSendAsync = (_, bytes, _) =>
+            {
+                if (EnvelopeCodec.TryDeserialize(bytes, out var env) && env.Type == MsgType.FileTransferDataFrame)
+                    regularData.TrySetResult();
+                return Task.CompletedTask;
+            };
+            Assert.NotNull(await responderFiles.ResumeTransferAsync("first", "user_requested", ct));
+            await regularData.Task.WaitAsync(ct);
+            await WaitUntilAsync(() => payerFiles.Snapshot.Inbound?.State == FileTransferTransferState.Completed &&
+                responderFiles.Snapshot.Outbound?.State == FileTransferTransferState.Completed, TimeSpan.FromSeconds(5));
+        }
+        else
+        {
+            var received = new ConcurrentQueue<string>();
+            foreach (var peer in new[] { payer, responder })
+                foreach (var id in new[] { "first", "reverse" })
+                {
+                    var channel = await peer.OpenFileTransferDataSessionAsync(session, id, ct);
+                    channel.AvailabilityChanged += (_, e) =>
+                    {
+                        if (e.HandoffKind == FileTransferTransportHandoffKind.NormalToTunaActivation) received.Enqueue(id);
+                    };
+                }
+            Assert.Empty(received);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DuplexUnlock_EligibleHelpeePaysWhenOnlyHelperReenables(bool dropHelperIntent)
+        => CheckDuplexUnlockAsync(false, false, helpeeEligible: true, dropHelperIntent: dropHelperIntent);
+
+    [Fact]
+    public Task DuplexUnlock_EligibleHelpeeWithoutAnAddressPaysWhenOnlyHelperReenables()
+        => CheckDuplexUnlockAsync(false, false, helpeeEligible: true, dropHelperIntent: true, coldHelpee: true);
+
+    [Theory]
+    [InlineData("zero_writes")]
+    [InlineData("yield")]
+    [InlineData("yield_replaced_listener")]
+    [InlineData("transport_recovered")]
+    public Task DuplexUnlock_ReverseCompletionSettlesOnlyInheritedChannelPauseAndOwnedListener(string outcome)
+        => CheckDuplexUnlockAsync(false, false, cleanup: outcome);
+
+    private async Task CheckDuplexUnlockAsync(bool fileOnly, bool deselectScreen, bool helpeeEligible = false, bool dropHelperIntent = false, bool coldHelpee = false, string? cleanup = null)
+    {
+        FakeNknClient.ResetNetwork();
+        var scope = Guid.NewGuid().ToString("N");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var hostClient = new FakeNknClient($"host.duplex-{scope}.address");
+        var helperClient = cleanup is null ? new FakeNknClient($"helper.duplex-{scope}.address") : new WriterGatePeer($"helper.duplex-{scope}.address");
+        using var hostLane = new RetryableTunaAccelerationSession(false, 0) { StrictPayerHandoffForTests = true, ClearLocalAddressOnStop = coldHelpee };
+        using var helperLane = new RetryableTunaAccelerationSession(true, 0) { StrictPayerHandoffForTests = true };
+        var options = NknTransportOptions.Load();
+        var selectedLanes = NknAccelerationLaneKind.File | NknAccelerationLaneKind.Screen;
+        var laneOptions = NknTunaAccelerationOptions.CreateRuntimePilot("fake-sidecar.exe", selectedLanes,
+            runtimeLaneLimit: () => selectedLanes);
+        var hostIdentity = new NknIdentity("duplex-host", hostClient.Address);
+        var helperIdentity = new NknIdentity("duplex-helper", helperClient.Address);
+        // The reverse transfer needs pressure install and settlement receipts to finalize.
+        // These adapters are never connected; the fake clients still carry every message.
+        using var hostPressure = cleanup is null ? null : new RealNknClientAdapter(hostIdentity, options);
+        using var helperPressure = cleanup is null ? null : new RealNknClientAdapter(helperIdentity, options);
+        using var host = new NknSignalingTransport(hostClient, options, hostIdentity, laneOptions, hostLane, hostPressure);
+        using var helper = new NknSignalingTransport(helperClient, options, helperIdentity, laneOptions, helperLane, helperPressure);
+        using var hostFiles = new SessionFileTransferService();
+        using var helperFiles = new SessionFileTransferService();
+        hostFiles.AttachTransport(host);
+        helperFiles.AttachTransport(helper);
+        var session = await ApproveNknSessionAsync(host, helper, ct, InviteCapabilities.Chat | InviteCapabilities.ScreenShare | InviteCapabilities.FileTransfer,
+            suppressAutomaticAccelerationNegotiation: true);
+        bool Ready() => host.IsAccelerationAvailableForTests && helper.IsAccelerationAvailableForTests;
+        await helper.RequestAccelerationNegotiationAsync("runtime_unlock", ct);
+        await WaitUntilAsync(Ready, TimeSpan.FromSeconds(5));
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hostLane.StateChanged += (_, e) => { if (e.Reason == "remote_header_switch_off") stopped.TrySetResult(); };
+        await helper.StopAccelerationAsync("header_switch_off", ct);
+        await stopped.Task.WaitAsync(ct);
+        Assert.False(host.IsAccelerationAvailableForTests);
+        Assert.False(helper.IsAccelerationAvailableForTests);
+
+        // For the cleanup cases the payer receives the held file and sends the
+        // reverse file; its own coordinator observes that send's completion.
+        var firstSender = cleanup is null ? helperFiles : hostFiles;
+        var reverseSender = cleanup is null ? hostFiles : helperFiles;
+        await OfferPausedFileAsync(firstSender, reverseSender, "helper-file", ct);
+        var first = cleanup is null ? null : await helper.OpenFileTransferDataSessionAsync(session, "helper-file", ct);
+        using var reverseWrite = cleanup is null ? null : new InitialFallbackWriteGate(true);
+        object? inherited = null;
+        if (first is not null)
+        {
+            // Seed just the predecessor final-ACK record; acquire its ordinary channel
+            // pause before the reverse file exists. The successor must inherit it itself.
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            object?[] args = ["predecessor", session, "session_ready", null, null, false, null, null, true];
+            Assert.True((bool)typeof(NknSignalingTransport).GetMethod("TryAcquireActivationPause", flags)!.Invoke(helper, args)!);
+            inherited = Assert.IsType<(long, long)>(args[3]);
+            Assert.False(first.IsAvailable);
+            var field = typeof(NknSignalingTransport).GetField("finalAckPreferenceOffer", flags)!;
+            var predecessor = Activator.CreateInstance(field.FieldType,
+                new Envelope(1, session, "previous-offer", MsgType.TransportAccelerationOffer, [], 1, null), selectedLanes)!;
+            field.FieldType.GetProperty("OwnedPause")!.SetValue(predecessor, inherited);
+            field.SetValue(helper, predecessor);
+        }
+        if (reverseWrite is null)
+        {
+            await OfferPausedFileAsync(hostFiles, helperFiles, "helpee-file", ct);
+            await WaitUntilAsync(() => helperFiles.Snapshot.Inbound?.IsPeerPaused == true &&
+                hostFiles.Snapshot.Inbound?.IsPeerPaused == true, TimeSpan.FromSeconds(3));
+        }
+        else
+        {
+            Assert.NotNull(await reverseSender.TryStartSendAsync(new("reverse.bin", 1024, "helpee-file"),
+                _ => Task.FromResult<Stream>(new MemoryStream(new byte[1024])), ct));
+            await WaitUntilAsync(() => firstSender.Snapshot.Inbound?.State == FileTransferTransferState.PendingDecision, TimeSpan.FromSeconds(3));
+            Assert.NotNull(await firstSender.AcceptIncomingTransferAsync("helpee-file", (_, _) => Task.FromResult<Stream>(reverseWrite), ct));
+            await reverseWrite.Entered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        }
+        FileTransferTransferSnapshot[] Files() => [firstSender.Snapshot.Outbound!, reverseSender.Snapshot.Inbound!,
+            reverseSender.Snapshot.Outbound!, firstSender.Snapshot.Inbound!];
+        var before = Files();
+        Assert.All(before, file => { Assert.False(file.IsTerminal); Assert.Equal(FileTransferRouteResolver.RegularNknV4FastToken, file.RouteToken); });
+
+        int handoffs = 0;
+        host.OrdinaryFileHandoffBeforeDispatchForTests = helper.OrdinaryFileHandoffBeforeDispatchForTests =
+            () => Interlocked.Increment(ref handoffs);
+        if (first is not null && reverseWrite is not null)
+        {
+            var writer = Assert.IsType<WriterGatePeer>(helperClient);
+            bool zeroWrites = cleanup == "zero_writes";
+            var atWriter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWriter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var held = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int writes = 0, reopens = 0;
+            first.AvailabilityChanged += (_, e) => { if (e.IsAvailable) Interlocked.Increment(ref reopens); };
+            writer.BeforeOwnedWrite = async (kind, _) =>
+            {
+                if (!zeroWrites || kind != MsgType.TransportAccelerationOffer) return;
+                atWriter.TrySetResult();
+                await releaseWriter.Task.WaitAsync(ct);
+            };
+            writer.AfterOwnedWrite = env =>
+            {
+                if (env.Type == MsgType.TransportAccelerationOffer) Interlocked.Increment(ref writes);
+                return Task.CompletedTask;
+            };
+            // Capture the Helper's actual offer. Model the Helpee's refusal, not a
+            // successful dial that could block the reverse transfer pending its ACK.
+            helperClient.ShouldDeliverSendAsync = (_, bytes, _) =>
+            {
+                if (!EnvelopeCodec.TryDeserialize(bytes, out var env) || env.Type != MsgType.TransportAccelerationOffer)
+                    return Task.FromResult(true);
+                held.TrySetResult(env);
+                return Task.FromResult(false);
+            };
+            await helper.RequestAccelerationNegotiationAsync("runtime_unlock", ct);
+            try
+            {
+                await (zeroWrites ? atWriter.Task : (Task)held.Task).WaitAsync(ct);
+                var successor = GetPrivateField(helper, "outboundPreferenceOffer")!;
+                Assert.Equal(inherited, successor.GetType().GetProperty("OwnedPause")!.GetValue(successor));
+                Assert.Null(GetPrivateField(helper, "finalAckPreferenceOffer"));
+                Assert.False(first.IsAvailable);
+                Assert.True((await helper.OpenFileTransferDataSessionAsync(session, "helpee-file", ct)).IsAvailable);
+                reverseWrite.Release.TrySetResult();
+                await WaitUntilAsync(() => reverseSender.Snapshot.Outbound!.State == FileTransferTransferState.Completed &&
+                    firstSender.Snapshot.Inbound!.State == FileTransferTransferState.Completed, TimeSpan.FromSeconds(5));
+                Assert.Equal(new byte[1024], reverseWrite.ToArray());
+                Assert.False(first.IsAvailable);
+            }
+            finally { releaseWriter.TrySetResult(); }
+            if (!zeroWrites)
+            {
+                var original = Assert.IsType<NknTunaLaneLease>(helperLane.CaptureCurrentLaneLease());
+                var key = (byte[])InvokePrivateMethod(host, "GetControlSessionSharedKeyOrThrow")!;
+                var offer = JsonSerializer.Deserialize<TransportAccelerationOfferPayload>(
+                    SessionSecureEnvelopeCodec.Decrypt(key, (await held.Task).Payload).Plaintext)!;
+                var payload = new TransportAccelerationAnswerPayload { SessionId = offer.SessionId, Nonce = offer.Nonce,
+                    PayerDecisionId = offer.PayerDecisionId, ExpiresAtUnixMs = offer.ExpiresAtUnixMs,
+                    SidecarProtocolVersion = offer.SidecarProtocolVersion, Accepted = false,
+                    RejectReason = cleanup == "transport_recovered" ? "transport_recovered" : "helpee_payer_preferred" };
+                var negative = BuildSecureAccelerationEnvelope(host, MsgType.TransportAccelerationAnswer, payload,
+                    "transport_acceleration_answer", payload.Nonce, sequence: 954);
+                if (cleanup == "yield_replaced_listener")
+                    Assert.True(await helperLane.EnsureListenerSidecarConnectedAsync(hostClient.Address, ct));
+                var current = helperLane.CaptureCurrentLaneLease();
+                Assert.Equal(cleanup != "yield_replaced_listener", current == original);
+                var stops = helperLane.StopCalls;
+                InvokePrivateMethod(helper, "HandleTransportAccelerationAnswer", hostClient.Address, negative);
+                Assert.Equal(stops + (cleanup == "yield" ? 1 : 0), helperLane.StopCalls);
+                Assert.Equal(cleanup == "yield" ? null : current, helperLane.CaptureCurrentLaneLease());
+            }
+            await WaitUntilAsync(() => GetPrivateField(helper, "outboundAccelerationOfferNonce") is null &&
+                Volatile.Read(ref reopens) != 0, TimeSpan.FromSeconds(3));
+            Assert.Equal(!zeroWrites, Volatile.Read(ref writes) > 0);
+            Assert.True(first.IsAvailable);
+            Assert.Equal(1, Volatile.Read(ref reopens));
+            Assert.Equal(0, Volatile.Read(ref handoffs));
+            foreach (var (old, current) in before.Take(2).Zip(Files()))
+                Assert.Equal((old.TransferId, old.RouteToken, old.ProtocolVersion, old.IsPaused, old.IsPeerPaused),
+                    (current.TransferId, current.RouteToken, current.ProtocolVersion, current.IsPaused, current.IsPeerPaused));
+            return;
+        }
+        if (fileOnly) selectedLanes = NknAccelerationLaneKind.File;
+        if (helpeeEligible)
+        {
+            hostLane.SetCanListen(true);
+            if (coldHelpee)
+            {
+                Assert.Null(hostLane.LocalTunaAddress);
+                Assert.True(hostLane.CanOfferListener);
+            }
+            if (dropHelperIntent)
+                helperClient.ShouldDeliverSendAsync = (_, bytes, _) => Task.FromResult(
+                    !EnvelopeCodec.TryDeserialize(bytes, out var env) || env.Type != MsgType.TransportAccelerationPayerIntent);
+        }
+        await helper.RequestAccelerationNegotiationAsync("runtime_unlock", ct);
+        await WaitUntilAsync(Ready, TimeSpan.FromSeconds(5));
+        if (helpeeEligible)
+        {
+            Assert.True(hostLane.IsLocalPaidListenerActive);
+            Assert.False(helperLane.IsLocalPaidListenerActive);
+        }
+        Assert.Equal(selectedLanes, helper.AccelerationNegotiatedLanesForTests);
+        Assert.Equal(helper.AccelerationNegotiatedLanesForTests, host.AccelerationNegotiatedLanesForTests);
+        if (deselectScreen)
+        {
+            selectedLanes = NknAccelerationLaneKind.File;
+            helper.RetireDeselectedAccelerationOffers();
+            host.RetireDeselectedAccelerationOffers();
+            var received = new ConcurrentQueue<string>();
+            foreach (var peer in new[] { helper, host })
+            {
+                Assert.True(peer.IsAccelerationAvailableForTests);
+                Assert.True(peer.AccelerationNegotiatedLanesForTests.HasFlag(NknAccelerationLaneKind.File));
+                foreach (var id in new[] { "helper-file", "helpee-file" })
+                {
+                    var channel = await peer.OpenFileTransferDataSessionAsync(session, id, ct);
+                    channel.AvailabilityChanged += (_, e) =>
+                    {
+                        if (e.HandoffKind == FileTransferTransportHandoffKind.NormalToTunaActivation) received.Enqueue(id);
+                    };
+                }
+            }
+            Assert.Empty(received);
+        }
+        Assert.Equal(0, Volatile.Read(ref handoffs));
+        foreach (var (old, current) in before.Zip(Files()))
+        {
+            Assert.False(current.IsTerminal);
+            Assert.Equal((old.TransferId, old.RouteToken, old.ProtocolVersion), (current.TransferId, current.RouteToken, current.ProtocolVersion));
+            Assert.False(current.IsPauseBlockedByTransport);
+            Assert.True(current.Direction == FileTransferDirection.Outbound ? current.IsPaused : current.IsPeerPaused);
+        }
+    }
 
     private async Task RunIdleSessionReestablishmentAsync(
         bool completed, bool helperPays, bool switchPayer, bool stopBeforeAnswer, string? change = null)

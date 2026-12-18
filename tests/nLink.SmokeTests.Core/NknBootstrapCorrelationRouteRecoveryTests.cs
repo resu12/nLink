@@ -142,7 +142,7 @@ public sealed partial class NknAccelerationTransportTests
             using var hostPressure = new RealNknClientAdapter(hostIdentity, options);
             using var helperPressure = new RealNknClientAdapter(helperIdentity, options);
             using INknTunaAccelerationSession hostLane = !startsOnTuna
-                ? new RetryableTunaAccelerationSession(true, 0, supportedLanes: NknAccelerationLaneKind.File)
+                ? new RetryableTunaAccelerationSession(true, 0, supportedLanes: NknAccelerationLaneKind.File) { TrackListenerLeaseForTests = true }
                 : new PreparationHandshakeLane(allowRuntimeRestart: cycle);
             using INknTunaAccelerationSession helperLane = !startsOnTuna
                 ? new RetryableTunaAccelerationSession(false, 0, supportedLanes: NknAccelerationLaneKind.File)
@@ -557,6 +557,12 @@ public sealed partial class NknAccelerationTransportTests
                 if (secondStop)
                 {
                     Assert.NotEmpty((Array)capture.Invoke(helper, ["header_switch_off"])!);
+                    if (initialTunaCase is null && !holdPhysicalSend)
+                    {
+                        // The reactivated V4 lane is still blocked. End the synthetic
+                        // loss before the final fallback can send, not after observing it.
+                        Volatile.Write(ref holdCycleTail, 0);
+                    }
                     await helper.StopAccelerationAsync("header_switch_off", timeout.Token);
                     Assert.Contains(stopEvaluations, evaluation => evaluation.Direction == FileTransferDirection.Inbound &&
                         evaluation.InitiationKind == FileTransferBootstrapInitiationKind.LocalRuntimeDisable &&

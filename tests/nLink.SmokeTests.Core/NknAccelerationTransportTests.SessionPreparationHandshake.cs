@@ -191,12 +191,12 @@ public sealed partial class NknAccelerationTransportTests
             pair.AssertNoFileEffects();
         });
 
-    private static async Task WithPreparationHandshakePairAsync(bool helperPays, Func<PreparationHandshakePair, Task> test)
+    private static async Task WithPreparationHandshakePairAsync(bool helperPays, Func<PreparationHandshakePair, Task> test, bool useWriterGatePeer = false)
     {
         FakeNknClient.ResetNetwork();
         try
         {
-            using var pair = new PreparationHandshakePair(helperPays);
+            using var pair = new PreparationHandshakePair(helperPays, useWriterGatePeer: useWriterGatePeer);
             await pair.Approve();
             await test(pair);
         }
@@ -272,18 +272,22 @@ public sealed partial class NknAccelerationTransportTests
         private readonly List<PreparationHandshakeBarrier> barriers = [];
         public CancellationToken Token => lifetime.Token;
         public readonly SessionFileTransferService PayerService = new(), DialerService = new();
-        public readonly PreparationHandshakeLane PayerLane = new(), DialerLane = new();
+        public readonly PreparationHandshakeLane PayerLane, DialerLane;
         public readonly FakeNknClient PayerClient, DialerClient;
         public readonly NknSignalingTransport Payer, Dialer;
         public readonly ConcurrentQueue<MsgType> Sent = new();
         public readonly ConcurrentQueue<string> Liveness = new();
         public FileTransferSessionPreparationPermit Permit = null!;
 
-        public PreparationHandshakePair(bool helperPays, NknTunaAccelerationOptions? payerOptions = null)
+        public PreparationHandshakePair(bool helperPays, NknTunaAccelerationOptions? payerOptions = null, bool useWriterGatePeer = false, bool allowRuntimeRestart = false, bool gatePayerWrites = false)
         {
+            PayerLane = new(allowRuntimeRestart);
+            DialerLane = new(allowRuntimeRestart, canListen: !allowRuntimeRestart);
             var id = Guid.NewGuid().ToString("N");
-            PayerClient = new($"payer.preparation-handshake.{id}.address");
-            DialerClient = new($"dialer.preparation-handshake.{id}.address");
+            var payerAddress = $"payer.preparation-handshake.{id}.address";
+            PayerClient = gatePayerWrites ? new WriterGatePeer(payerAddress) : new FakeNknClient(payerAddress);
+            var dialerAddress = $"dialer.preparation-handshake.{id}.address";
+            DialerClient = useWriterGatePeer ? new WriterGatePeer(dialerAddress) : new FakeNknClient(dialerAddress);
             var options = NknTransportOptions.Load();
             Payer = new(PayerClient, options, new NknIdentity("preparation-payer", PayerClient.Address),
                 payerOptions ?? NknTunaAccelerationOptions.Disabled, PayerLane);
@@ -417,6 +421,7 @@ public sealed partial class NknAccelerationTransportTests
         public NknTunaLanePreparationRequest? Request;
         public int Starts, ExactStops, GlobalStops, OrdinaryStarts;
         public Func<CancellationToken, Task<bool>>? OrdinaryStartForTests;
+        public bool RejectOfferDialForTests;
         public int Retains, Activations;
         public bool IsAvailable => Current is not null || runtime?.IsAvailable == true;
         public bool CanListen = true;
@@ -460,6 +465,17 @@ public sealed partial class NknAccelerationTransportTests
                 isTopic: false, topic: null, channel: lane,
                 bridgeIngressObservedUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
             return true;
+        }
+        public async Task<bool> TryWritePairedCommitConfirmationAsync(byte[] bytes, long expiresUtcTicks, Func<Func<Task>, Task?> start, CancellationToken ct)
+        {
+            bool sent = false;
+            async Task Write()
+            {
+                if (!ct.IsCancellationRequested && DateTime.UtcNow.Ticks < expiresUtcTicks)
+                    sent = await TrySendAsync(NknBridgeChannel.Bulk, bytes, ct);
+            }
+            if (start(Write) is { } writing) await writing;
+            return sent;
         }
         public Task<bool> EnsureListenerSidecarConnectedAsync(string peer, CancellationToken ct)
         {
@@ -507,7 +523,7 @@ public sealed partial class NknAccelerationTransportTests
             if (runtime is null) throw new InvalidOperationException("ordinary_dialer_forbidden");
             Assert.Null(Current);
             Interlocked.Increment(ref OrdinaryStarts);
-            return runtime.StartOfferDialerAsync(tuna, peer, owner, ct);
+            return RejectOfferDialForTests ? Task.FromResult(false) : runtime.StartOfferDialerAsync(tuna, peer, owner, ct);
         }
         public bool IsCurrentOfferDial(object owner) => Current is null && runtime?.IsCurrentOfferDial(owner) == true;
         public bool TryCommitOfferDialer(object owner, bool retainUntilProbe, Func<bool, bool> publish)

@@ -138,6 +138,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         public bool Revoked { get; set; } // Protected by accelerationGate.
         public (long Ack, long Pause)? OwnedPause { get; set; }
         public bool AwaitingFixedAckWrite { get; set; }
+        public long? OrdinaryFileHandoffGeneration { get; set; }
+        public TaskCompletionSource<InitialTunaReadinessSnapshot?>? FileReadinessPublication { get; set; }
         public (long Ack, long Pause) InitialPause { get; init; }
         public NknTunaLaneLease? ListenerLease { get; init; }
         public IdleSessionOfferBinding? IdleBinding { get; set; }
@@ -264,6 +266,27 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     private long runtimeUnlockRetiredAnswerBarrierNextGeneration;
     private RuntimeUnlockRetiredAnswerBarrier? runtimeUnlockRetiredAnswerBarrier;
     private long fileTransferTunaActivationPauseGeneration;
+    private long fileActivationHandoffResetGeneration;
+    // Fixed-lane answers can enqueue an ordinary handoff before the final ACK is written.
+    private sealed record OrdinaryFileFinalAck(long Generation, Task<bool> Result);
+    private volatile OrdinaryFileFinalAck? ordinaryFileFinalAck;
+    // A runtime-unlock answer belongs to the coordinator, not to newly subscribed files.
+    private long runtimeUnlockAckHoldGeneration = -1;
+    // This belongs to the negotiated connection, not to its independently retired ACK generation.
+    private volatile bool negotiatedFileLaneIsSessionOnly;
+    private bool acknowledgedDuplexReconnect;
+    private long ordinaryNegotiationPauseGeneration = -1;
+    private (long Generation, string SessionId, long TransactionGeneration, long OfferGeneration)? confirmedRuntimeUnlockAck;
+    private bool IsOrdinaryFileHandoffCurrent(long generation, string? sessionId) =>
+        generation == Interlocked.Read(ref fileActivationHandoffResetGeneration) &&
+        generation != Interlocked.Read(ref runtimeUnlockAckHoldGeneration) &&
+        !negotiatedFileLaneIsSessionOnly && sessionId is not null && !HasDuplexFileOffers(sessionId);
+    private long fileActivationResetGeneration;
+    private long fileActivationPauseNegotiationGeneration;
+    internal Action? NewChannelPauseCapturedForTests { get; set; }
+    internal Action? BeforeTransitionAvailabilityForTests { get; set; }
+    internal Action? OrdinaryFileHandoffBeforeDispatchForTests { get; set; }
+    internal Action? BeforeOrdinaryFinalAckCleanupForTests { get; set; }
     // Leaf lock: session writes and pause installation must agree on the generation.
     private readonly object activationPausePublicationGate = new();
     internal Action<bool>? ActivationPausePublishingForTests { get; set; }
@@ -271,6 +294,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     private FileTransferRouteTransitionExecutionShadow
         fileTransferRouteTransitionExecutionShadow =
             FileTransferRouteTransitionExecutionShadow.Empty;
+    // Readers at the channel write cannot take accelerationGate (callbacks can enter it).
+    private FileTransferRouteTransitionExecutionShadow PublishedPauseShadow
+    {
+        set { lock (activationPausePublicationGate) fileTransferRouteTransitionExecutionShadow = value; }
+    }
     private event EventHandler<FileTransferFallbackV6ProofBootstrapEvaluationRequestedEventArgs>?
         fallbackV6ProofBootstrapEvaluationRequested;
     private FileTransferFallbackV6ProofBootstrapCommand?
@@ -359,6 +387,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         RuntimeUnlockRetryDispatchInitialEvaluationDecisionOverrideForTests { get; set; }
     private long runtimeUnlockTransactionNextGeneration;
     private RuntimeUnlockTransactionSnapshot runtimeUnlockTransactionState = RuntimeUnlockTransactionSnapshot.Idle;
+    private (RuntimeUnlockPreCommitProbeSendAuthority Probe, string ListenerRunId, NknTunaLaneLease Physical)? payerProbeListener;
     private string? runtimeUnlockPublishedRouteCommitSessionId;
     private long runtimeUnlockPublishedRouteCommitTransactionGeneration;
     private long runtimeUnlockPublishedRouteCommitOfferGeneration;
@@ -406,7 +435,10 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     private long pendingAnswerOutboundOfferGeneration;
     private bool pendingAnswerOwnsPause;
     private long pendingAnswerDeadlineUtcMs;
+    private long pendingAnswerOfferSentUtcMs;
     private RuntimeUnlockOfferAuthorityMode? pendingAccelerationAnswerAckAuthorityMode;
+    private long? pendingResponderAckTransactionGeneration;
+    private long pendingResponderHandoffGeneration = -1;
     private AccelerationReplyTargetEvidence? pendingAccelerationAnswerAckReplyTarget;
     private PendingAccelerationReplyShadow? pendingAccelerationAnswerReplyShadow;
     private PendingAccelerationReplyShadow? pendingAccelerationAnswerAckReplyShadow;
@@ -436,7 +468,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     private long runtimeUnlockQueueAcceptedObservedEscapePayerDecisionId;
     private long runtimeUnlockQueueAcceptedObservedEscapeTick;
     private string? runtimeUnlockQueueAcceptedObservedEscapeReason;
-    private int transportAccelerationActivePublished;
+    private volatile TransportAccelerationStateChangedEventArgs publishedAccelerationStatus = new(false, "inactive");
     private string transportAccelerationStatusReason = "inactive";
     private string? accelerationUserStoppedSessionId;
     private long accelerationUserStoppedUtcMs;
@@ -794,6 +826,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     {
         public IdleSessionOfferBinding? IdleOffer { get; init; }
         public object? AnswerDialOwner { get; init; }
+        public long? FinalAckAnswerGeneration { get; init; }
+        public RuntimeUnlockOfferAuthorityBoundary? FinalAckAuthorityBoundary { get; init; }
     }
 
     private enum InboundRuntimeUnlockDialOfferDisposition
@@ -904,6 +938,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
         public RoutePublicationToken? FileProjectionPublication { get; set; }
 
+        public FileFallbackParticipant[]? PendingFileOffers { get; init; }
+
         public FileTransferRouteTransitionDispositionCommand? FileProjectionRetirement { get; set; }
 
         public FileTransferTerminalFallbackProjectionRetirementCommand? FileTerminalProjectionRetirement { get; set; }
@@ -961,6 +997,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
     private sealed class InitialTunaReadinessSnapshot
     {
+        public NknTunaLaneLease? PhysicalLease { get; init; }
+        public long? FileLaneRevision { get; init; } // Only ordinary handshakes; route-commit evidence has its own authority.
         public required long Generation { get; init; }
 
         public required string SessionId { get; init; }
@@ -2297,6 +2335,19 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     }
 
     public void ObserveFileTransferTerminal(FileTransferTerminalNotification notification)
+        => CaptureTerminalObserver()(notification);
+
+    public Action<FileTransferTerminalNotification> CaptureTerminalObserver()
+    {
+        // Captured while the service still owns the terminal transfer, before callbacks or peer writes.
+        lock (accelerationGate)
+        {
+            var expectedRetry = runtimeUnlockRecoveryRetryState;
+            return notification => ApplyFileTransferTerminal(notification, expectedRetry);
+        }
+    }
+
+    private void ApplyFileTransferTerminal(FileTransferTerminalNotification notification, RuntimeUnlockRecoveryRetryState? expectedRetry)
     {
         if (string.IsNullOrWhiteSpace(notification.SessionId) ||
             string.IsNullOrWhiteSpace(notification.TransferId))
@@ -2304,6 +2355,17 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             return;
         }
 
+        if (notification.Direction == FileTransferDirection.Outbound && notification.OfferInstanceId.HasValue &&
+            notification.TerminalState is FileTransferTransferState.Failed or FileTransferTransferState.Canceled)
+        {
+            lock (controlSecureStateGate)
+            {
+                if (fileTransferStates.TryGetValue(notification.TransferId, out var owner) && owner.InitiatedLocally &&
+                    owner.Phase == FileTransferTransportPhase.Offered && owner.ServiceOfferId == notification.OfferInstanceId)
+                    CommitFileTransferStateLocked(notification.TransferId, owner with { Phase = notification.TerminalState == FileTransferTransferState.Canceled
+                        ? FileTransferTransportPhase.Canceled : FileTransferTransportPhase.Failed });
+            }
+        }
         var normalizedSessionId = SanitizeLogToken(notification.SessionId);
         var normalizedTransferId = SanitizeLogToken(notification.TransferId);
         var terminalReason = SanitizeLogToken(
@@ -2324,7 +2386,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             var stateDirection = currentAuthority?.Direction ??
                                  state?.PendingDispatchAuthorityRequest?.Direction ??
                                  state?.SourcePublicationAuthority?.Direction;
-            if (state is null ||
+            if (state is null || !ReferenceEquals(state, expectedRetry) ||
                 !string.Equals(state.SessionId, normalizedSessionId, StringComparison.Ordinal) ||
                 !string.Equals(stateTransferId, normalizedTransferId, StringComparison.Ordinal) ||
                 stateDirection != notification.Direction)
@@ -2526,7 +2588,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                         command,
                         FileTransferRouteTransitionPauseBindStatus.Installed,
                         "filetransfer_route_transition_pause_rebound");
-                    fileTransferRouteTransitionExecutionShadow = shadow with
+                    PublishedPauseShadow = shadow with
                     {
                         Current = new FileTransferRouteTransitionPauseBindingShadow(
                             command,
@@ -2554,7 +2616,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                             command,
                             FileTransferRouteTransitionPauseBindStatus.Installed,
                             "filetransfer_route_transition_pause_rebound");
-                        fileTransferRouteTransitionExecutionShadow = shadow with
+                        PublishedPauseShadow = shadow with
                         {
                             Current =
                                 new FileTransferRouteTransitionPauseBindingShadow(
@@ -2609,7 +2671,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                         command,
                         FileTransferRouteTransitionPauseBindStatus.Installed,
                         "filetransfer_route_transition_pause_bound");
-                    fileTransferRouteTransitionExecutionShadow = shadow with
+                    PublishedPauseShadow = shadow with
                     {
                         Current = new FileTransferRouteTransitionPauseBindingShadow(
                             command,
@@ -2848,7 +2910,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
                 if (predecessorMatches)
                 {
-                    fileTransferRouteTransitionExecutionShadow = shadow with
+                    PublishedPauseShadow = shadow with
                     {
                         RetainedPredecessor = null,
                         LastPredecessorDisposition = receipt,
@@ -2864,7 +2926,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     var retainSuperseded =
                         command.Kind ==
                         FileTransferRouteTransitionDispositionKind.Superseded;
-                    fileTransferRouteTransitionExecutionShadow = shadow with
+                    PublishedPauseShadow = shadow with
                     {
                         Current = null,
                         RetainedPredecessor = retainSuperseded
@@ -2889,7 +2951,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     FileTransferRouteTransitionDispositionKind.RolledBack;
                 if (scheduleAvailability)
                 {
-                    fileTransferRouteTransitionExecutionShadow =
+                    PublishedPauseShadow =
                         fileTransferRouteTransitionExecutionShadow with
                         {
                             PendingAvailabilityDisposition = command,
@@ -3088,6 +3150,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     private void ApplyFileTransferRouteTransitionAvailability(
         FileTransferRouteTransitionDispositionCommand command)
     {
+        BeforeTransitionAvailabilityForTests?.Invoke();
         lock (accelerationGate)
         {
             var shadow = fileTransferRouteTransitionExecutionShadow;
@@ -3120,7 +3183,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     if (fileTransferRouteTransitionExecutionShadow
                             .PendingAvailabilityDisposition == command)
                     {
-                        fileTransferRouteTransitionExecutionShadow =
+                        PublishedPauseShadow =
                             fileTransferRouteTransitionExecutionShadow with
                             {
                                 PendingAvailabilityDisposition = null,
@@ -3156,7 +3219,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 if (fileTransferRouteTransitionExecutionShadow
                         .PendingAvailabilityDisposition == command)
                 {
-                    fileTransferRouteTransitionExecutionShadow =
+                    PublishedPauseShadow =
                         fileTransferRouteTransitionExecutionShadow with
                         {
                             PendingAvailabilityDisposition = null,
@@ -3357,17 +3420,21 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     internal void SetAccelerationAcceptedForTests(NknAccelerationLaneKind lanes, string? sessionId = null)
     {
         string? acceptedSessionId;
+        long ordinaryGeneration;
         lock (accelerationGate)
         {
             accelerationSessionId = string.IsNullOrWhiteSpace(sessionId)
                 ? currentSessionSecurityState.SessionId?.Value
                 : sessionId.Trim();
             accelerationNegotiatedLanes = lanes;
+            negotiatedFileLaneIsSessionOnly = false;
+            acknowledgedDuplexReconnect = false;
             accelerationPreparationAdmission = null;
             acceptedSessionId = accelerationSessionId;
+            ordinaryGeneration = Interlocked.Increment(ref fileActivationHandoffResetGeneration);
         }
 
-        RequestFileTransferTunaActivationHandoff(acceptedSessionId, lanes, "test_accept");
+        RequestFileTransferTunaActivationHandoff(acceptedSessionId, lanes, "test_accept", ordinaryGeneration: ordinaryGeneration);
         NotifyTransportAccelerationStateChanged("test_accept");
     }
 
@@ -3380,8 +3447,9 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
 
         var normalizedReason = SanitizeLogToken(reason);
-        if ((lanes & NknAccelerationLaneKind.File) == NknAccelerationLaneKind.File &&
-            !HasActiveFileTransferDataSessionsForRecovery())
+        FileFallbackParticipant[]? pendingFileOffers = null;
+        if ((lanes & NknAccelerationLaneKind.File) != 0 &&
+            !TryCaptureFileFallbackParticipants(normalizedSessionId, out pendingFileOffers))
         {
             lanes &= ~NknAccelerationLaneKind.File;
             LocalOperationalLog.Info(
@@ -3429,6 +3497,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 Reason = normalizedReason,
                 StartedUtc = DateTimeOffset.UtcNow,
                 Lanes = lanes,
+                PendingFileOffers = pendingFileOffers,
             };
             stateToLog = tunaFallbackProofState;
         }
@@ -3944,14 +4013,16 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         NknAccelerationLaneKind lanes,
         string reason,
         RuntimeUnlockOfferAuthorityBoundary? expectedAnswerBoundary = null,
-        long expectedAnswerBarrierGeneration = 0)
+        long expectedAnswerBarrierGeneration = 0,
+        long? ordinaryGeneration = null)
         => RequestFileTransferTunaActivationHandoffWithResponderPeerProbe(
             sessionId,
             lanes,
             reason,
             responderPeerProbeEvidence: null,
             expectedAnswerBoundary: expectedAnswerBoundary,
-            expectedAnswerBarrierGeneration: expectedAnswerBarrierGeneration);
+            expectedAnswerBarrierGeneration: expectedAnswerBarrierGeneration,
+            ordinaryGeneration: ordinaryGeneration);
 
     private RuntimeUnlockRetiredAnswerHandoffDisposition
         RequestFileTransferTunaActivationHandoffWithResponderPeerProbe(
@@ -3960,7 +4031,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         string reason,
         RuntimeUnlockResponderPeerProbeHandoffEvidence? responderPeerProbeEvidence,
         RuntimeUnlockOfferAuthorityBoundary? expectedAnswerBoundary = null,
-        long expectedAnswerBarrierGeneration = 0)
+        long expectedAnswerBarrierGeneration = 0,
+        long? ordinaryGeneration = null)
     {
         if ((lanes & NknAccelerationLaneKind.File) != NknAccelerationLaneKind.File ||
             string.IsNullOrWhiteSpace(sessionId))
@@ -3969,6 +4041,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
 
         var normalizedReason = SanitizeLogToken(reason);
+        if (ordinaryGeneration is long source && source != Interlocked.Read(ref fileActivationHandoffResetGeneration))
+            return RuntimeUnlockRetiredAnswerHandoffDisposition.Rejected;
         var installedRetryAnswerContinuation =
             expectedAnswerBoundary is
             {
@@ -4025,6 +4099,20 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 return RuntimeUnlockRetiredAnswerHandoffDisposition.Rejected;
             }
 
+            // Either peer's raw transaction may omit the file ID. Scope the probe
+            // to this offer's bound lease, never to the other open file.
+            var lease = runtimeUnlockCapture.Lease;
+            if (runtimeUnlockSnapshot.TransferId is null && lease.TransferId is not null &&
+                lease.IsCurrent && runtimeUnlockSnapshot.TunaPathLeaseCurrent &&
+                lease.SessionId == runtimeUnlockSnapshot.SessionId &&
+                lease.TransactionGeneration == runtimeUnlockSnapshot.TransactionGeneration &&
+                lease.OfferGeneration == runtimeUnlockSnapshot.OfferGeneration &&
+                lease.LeaseGeneration == runtimeUnlockSnapshot.TunaPathLeaseGeneration &&
+                lease.ListenerRunId == runtimeUnlockSnapshot.TunaPathLeaseListenerRunId)
+            {
+                runtimeUnlockSnapshot = runtimeUnlockSnapshot with { TransferId = lease.TransferId };
+            }
+
             if (runtimeUnlockSnapshot.IsTerminal &&
                 IsRuntimeUnlockRetryDispatchEvaluationHeldForSession(
                     sessionId,
@@ -4061,12 +4149,13 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         LocalOperationalLog.Info(
             "NKN.Tuna",
             $"event=tuna_activation_filetransfer_handoff_requested; session_id={SanitizeLogToken(sessionId)}; reason={normalizedReason}; lanes={FormatAccelerationLanesForLog(lanes)}");
-        RequestFileTransferDataSessionsHandoff(
+        var requested = RequestFileTransferDataSessionsHandoff(
             normalizedReason,
             FileTransferTransportHandoffKind.NormalToTunaActivation,
             FileTransferTransportKind.Tuna,
-            sessionId);
-        return RuntimeUnlockRetiredAnswerHandoffDisposition.HandoffRequested;
+            sessionId,
+            ordinaryGeneration: ordinaryGeneration);
+        return requested ? RuntimeUnlockRetiredAnswerHandoffDisposition.HandoffRequested : RuntimeUnlockRetiredAnswerHandoffDisposition.Rejected;
     }
 
     private static bool RuntimeUnlockAnswerBoundaryMatchesTransactionSnapshot(
@@ -4403,12 +4492,17 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         lock (gate)
         lock (accelerationGate)
         {
-            if (launchRole == RuntimeUnlockPreCommitProbeLaunchRole.Initiator &&
-                snapshot.TunaPathLeaseListenerRunId?.StartsWith("peer-offer-dialer-", StringComparison.OrdinalIgnoreCase) == true &&
-                (!TryResolveRuntimeUnlockPreCommitProbeLaunchRole(snapshot, responderPeerProbeEvidence, out var currentRole) ||
-                 currentRole != launchRole))
+            if (launchRole == RuntimeUnlockPreCommitProbeLaunchRole.Initiator)
             {
-                return;
+                if (snapshot.TunaPathLeaseListenerRunId?.StartsWith("peer-offer-dialer-", StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    if (!TryResolveRuntimeUnlockPreCommitProbeLaunchRole(snapshot, responderPeerProbeEvidence, out var currentRole) ||
+                        currentRole != launchRole) return;
+                }
+                else if (!IsCurrentPayerProbeLeaseLocked(sessionId, launchTransferId, snapshot))
+                {
+                    return;
+                }
             }
 
             RuntimeUnlockResponderAnswerProbeConvergenceHold?
@@ -4569,6 +4663,21 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     launchSnapshot);
             }
         }
+    }
+
+    private bool IsCurrentPayerProbeLeaseLocked(string sessionId, string? file, RuntimeUnlockTransactionSnapshot snapshot)
+    {
+        var current = runtimeUnlockTransactionState;
+        var lease = runtimeUnlockTunaPathLeaseState;
+        return !current.IsTerminal && !current.RouteCommitted && current.AnswerReceived &&
+            current.PathProbeState == RuntimeUnlockPathProbeState.None &&
+            snapshot.TunaPathLeaseCurrent && current.TunaPathLeaseCurrent && lease.IsCurrent &&
+            sessionId == snapshot.SessionId && sessionId == current.SessionId && sessionId == lease.SessionId &&
+            snapshot.TransactionGeneration == current.TransactionGeneration && current.TransactionGeneration == lease.TransactionGeneration &&
+            snapshot.OfferGeneration == current.OfferGeneration && current.OfferGeneration == lease.OfferGeneration &&
+            snapshot.TunaPathLeaseGeneration == current.TunaPathLeaseGeneration && current.TunaPathLeaseGeneration == lease.LeaseGeneration &&
+            snapshot.TunaPathLeaseListenerRunId == current.TunaPathLeaseListenerRunId && current.TunaPathLeaseListenerRunId == lease.ListenerRunId &&
+            (current.TransferId is null || current.TransferId == file) && lease.TransferId == file;
     }
 
     private static bool HasSameRuntimeUnlockPreCommitProbeLaunchTuple(
@@ -5102,19 +5211,27 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         string trigger)
         => TryAcquireActivationPause(reason, sessionId, trigger, out _);
 
-    private long AdvanceActivationPauseLocked(string? sessionId)
+    private long AdvanceActivationPauseLocked(string? sessionId, bool ordinaryOffer = false)
     {
         lock (activationPausePublicationGate)
         {
-            if (sessionId is not null) ActivationPausePublishingForTests?.Invoke(true);
+            if (sessionId is not null)
+            {
+                if (ordinaryOffer && HasDuplexFileOffers(sessionId)) return 0;
+                ActivationPausePublishingForTests?.Invoke(true);
+                fileActivationPauseNegotiationGeneration = fileActivationResetGeneration;
+            }
             fileTransferTunaActivationPauseSessionId = sessionId;
-            return ++fileTransferTunaActivationPauseGeneration;
+            var generation = ++fileTransferTunaActivationPauseGeneration;
+            if (ordinaryOffer) ordinaryNegotiationPauseGeneration = generation;
+            return generation;
         }
     }
 
     private bool TryAcquireActivationPause(
         string reason, string? sessionId, string trigger, out (long Ack, long Pause)? ownedPause,
-        PreferenceBoundOffer? offer = null, bool retiredOffer = false, DialEndpointReservation? dial = null, RetryPauseScope? retryScope = null)
+        PreferenceBoundOffer? offer = null, bool retiredOffer = false, DialEndpointReservation? dial = null, RetryPauseScope? retryScope = null,
+        bool ordinaryOffer = false)
     {
         ownedPause = null;
         var normalizedSessionId = string.IsNullOrWhiteSpace(sessionId)
@@ -5205,7 +5322,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 (retiredOffer && outboundPreferenceOffer is not null)))
                 return false;
             if (retryScope is { } scope && !IsRetryPauseCurrentLocked(scope)) return false;
-            generation = AdvanceActivationPauseLocked(normalizedSessionId);
+            generation = AdvanceActivationPauseLocked(normalizedSessionId, ordinaryOffer);
+            if (generation == 0) return false;
             ownedPause = (pendingAccelerationAnswerAckGeneration, generation);
             if (dial is not null) dial.OwnedPause = ownedPause;
             if (offer is not null) offer.OwnedPause = ownedPause;
@@ -5446,7 +5564,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             requiresResumeRequest: false,
             handoffKind: FileTransferTransportHandoffKind.None,
             targetTransport: FileTransferTransportKind.RegularNkn,
-            pausePublication: (normalizedSessionId, releaseGeneration));
+            pausePublication: (normalizedSessionId, releaseGeneration),
+            releaseOfPauseGeneration: expectedAckRecovery?.Pause);
         return true;
     }
 
@@ -6670,7 +6789,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
     private bool TryAcquireRegularV4ActivationPause(
         string sessionId, string reason, string trigger, out (long Ack, long Pause)? ownedPause,
-        PreferenceBoundOffer? offer = null, DialEndpointReservation? dial = null, RetryPauseScope? retryScope = null)
+        PreferenceBoundOffer? offer = null, DialEndpointReservation? dial = null, RetryPauseScope? retryScope = null,
+        bool ordinaryOffer = false)
     {
         ownedPause = null;
         if (string.IsNullOrWhiteSpace(sessionId))
@@ -6690,7 +6810,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             reason,
             sessionId,
             trigger,
-            out ownedPause, offer, dial: dial, retryScope: retryScope);
+            out ownedPause, offer, dial: dial, retryScope: retryScope, ordinaryOffer: ordinaryOffer);
         if (paused)
         {
             LocalOperationalLog.Info(
@@ -7694,6 +7814,31 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             expectedLocalPathProbeState);
     }
 
+    // Called under accelerationGate at the start transition and again at lane submission.
+    private bool MatchesLocalPreCommitProbeOwnerLocked(string sessionId, string file, long transaction,
+        long offer, long leaseGeneration, string? listenerRunId)
+    {
+        var current = runtimeUnlockTransactionState;
+        if (transaction <= 0 || offer <= 0 || string.IsNullOrWhiteSpace(file) ||
+            current.IsTerminal || current.RouteCommitted || !current.AnswerReceived ||
+            current.SessionId != sessionId || current.TransactionGeneration != transaction ||
+            current.OfferGeneration != offer || (current.TransferId is not null && current.TransferId != file))
+        {
+            return false;
+        }
+
+        var lease = runtimeUnlockTunaPathLeaseState;
+        if (!RuntimeUnlockTunaPathLease.IsApplicableToOffer(lease, sessionId, transaction, offer))
+        {
+            return leaseGeneration == 0 && listenerRunId is null && current.TunaPathLeaseGeneration == 0;
+        }
+
+        return lease.IsCurrent && current.TunaPathLeaseCurrent &&
+            (lease.TransferId ?? current.TransferId) == file &&
+            lease.LeaseGeneration == leaseGeneration && current.TunaPathLeaseGeneration == leaseGeneration &&
+            lease.ListenerRunId == listenerRunId && current.TunaPathLeaseListenerRunId == listenerRunId;
+    }
+
     private bool NotifyRuntimeUnlockPathProbe(
         RuntimeUnlockTransactionEventKind kind,
         string sessionId,
@@ -7764,11 +7909,18 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 retainedResponderConvergence?.PeerReceipt;
             var retainedAckScopeReceipt =
                 runtimeUnlockResponderProbeAckScopeReceipt;
+            var localPreCommitStart = kind == RuntimeUnlockTransactionEventKind.PathProbeStarted &&
+                transportEpoch == 0 && targetTransport == FileTransferTransportKind.Tuna && currentReceiveScope.IsDefault &&
+                !peerCallbackTupleRequired && expectedLocalPathProbeState == RuntimeUnlockPathProbeState.None;
             if ((peerCallbackTupleRequired &&
                  (callbackTransactionGeneration <= 0 ||
                   callbackOfferGeneration <= 0 ||
                   callbackTunaPathLeaseGeneration < 0)) ||
-                (localCallbackTupleRequired &&
+                (localPreCommitStart &&
+                 (current.PathProbeState != RuntimeUnlockPathProbeState.None || current.PathProbeId is not null ||
+                  !MatchesLocalPreCommitProbeOwnerLocked(sessionId, transferId, expectedLocalTransactionGeneration,
+                      expectedLocalOfferGeneration, expectedLocalTunaPathLeaseGeneration, expectedLocalTunaPathLeaseListenerRunId))) ||
+                (localCallbackTupleRequired && !localPreCommitStart &&
                  (expectedLocalTransactionGeneration <= 0 ||
                   expectedLocalOfferGeneration <= 0 ||
                   expectedLocalTunaPathLeaseGeneration < 0 ||
@@ -7897,6 +8049,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     current.PathProbeId,
                     probeId.Trim(),
                     StringComparison.Ordinal);
+            NknTunaLaneLease? acceptedListener = null;
+            if (localPreCommitStart && RequiresPaidProbeListener(expectedLocalTunaPathLeaseGeneration, expectedLocalTunaPathLeaseListenerRunId))
+            {
+                acceptedListener = (accelerationLane as INknTunaAccelerationSession)?.CaptureListenerOffer().Lease;
+                if (acceptedListener is null) return false;
+            }
             decision = exactScopedResponderProbeAckAlreadyApplied
                 ? new RuntimeUnlockTransactionDecision(
                     current,
@@ -7915,6 +8073,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     preserveResponderConvergenceForScopedProbeBeforePeerReceipt:
                         scopedResponderProbeCallback &&
                         retainedPeerReceipt is null);
+            if (acceptedListener is not null)
+            {
+                payerProbeListener = (new(sessionId.Trim(), transferId.Trim(), expectedLocalTransactionGeneration,
+                    expectedLocalOfferGeneration, expectedLocalTunaPathLeaseGeneration, probeId.Trim()),
+                    expectedLocalTunaPathLeaseListenerRunId!, acceptedListener);
+            }
         }
 
         LogRuntimeUnlockTransactionDecision(kind, decision);
@@ -8315,7 +8479,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
     }
 
-    private void RecordInitialTunaReadinessAnswerReceived(
+    private InitialTunaReadinessSnapshot? RecordInitialTunaReadinessAnswerReceived(
         string? sessionId,
         long offerGeneration,
         long payerDecisionId,
@@ -8326,7 +8490,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         if (string.IsNullOrWhiteSpace(normalizedSessionId) ||
             offerGeneration <= 0)
         {
-            return;
+            return null;
         }
 
         InitialTunaReadinessSnapshot? snapshot;
@@ -8349,6 +8513,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 var generation = ++initialTunaReadinessNextGeneration;
                 snapshot = new InitialTunaReadinessSnapshot
                 {
+                    PhysicalLease = ((INknTunaAccelerationSession)accelerationLane!).CaptureCurrentLaneLease(),
+                    FileLaneRevision = fileLaneRevocations,
                     Generation = generation,
                     SessionId = normalizedSessionId,
                     CapturedUtc = DateTimeOffset.UtcNow,
@@ -8370,10 +8536,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             LocalOperationalLog.Info(
                 "NKN.Tuna",
                 $"event=runtime_unlock_transaction_answer_received_ignored; session_id={SanitizeLogToken(normalizedSessionId)}; offer_generation={offerGeneration}; peer_visible_proof=1; peer_received=1; answer_received=1; initial_tuna_readiness=0; reason={SanitizeLogToken(reason)}; ignored_reason={SanitizeLogToken(ignoredReason ?? "initial_tuna_listener_or_lease_not_ready")}");
-            return;
+            return null;
         }
 
         LogInitialTunaReadinessAnswerReceived(snapshot, reason);
+        return snapshot;
     }
 
     private bool TryCaptureInitialTunaReadinessLeaseUnsafe(
@@ -8408,7 +8575,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             return false;
         }
 
-        if (accelerationNegotiatedLanes == NknAccelerationLaneKind.None ||
+        if ((accelerationNegotiatedLanes & ResolveConfiguredAccelerationLanes() & NknAccelerationLaneKind.File) == 0 ||
             string.IsNullOrWhiteSpace(accelerationSessionId) ||
             !string.Equals(accelerationSessionId, sessionId, StringComparison.Ordinal))
         {
@@ -8449,6 +8616,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
            tunaSession.IsAvailable &&
            !string.IsNullOrWhiteSpace(tunaSession.LocalTunaAddress) &&
            accelerationNegotiatedLanes != NknAccelerationLaneKind.None &&
+           (snapshot.FileLaneRevision is null ||
+            (snapshot.FileLaneRevision == fileLaneRevocations &&
+             (accelerationNegotiatedLanes & ResolveConfiguredAccelerationLanes() & NknAccelerationLaneKind.File) != 0 &&
+             (snapshot.PhysicalLease is null ? !tunaAccelerationOptions.UsesRuntimeLanePreferences :
+                 snapshot.PhysicalLease == tunaSession.CaptureCurrentLaneLease()))) &&
            !string.IsNullOrWhiteSpace(accelerationSessionId) &&
            string.Equals(accelerationSessionId, sessionId, StringComparison.Ordinal);
     }
@@ -8518,7 +8690,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         InitialTunaReadinessSnapshot snapshot,
         string transferId,
         FileTransferDirection direction,
-        DateTimeOffset capturedUtc)
+        DateTimeOffset capturedUtc,
+        bool consume = true)
     {
         var sourceTransferId = string.IsNullOrWhiteSpace(snapshot.SourceTransferId)
             ? null
@@ -8530,7 +8703,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 : FileTransferInitialTunaReadinessScopes.Transfer;
         var evidenceDirection = snapshot.Direction ?? direction;
 
-        if (string.IsNullOrWhiteSpace(snapshot.ConsumedTransferId))
+        if (consume && string.IsNullOrWhiteSpace(snapshot.ConsumedTransferId))
         {
             snapshot.ConsumedTransferId = transferId;
             snapshot.ConsumedUtc = capturedUtc;
@@ -8561,11 +8734,84 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             snapshot.CapturedUtc);
     }
 
+    private BoundFileOfferReadiness? CaptureFinalAckReadiness(FileTransferOfferV2 message, Func<bool> stillOffered)
+    {
+        if (message.FileTransferRoute != FileTransferRouteResolver.FileTunaV4Token ||
+            message.PreferredDataProtocolVersion != FileTransferProtocol.ProtocolVersionV4) return null;
+        lock (accelerationGate)
+        {
+            var owner = finalAckPreferenceOffer;
+            var publication = owner?.FileReadinessPublication;
+            var ack = pendingAccelerationAnswerAckReplyShadow;
+            TryReadInitialTunaReadiness(message.SessionId, message.TransferId, FileTransferDirection.Inbound,
+                consumeSnapshot: false, out var atReceipt);
+            var runtimeProof = atReceipt is { SnapshotGeneration: 0 } ? atReceipt : null;
+            var transactionGeneration = runtimeUnlockTransactionState.TransactionGeneration;
+            var proof = atReceipt is { SnapshotGeneration: > 0 } ? initialTunaReadinessState : null;
+            var boundAck = owner is { Revoked: false } && publication is not null && ack is { AuthorityMode: null } &&
+                ack.SessionId == message.SessionId && leaseBoundFinalAcks.TryGetValue(ack.Envelope, out var bound) &&
+                ReferenceEquals(bound, owner);
+            var waitForAck = runtimeProof is null && boundAck && !publication!.Task.IsCompleted;
+            var requireOwner = waitForAck || (proof is not null && publication?.Task.IsCompletedSuccessfully == true &&
+                ReferenceEquals(publication.Task.Result, proof));
+
+            FileTransferInitialTunaReadinessEvidence? ReadBound(bool consume)
+            {
+                if (!stillOffered()) return null;
+                lock (accelerationGate)
+                {
+                    if (runtimeProof is not null)
+                    {
+                        if (runtimeUnlockTransactionState.TransactionGeneration != transactionGeneration ||
+                            !TryReadInitialTunaReadiness(message.SessionId, message.TransferId, FileTransferDirection.Inbound,
+                                consumeSnapshot: false, out var current) || current is not { SnapshotGeneration: 0 } ||
+                            current.OfferGeneration != runtimeProof.OfferGeneration || current.LeaseGeneration != runtimeProof.LeaseGeneration ||
+                            current.ListenerRunId != runtimeProof.ListenerRunId || current.SourceTransferId != runtimeProof.SourceTransferId) return null;
+                        // A matching snapshot and transaction represent one proof. Never spend an unrelated snapshot.
+                        if (consume && initialTunaReadinessState is { } same && same.SessionId == message.SessionId &&
+                            same.OfferGeneration == current.OfferGeneration && same.LeaseGeneration == current.LeaseGeneration &&
+                            same.ListenerRunId == current.ListenerRunId && (same.Direction is null or FileTransferDirection.Inbound) &&
+                            IsInitialTunaReadinessSnapshotCurrentUnsafe(same, message.SessionId))
+                            CreateInitialTunaReadinessEvidenceFromSnapshotUnsafe(same, message.TransferId, FileTransferDirection.Inbound, DateTimeOffset.UtcNow);
+                        return current;
+                    }
+                    if (proof is null || (requireOwner && (owner!.Revoked || !ReferenceEquals(finalAckPreferenceOffer, owner))) ||
+                        !ReferenceEquals(initialTunaReadinessState, proof) || !IsInitialTunaReadinessSnapshotCurrentUnsafe(proof, message.SessionId) ||
+                        (proof.Direction.HasValue && proof.Direction != FileTransferDirection.Inbound) ||
+                        (proof.ConsumedTransferId is not null && proof.ConsumedTransferId != message.TransferId)) return null;
+                    return CreateInitialTunaReadinessEvidenceFromSnapshotUnsafe(proof, message.TransferId,
+                        FileTransferDirection.Inbound, DateTimeOffset.UtcNow, consume);
+                }
+            }
+
+            // Even explicit absence is bound to receipt: a later handshake cannot donate its proof.
+            return new(sessionPreparationLifecycle.Attachment, sessionPreparationLifecycle.Current, async ct =>
+            {
+                if (!stillOffered()) return null;
+                if (waitForAck)
+                    try
+                    {
+                        var remaining = Math.Max(0L, ack!.DeadlineUtcMs - FinalAckUtcMs());
+                        var observed = publication!.Task.WaitAsync(TimeSpan.FromMilliseconds(remaining), ct);
+                        if (!observed.IsCompleted)
+                            LocalOperationalLog.Info("NKN.Tuna", $"event=initial_tuna_offer_waiting_final_ack; transfer_id={SanitizeLogToken(message.TransferId)}; authority_effect=none");
+                        proof = await observed.ConfigureAwait(false);
+                    }
+                    catch (TimeoutException) { return null; }
+                return ReadBound(consume: false);
+            }, () => ReadBound(consume: true) is not null);
+        }
+    }
+
     bool IFileTransferInitialTunaReadinessProvider.TryGetInitialTunaReadinessEvidence(
         string sessionId,
         string transferId,
         FileTransferDirection direction,
         out FileTransferInitialTunaReadinessEvidence? evidence)
+        => TryReadInitialTunaReadiness(sessionId, transferId, direction, consumeSnapshot: true, out evidence);
+
+    private bool TryReadInitialTunaReadiness(string sessionId, string transferId, FileTransferDirection direction,
+        bool consumeSnapshot, out FileTransferInitialTunaReadinessEvidence? evidence)
     {
         evidence = null;
         var normalizedSessionId = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId.Trim();
@@ -8610,7 +8856,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                         initial,
                         normalizedTransferId,
                         direction,
-                        DateTimeOffset.UtcNow);
+                        DateTimeOffset.UtcNow,
+                        consumeSnapshot);
                 }
                 else
                 {
@@ -8739,6 +8986,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         var normalizedReason = string.IsNullOrWhiteSpace(reason)
             ? (accepted ? "route_commit_accepted" : "route_commit_rejected")
             : reason.Trim();
+        long? releasedHandoff = null;
         lock (accelerationGate)
         {
             var current = runtimeUnlockTransactionState;
@@ -8778,6 +9026,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     current.TransactionGeneration,
                     current.OfferGeneration,
                     normalizedReason);
+                releasedHandoff = TryReleaseOrdinaryHandoffsAfterRuntimeUnlockLocked();
             }
         }
 
@@ -8790,6 +9039,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 "runtime_unlock_route_commit_accepted",
                 normalizedReason);
         }
+        if (releasedHandoff is long released) DeliverWaitingOrdinaryHandoffs(sessionId, released);
 
         LogRuntimeUnlockTransactionDecision(
             accepted
@@ -8881,6 +9131,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             runtimeUnlockTransactionState);
         var stateWithLease = AttachRuntimeUnlockTunaPathLeaseUnsafe(decision.State);
         runtimeUnlockTransactionState = stateWithLease;
+        if (stateWithLease.IsTerminal || stateWithLease.PathProbeState != RuntimeUnlockPathProbeState.Started)
+            payerProbeListener = null;
         if (ShouldInvalidateRuntimeUnlockResponderAnswerProbeConvergenceUnsafe(
                 kind,
                 stateWithLease,
@@ -9049,6 +9301,20 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         LocalOperationalLog.Info(
             "NKN.Tuna",
             $"event=runtime_unlock_paired_route_commit_publication_enabled; session_id={SanitizeLogToken(runtimeUnlockPublishedRouteCommitSessionId)}; transaction_generation={transactionGeneration}; offer_generation={offerGeneration}; reason={SanitizeLogToken(reason)}");
+    }
+
+    // Either proof may arrive first, but both must belong to the same accepted answer.
+    private long? TryReleaseOrdinaryHandoffsAfterRuntimeUnlockLocked()
+    {
+        if (confirmedRuntimeUnlockAck is not { } ack ||
+            ack.Generation != fileActivationHandoffResetGeneration || ack.Generation != runtimeUnlockAckHoldGeneration ||
+            ack.TransactionGeneration != runtimeUnlockPublishedRouteCommitTransactionGeneration ||
+            ack.OfferGeneration != runtimeUnlockPublishedRouteCommitOfferGeneration ||
+            !HasRuntimeUnlockPublishedRouteCommitUnsafe(ack.SessionId)) return null;
+
+        Interlocked.Exchange(ref runtimeUnlockAckHoldGeneration, -1);
+        confirmedRuntimeUnlockAck = null;
+        return ack.Generation;
     }
 
     private void ClearRuntimeUnlockPublishedRouteCommitUnsafe()
@@ -9308,7 +9574,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         string sessionId,
         out FileTransferRoutePublicationAuthority authority,
         out long dataSessionGeneration,
-        out string rejectionReason)
+        out string rejectionReason,
+        string? offeredTransferId = null)
     {
         authority = null!;
         dataSessionGeneration = 0;
@@ -9329,6 +9596,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         {
             var candidates = fileTransferRoutePublicationAuthorities
                 .Where(pair =>
+                    (offeredTransferId is null || offeredTransferId == pair.Key.TransferId) &&
                     IsCurrentRuntimeUnlockFileTransferOwnerAuthority(
                         pair.Key,
                         pair.Value,
@@ -9586,14 +9854,17 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
 
         var sessionId = offer.SessionId.Trim();
+        var offeredTransferId = offer.PairedRetryTransferId;
         if (!AddressMatchesForSessionPolicy(
                 source,
                 ResolveExpectedRemotePeerAddressForCurrentSession()) ||
+            string.IsNullOrWhiteSpace(offeredTransferId) ||
             !TryCaptureCurrentRuntimeUnlockFileTransferOwnerAndDataSession(
                 sessionId,
                 out var authority,
                 out var dataSessionGeneration,
-                out _) ||
+                out _,
+                offeredTransferId) ||
             !string.Equals(
                 authority.RouteToken,
                 FileTransferRouteResolver.PostTunaFallbackV6Token,
@@ -9685,6 +9956,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 expected.PublicationAuthority.SessionId,
                 StringComparison.Ordinal) ||
             offer.PayerDecisionId != request.PayerDecisionId ||
+            offer.PairedRetryTransferId != request.PublicationAuthority.TransferId ||
             !TryRecaptureInboundPostFallbackPairedRetryOfferLocalScope(request))
         {
             return false;
@@ -9701,6 +9973,28 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
         rejectionReason = "accepted";
         return true;
+    }
+
+    // A duplicate without a file ID cannot create or refresh authority. Leave
+    // replay to the existing answer worker only for its exact, still-pending offer.
+    private bool IsRetainedIdlessPairedRetry(string source, string messageId, TransportAccelerationOfferPayload offer)
+    {
+        lock (gate)
+        lock (accelerationGate)
+        {
+            if (pendingAccelerationAnswerAckPairedRetryBindingReceipt is not { IsDefault: false } receipt ||
+                pendingAccelerationAnswerReplyShadow is not { } answer ||
+                answer.PendingGeneration != pendingAccelerationAnswerAckGeneration ||
+                answer.ReplyTarget.Target != source || receipt.Request.MessageId != messageId ||
+                answer.DeadlineUtcMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ||
+                pendingAnswerDeadlineUtcMs != offer.ExpiresAtUnixMs || pendingAnswerOfferSentUtcMs != offer.SentAtUnixMs ||
+                !TryRecaptureInboundPostFallbackPairedRetryOfferLocalScope(receipt.Request))
+                return false;
+
+            var original = CloneTransportAccelerationOffer(offer);
+            original.PairedRetryTransferId = receipt.Request.PublicationAuthority.TransferId;
+            return MatchPendingAnswerOfferLocked(original) == PendingAnswerOfferMatch.Exact;
+        }
     }
 
     private bool TryRecaptureInboundPostFallbackPairedRetryOfferLocalScope(
@@ -14781,7 +15075,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         // A published regular-v4 transfer needs the coordinator-owned activation
         // transaction, not the session-only readiness handoff. The activation
         // path revalidates this source before issuing an offer or committing.
-        if (!runtimeUnlockActivation &&
+        if (!runtimeUnlockActivation && idleUnlock?.Trigger != DuplexSessionUnlockTrigger &&
             accelerationLane is INknTunaAccelerationSession automaticLane &&
             (automaticLane.ConfiguredLanes & NknAccelerationLaneKind.File) != 0 &&
             SelectSessionPreparationRequest().Purpose == FileTransferAccelerationRequestPurpose.TransferActivation &&
@@ -16063,7 +16357,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         PreferenceBoundOffer? pauseOffer = null;
         void PauseActivationIfNeeded(string pauseTrigger)
         {
-            if (pausedForActivationNegotiation)
+            if (pausedForActivationNegotiation || reason == DuplexSessionUnlockTrigger)
             {
                 return;
             }
@@ -16076,7 +16370,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             pausedForActivationNegotiation = TryAcquireActivationPause(
                 "activation_negotiation_pending",
                 sessionId,
-                pauseTrigger, out acquiredPause, pauseOffer);
+                pauseTrigger, out acquiredPause, pauseOffer, ordinaryOffer: !isRuntimeUnlockActivation);
         }
 
         void ResumeActivationPauseIfNeeded(string resumeReason, string resumeTrigger)
@@ -16688,6 +16982,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         if (!isRuntimeUnlockActivation && startupAttachment is not null && startupEpoch is not null)
         {
             var selection = startupAttachment.Authority.SelectRequest(startupAttachment, startupEpoch);
+            if ((selection.Purpose == FileTransferAccelerationRequestPurpose.DuplexSessionReestablishment ||
+                 idleUnlock?.Trigger == DuplexSessionUnlockTrigger) && idleUnlock?.Selection != selection) return;
             if (selection.Purpose == FileTransferAccelerationRequestPurpose.TransferActivation)
             {
                 if (!TryCaptureCurrentRuntimeUnlockFileTransferOwnerAuthority(sessionId, out var publication, out _) ||
@@ -16946,6 +17242,9 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         var sentAtUnixMs = idleUnlock?.RequestedAtUnixMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var offer = new TransportAccelerationOfferPayload
         {
+            PairedRetryTransferId = usesInstalledRetryAuthority &&
+                expectedInstallReceipt is { Authority.ReleaseKind: RuntimeUnlockRetryReleaseKind.FallbackPairedTailYield } pairedReceipt
+                    ? pairedReceipt.Authority.TransferId : null,
             SessionId = sessionId,
             SenderRole = localRole,
             TunaAddress = listenerAddress,
@@ -17912,9 +18211,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             }
             else
             {
-                ClearOutboundAccelerationOfferIfCurrent(nonce, payerDecisionId, offerGeneration, "offer_send_not_observed");
+                var clearedPause = ClearOutboundAccelerationOfferIfCurrent(nonce, payerDecisionId, offerGeneration, "offer_send_not_observed");
                 NotifyTransportAccelerationStateChanged("offer_queue_rejected");
-                ResumeActivationPauseIfNeeded("offer_queue_rejected", "offer_queue_rejected");
+                if (reason == DuplexSessionUnlockTrigger && clearedPause is { } inherited)
+                    TryResumeMatchingActivationPause("offer_queue_rejected", sessionId, "offer_queue_rejected", inherited, offerGeneration);
+                else
+                    ResumeActivationPauseIfNeeded("offer_queue_rejected", "offer_queue_rejected");
                 _ = ScheduleOfferRetry("offer_queue_rejected");
             }
 
@@ -17934,7 +18236,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             nonce,
             payerDecisionId,
             offerGeneration,
-            pauseOnQueueAccepted: !isRuntimeUnlockActivation,
+            pauseOnQueueAccepted: !isRuntimeUnlockActivation && reason != DuplexSessionUnlockTrigger,
             pauseAfterObservedSendOnly: false,
             expectedInstallReceipt: isRuntimeUnlockActivation ? expectedInstallReceipt : null);
         MarkRuntimeUnlockOfferAnswerTimeoutScheduledIfCurrent(nonce, payerDecisionId, offerGeneration);
@@ -18011,7 +18313,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     void PauseReplayAttempt(string trigger)
                     {
                         pausedForReplayAttempt = replayOffer is not null && TryAcquireActivationPause(
-                            "activation_negotiation_pending", sessionId, trigger, out _, replayOffer);
+                            "activation_negotiation_pending", sessionId, trigger, out _, replayOffer, ordinaryOffer: offerAuthorityBoundary is null);
                     }
 
                     Task<AccelerationControlSendResult> SendReplayEnvelopeAsync(
@@ -18249,14 +18551,21 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
     }
 
+    // An old ACK completion can invalidate its queued evidence, never its successor.
+    private bool RetireOrdinaryFileHandoff(long generation)
+        => Interlocked.CompareExchange(ref fileActivationHandoffResetGeneration, generation + 1, generation) == generation;
+
     private (long Ack, long Pause)? RevokeFinalAckAndTakeOwnedPauseLocked()
     {
         if (finalAckPreferenceOffer is not { } final) return null;
+        if (final.OrdinaryFileHandoffGeneration is long generation)
+            RetireOrdinaryFileHandoff(generation);
         if (final.AwaitingFixedAckWrite || !IsOfferListenerCurrentLocked(final)) accelerationNegotiatedLanes = NknAccelerationLaneKind.None;
         var owned = accelerationNegotiatedLanes == NknAccelerationLaneKind.None &&
             final.OwnedPause == (pendingAccelerationAnswerAckGeneration, fileTransferTunaActivationPauseGeneration)
             ? final.OwnedPause : null;
         final.Revoked = true;
+        final.FileReadinessPublication?.TrySetResult(null);
         finalAckPreferenceOffer = null;
         pendingAccelerationAnswerAckReplyShadow?.FirstSubmissionAccepted.TrySetResult(false);
         pendingAccelerationAnswerAckReplyShadow = null;
@@ -18267,14 +18576,19 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     private Task<bool>? SendOwnedHandshakeIfBound(string destination, Envelope envelope, byte[] bytes, NknBridgeChannel channel,
         bool priority, CancellationToken ct)
     {
-        if (client is not IOwnedHandshakeClient bridge || envelope.Type is not
+        if (envelope.Type is not
             (MsgType.TransportAccelerationOffer or MsgType.TransportAccelerationAnswer or MsgType.TransportAccelerationAnswerAck)) return null;
         preferenceBoundAnswers.TryGetValue(envelope, out var answer);
         var preferenceOffer = envelope.Type == MsgType.TransportAccelerationOffer && tunaAccelerationOptions.UsesRuntimeLanePreferences;
         var finalAck = IsWriterBoundFinalAck(envelope);
         writerBoundOffers.TryGetValue(envelope, out var reused);
+        var bridge = client as IOwnedHandshakeClient;
+        if (bridge is null && reused?.IdleBinding?.Request.Trigger != DuplexSessionUnlockTrigger) return null;
         if (reused is null && !preferenceOffer && !finalAck && answer is null && !negativeAnswerEndpoints.TryGetValue(envelope, out _)) return null;
-        return CountSubmissionAsync(bridge.SendOwnedHandshakeAsync(destination, bytes, channel, priority, write =>
+        return bridge is null ? SendOfferResponseCopyAsync(destination, bytes, channel, BeginOwnedWrite, ct)
+            : CountSubmissionAsync(bridge.SendOwnedHandshakeAsync(destination, bytes, channel, priority, BeginOwnedWrite, ct));
+
+        ValueTask? BeginOwnedWrite(Func<ValueTask> write)
         {
             lock (accelerationGate)
             {
@@ -18283,7 +18597,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     return (accelerationLane as INknTunaAccelerationSession)?.TryBeginOfferDialWrite(owner,
                         () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() < answer.DeadlineUtcMs ? write() : null);
                 ValueTask? BeginWrite() => reused?.IdleBinding is { } idle
-                    ? idle.Request.Selection.IdleWrite?.TryWrite(write) : write();
+                    ? idle.Request.Selection.IdleWrite?.TryWrite(idle.Nonce, write) : write();
                 if ((reused ?? (preferenceOffer ? outboundPreferenceOffer : finalAck ? finalAckPreferenceOffer : null))?.ListenerLease is { } lease)
                 {
                     ValueTask? started = null;
@@ -18292,7 +18606,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 }
                 return BeginWrite();
             }
-        }, ct));
+        }
 
         async Task<bool> CountSubmissionAsync(Task<bool> submission)
         {
@@ -18313,9 +18627,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         selection.Envelope = successor;
     }
 
-    private bool IsWriterBoundFinalAck(Envelope envelope) =>
-        envelope.Type == MsgType.TransportAccelerationAnswerAck &&
-        (tunaAccelerationOptions.UsesRuntimeLanePreferences || leaseBoundFinalAcks.TryGetValue(envelope, out _));
+    private static bool IsWriterBoundFinalAck(Envelope envelope) => envelope.Type == MsgType.TransportAccelerationAnswerAck;
 
     private bool CanSendAccelerationHandshakeEnvelope(Envelope envelope)
     {
@@ -18327,7 +18639,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 return outboundPreferenceOffer is { Revoked: false } active &&
                        (boundOffer is null || ReferenceEquals(boundOffer, active)) && ReferenceEquals(active.Envelope, envelope) &&
                        IsOfferListenerCurrentLocked(active) &&
-                       (active.IdleBinding is not { } idle || IsIdleSessionOfferCurrentLocked(idle, retired: false)) &&
+                       (active.IdleBinding is not { } idle || (idle.Request.Selection.IdleWrite?.CanWrite == true &&
+                        IsIdleSessionOfferCurrentLocked(idle, retired: false))) &&
                        (!tunaAccelerationOptions.UsesRuntimeLanePreferences || (active.Lanes & ~ResolveConfiguredAccelerationLanes()) == 0);
         }
         if (envelope.Type == MsgType.TransportAccelerationAnswer && negativeAnswerEndpoints.TryGetValue(envelope, out var negative))
@@ -18349,8 +18662,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             lock (accelerationGate)
             {
                 if (pendingAccelerationAnswerAckReplyShadow is not { } ack || !ReferenceEquals(ack.Envelope, envelope) ||
-                    FinalAckUtcMs() >= ack.DeadlineUtcMs ||
+                    ack.FinalAckAnswerGeneration != fileActivationHandoffResetGeneration ||
+                    FinalAckUtcMs() >= ack.DeadlineUtcMs || !IsFinalAckRetryReceiptCurrentLocked(ack) ||
                     (ack.IdleOffer is not null && !IsIdleSessionAcceptedAnswerCurrentLocked(ack.IdleOffer))) return false;
+                if (!tunaAccelerationOptions.UsesRuntimeLanePreferences && !leaseBoundFinalAcks.TryGetValue(envelope, out _))
+                    return finalAckPreferenceOffer is null;
                 return finalAckPreferenceOffer is { Revoked: false } final && IsOfferListenerCurrentLocked(final) &&
                        (!leaseBoundFinalAcks.TryGetValue(envelope, out var boundFinal) || ReferenceEquals(final, boundFinal)) &&
                        (final.Lanes & ~ResolveConfiguredAccelerationLanes()) == 0;
@@ -19681,6 +19997,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             $"event=runtime_unlock_initial_activation_offer_envelope_refresh_issued; {FormatRuntimeUnlockInitialActivationReceiveRecoveryHoldRequest(command.HoldRequest)}; refresh_generation={command.RefreshGeneration}; refresh_release_profile={command.ReleaseProfile}; successor_envelope_generation={command.SuccessorEnvelopeGeneration}; successor_sent_at_unix_ms={command.SuccessorSentAtUnixMs}; successor_expires_at_unix_ms={command.SuccessorExpiresAtUnixMs}; decision_reason=coordinator_refresh_command_current");
         var refreshedOffer = new TransportAccelerationOfferPayload
         {
+            PairedRetryTransferId = predecessor.Offer.PairedRetryTransferId,
             SessionId = predecessor.Offer.SessionId,
             SenderRole = predecessor.Offer.SenderRole,
             TunaAddress = predecessor.Offer.TunaAddress,
@@ -21727,6 +22044,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             offer.Nonce,
             offer.SidecarProtocolVersion.ToString(
                 CultureInfo.InvariantCulture));
+        if (offer.PairedRetryTransferId is not null)
+            stableTuple += "\u001f" + offer.PairedRetryTransferId;
         return Convert.ToHexString(
                 SHA256.HashData(Encoding.UTF8.GetBytes(stableTuple)))
             .ToLowerInvariant();
@@ -27312,6 +27631,9 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 sessionId,
                 answerAckGeneration,
                 "transport_acceleration_answer_pending");
+            if (pendingAccelerationAnswerAckGeneration == answerAckGeneration && pendingAccelerationAnswerAckSessionId == sessionId &&
+                pendingAccelerationAnswerAckNonce == offer.Nonce.Trim() && pendingAccelerationAnswerAckPayerDecisionId == offer.PayerDecisionId)
+                pendingResponderAckTransactionGeneration = started.State.TransactionGeneration;
         }
 
         LogRuntimeUnlockTransactionDecision(RuntimeUnlockTransactionEventKind.OfferGenerationCreated, started);
@@ -28013,21 +28335,23 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
     }
 
-    private void ClearOutboundAccelerationOfferIfCurrent(
+    private (long Ack, long Pause)? ClearOutboundAccelerationOfferIfCurrent(
         string nonce,
         long payerDecisionId,
         long generation,
         string reason)
     {
+        (long Ack, long Pause)? ownedPause;
         lock (accelerationGate)
         {
             if (outboundAccelerationOfferGeneration != generation ||
                 outboundAccelerationOfferPayerDecisionId != payerDecisionId ||
                 !string.Equals(outboundAccelerationOfferNonce, nonce, StringComparison.Ordinal))
             {
-                return;
+                return null;
             }
 
+            ownedPause = outboundPreferenceOffer?.OwnedPause;
             ClearOutboundAccelerationOfferLocked();
         }
 
@@ -28035,6 +28359,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             "NKN.Tuna",
             $"event=tuna_acceleration_outbound_offer_cleared; reason={SanitizeLogToken(reason)}; payer_decision_id={payerDecisionId}; generation={generation}");
         SchedulePendingRuntimeUnlockAccelerationNegotiationAfterCurrentOperation("outbound_offer_cleared");
+        return ownedPause;
     }
 
     private void MarkRuntimeUnlockOfferObservedSendIfCurrent(
@@ -30740,7 +31065,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             accelerationLane is INknTunaAccelerationSession { CanOfferListener: true } &&
             !IsAccelerationNegotiatedAndHealthy())
         {
-            ScheduleAccelerationNegotiationIfEligible("remote_payer_intent");
+            SchedulePreferredHelpeeNegotiation("remote_payer_intent", intent.Trigger, intent.SessionId, intent.SentAtUnixMs);
         }
 
         LocalOperationalLog.Info(
@@ -30790,6 +31115,14 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             return;
         }
 
+        if (offer.PairedRetryTransferId is null && SanitizeLogToken(offer.Trigger) == "fallback_paired_tail_yield")
+        {
+            if (validation.IsValid && IsRetainedIdlessPairedRetry(source, messageId, offer))
+                LocalOperationalLog.Info("NKN.Tuna", "event=runtime_unlock_idless_paired_retry_coalesced; authority_effect=none");
+            else
+                RejectAccelerationEnvelope("transport_acceleration_offer", "paired_retry_file_binding_missing", messageId);
+            return;
+        }
         if (PendingAnswerConflictReason(offer) is { } conflictReason)
         {
             RejectAccelerationEnvelope("transport_acceleration_offer", conflictReason, messageId);
@@ -30906,13 +31239,21 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             return;
         }
 
+        if (validation.IsValid && (validation.AcceptedLanes & NknAccelerationLaneKind.File) != 0 &&
+            offer.Trigger != DuplexSessionUnlockTrigger && !IsRuntimeUnlockActivationReason(offer.Trigger) &&
+            pairedRetryScope is null && HasDuplexFileOffers(offer.SessionId))
+        {
+            await SendAccelerationAnswerAsync(offer, replyTarget, false, NknAccelerationLaneKind.None,
+                "duplex_session_unlock_required", 0, ct).ConfigureAwait(false);
+            return;
+        }
         ObserveRemoteOfferForPayerPriority(offer, validation);
         if (validation.IsValid && ShouldRejectRemoteHelperOfferForHelpeePriority(offer))
         {
             LocalOperationalLog.Info(
                 "NKN.Tuna",
                 "event=tuna_acceleration_offer_rejected; reason=helpee_payer_preferred; sender_role=helper");
-            ScheduleAccelerationNegotiationIfEligible("helpee_payer_preferred");
+            SchedulePreferredHelpeeNegotiation("helpee_payer_preferred", offer.Trigger, offer.SessionId, offer.SentAtUnixMs);
             await SendAccelerationAnswerAsync(
                 offer,
                 replyTarget,
@@ -31006,11 +31347,10 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         var rejectReason = validation.Reason;
         if (validation.IsValid)
         {
-            TryAcquireRegularV4ActivationPause(
-                offer.SessionId,
-                "peer_offer_answer_ack_pending",
-                offer.Trigger,
-                out _, dial: endpointReservation);
+            if (offer.Trigger != DuplexSessionUnlockTrigger)
+                TryAcquireRegularV4ActivationPause(
+                    offer.SessionId, "peer_offer_answer_ack_pending", offer.Trigger, out _, dial: endpointReservation,
+                    ordinaryOffer: !isRuntimeUnlockOffer);
 
             NotifyTransportAccelerationStateChanged("dialer_starting");
         }
@@ -33097,6 +33437,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             TransportAccelerationOfferPayload offer)
         => new()
         {
+            PairedRetryTransferId = offer.PairedRetryTransferId,
             SessionId = offer.SessionId,
             SenderRole = offer.SenderRole,
             TunaAddress = offer.TunaAddress,
@@ -33380,10 +33721,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             pendingAnswerPauseGeneration = acquiredPause?.Pause ?? fileTransferTunaActivationPauseGeneration;
             pendingAnswerOutboundOfferGeneration = outboundAccelerationOfferGeneration;
             pendingAnswerDeadlineUtcMs = offer.ExpiresAtUnixMs;
+            pendingAnswerOfferSentUtcMs = offer.SentAtUnixMs;
             pendingAccelerationAnswerAckNonce = nonce;
             pendingAnswerTunaEndpoint = offer.TunaAddress;
             pendingAnswerSemantics = PendingOfferSemantics(offer);
             pendingAccelerationAnswerAckTrigger = SanitizeLogToken(offer.Trigger);
+            pendingResponderAckTransactionGeneration = null;
             pendingAccelerationAnswerAckLanes = lanes;
             pendingAccelerationAnswerAckPayerDecisionId = offer.PayerDecisionId;
             pendingAccelerationAnswerAckAuthorityMode =
@@ -33391,6 +33734,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 pairedRetryScope is { IsDefault: false }
                     ? RuntimeUnlockOfferAuthorityMode.InitialActivation
                     : null;
+            // Installing the successor retires work already queued to Core, not just future replays.
+            pendingResponderHandoffGeneration = Interlocked.Increment(ref fileActivationHandoffResetGeneration);
+            confirmedRuntimeUnlockAck = null;
+            if (pendingAccelerationAnswerAckAuthorityMode.HasValue && (lanes & NknAccelerationLaneKind.File) != 0)
+                Interlocked.Exchange(ref runtimeUnlockAckHoldGeneration, pendingResponderHandoffGeneration);
             pendingAccelerationAnswerAckPairedRetryBindingReceipt =
                 pairedRetryScope is { IsDefault: false } paired
                     ? paired.BindingReceipt
@@ -33545,24 +33893,28 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         string nonce,
         long payerDecisionId,
         long pendingGeneration,
+        long answerGeneration,
         long deadlineUtcMs,
-        bool runtimeUnlock,
+        RuntimeUnlockOfferAuthorityBoundary? authorityBoundary,
         out bool workerCreated,
         IdleSessionOfferBinding? idleOffer = null, PreferenceBoundOffer? selection = null)
     {
         lock (accelerationGate)
         {
             workerCreated = false;
+            if (answerGeneration != fileActivationHandoffResetGeneration) return null;
             if ((selection is not null || tunaAccelerationOptions.UsesRuntimeLanePreferences) &&
                 (selection is null || !ReferenceEquals(selection, finalAckPreferenceOffer) || selection.Revoked || !IsOfferListenerCurrentLocked(selection) ||
                  (selection.Lanes & ~ResolveConfiguredAccelerationLanes()) != 0)) return null;
             if (idleOffer is not null && !IsIdleSessionAcceptedAnswerCurrentLocked(idleOffer)) return null;
             if (pendingAccelerationAnswerAckReplyShadow is { } current &&
+                current.FinalAckAnswerGeneration == answerGeneration &&
                 string.Equals(current.SessionId, sessionId.Trim(), StringComparison.Ordinal) &&
                 string.Equals(current.Nonce, nonce.Trim(), StringComparison.Ordinal) &&
                 current.PayerDecisionId == payerDecisionId &&
                 current.PendingGeneration == pendingGeneration)
             {
+                if (current.FinalAckAuthorityBoundary != authorityBoundary) return null;
                 current = current with { ReplyTarget = replyTarget };
                 pendingAccelerationAnswerAckReplyShadow = current;
                 return current;
@@ -33575,19 +33927,26 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 nonce.Trim(),
                 payerDecisionId,
                 pendingGeneration,
-                runtimeUnlock
-                    ? RuntimeUnlockOfferAuthorityMode.InitialActivation
-                    : null,
+                authorityBoundary?.Mode,
                 deadlineUtcMs,
                 ++pendingAccelerationReplyWorkerGeneration,
                 "answer_ack",
                 new TaskCompletionSource<bool>(
-                    TaskCreationOptions.RunContinuationsAsynchronously)) { IdleOffer = idleOffer };
+                    TaskCreationOptions.RunContinuationsAsynchronously)) { IdleOffer = idleOffer, FinalAckAnswerGeneration = answerGeneration, FinalAckAuthorityBoundary = authorityBoundary };
             if (selection is not null) leaseBoundFinalAcks.Add(envelope, selection);
             pendingAccelerationAnswerAckReplyShadow = shadow;
             workerCreated = true;
             return shadow;
         }
+    }
+
+    private bool IsFinalAckRetryReceiptCurrentLocked(PendingAccelerationReplyShadow ack)
+    {
+        if (ack.AuthorityMode != RuntimeUnlockOfferAuthorityMode.InstalledRetry) return true;
+        return ack.FinalAckAuthorityBoundary is { InstallReceipt: { } receipt } boundary &&
+               receipt.Authority.SessionId == ack.SessionId && receipt.Authority.TransferId == boundary.TransferId &&
+               receipt.Authority.Direction == boundary.Direction && runtimeUnlockRecoveryRetryState is { } state &&
+               TryValidateRuntimeUnlockRetryDispatchInstallReceiptCurrentUnsafe(state, receipt, out _, allowDispatchObservedSettlement: true);
     }
 
     private bool TryGetCurrentPendingAccelerationAnswerAckReplyShadow(
@@ -33597,7 +33956,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         lock (accelerationGate)
         {
             current = pendingAccelerationAnswerAckReplyShadow!;
-            return current is not null &&
+            return current is not null && IsFinalAckRetryReceiptCurrentLocked(current) &&
                    (expected.IdleOffer is null || IsIdleSessionAcceptedAnswerCurrentLocked(expected.IdleOffer)) &&
                    current.WorkerGeneration == expected.WorkerGeneration &&
                    current.PendingGeneration == expected.PendingGeneration &&
@@ -34336,6 +34695,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         pendingAnswerDialOwner = null;
         pendingAnswerOwnsPause = false;
         pendingAnswerDeadlineUtcMs = 0;
+        pendingAnswerOfferSentUtcMs = 0;
         pendingAccelerationAnswerAckNonce = null;
         pendingAnswerTunaEndpoint = null;
         pendingAnswerSemantics = null;
@@ -34343,6 +34703,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         pendingAccelerationAnswerAckLanes = NknAccelerationLaneKind.None;
         pendingAccelerationAnswerAckPayerDecisionId = 0;
         pendingAccelerationAnswerAckAuthorityMode = null;
+        pendingResponderAckTransactionGeneration = null;
+        pendingResponderHandoffGeneration = -1;
         pendingAccelerationAnswerAckPairedRetryBindingReceipt = null;
         pendingAccelerationAnswerAckReplyTarget = null;
         pendingAccelerationAnswerReplyShadow = null;
@@ -34844,7 +35206,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
     }
 
     private bool ValidateRuntimeUnlockAnswerHandoffBarrier(
-        long barrierGeneration, RuntimeUnlockOfferAuthorityBoundary boundary, RetryPauseScope? counterOwner = null)
+        long barrierGeneration, RuntimeUnlockOfferAuthorityBoundary boundary, long? answerGeneration = null, RetryPauseScope? counterOwner = null)
     {
         if (barrierGeneration <= 0)
         {
@@ -34866,7 +35228,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
         lock (accelerationGate)
         {
-            if (runtimeUnlockRetiredAnswerBarrier is not { Phase: RuntimeUnlockRetiredAnswerBarrierPhase.AwaitingHandoffDisposition } barrier ||
+            if ((answerGeneration is long expected && expected != fileActivationHandoffResetGeneration) ||
+                runtimeUnlockRetiredAnswerBarrier is not { Phase: RuntimeUnlockRetiredAnswerBarrierPhase.AwaitingHandoffDisposition } barrier ||
                 barrier.BarrierGeneration != barrierGeneration || barrier.Boundary != boundary ||
                 !ReferenceEquals(barrier, captured) || !TryValidateRuntimeUnlockRetiredAnswerBarrierUnsafe(barrier, out _)) return false;
             if (counterOwner is { } owner && IsRetryPauseCurrentLocked(owner)) Interlocked.Exchange(ref accelerationNegotiationRetryAttempts, 0);
@@ -35633,11 +35996,14 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         AccelerationReplyTargetEvidence replyTarget,
         NknAccelerationLaneKind lanes,
         CancellationToken ct,
-        bool runtimeUnlock = false,
-        IdleSessionOfferBinding? idleOffer = null, PreferenceBoundOffer? selection = null)
+        long answerGeneration,
+        RuntimeUnlockOfferAuthorityBoundary? authorityBoundary = null,
+        IdleSessionOfferBinding? idleOffer = null, PreferenceBoundOffer? selection = null, TaskCompletionSource<bool>? handoffAck = null)
     {
+        var runtimeUnlock = authorityBoundary is not null;
         if (IdleSessionBeforeAnswerAckForTests is { } beforeAck) await beforeAck().ConfigureAwait(false);
-        if (idleOffer is not null && !IsIdleSessionAcceptedAnswerCurrent(idleOffer)) return false;
+        bool Reject() { handoffAck?.TrySetResult(false); return false; }
+        if (idleOffer is not null && !IsIdleSessionAcceptedAnswerCurrent(idleOffer)) return Reject();
         if (!ValidateAccelerationReplyTarget(
                 replyTarget,
                 answer.SessionId,
@@ -35646,11 +36012,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 "answer_ack_send") ||
             !TryGetCurrentEnvelopeCode(out var envelopeCode))
         {
-            return false;
+            return Reject();
         }
 
         var nowMs = FinalAckUtcMs();
-        if (nowMs >= answer.ExpiresAtUnixMs) return false;
+        if (nowMs >= answer.ExpiresAtUnixMs) return Reject();
         var ack = new TransportAccelerationAnswerAckPayload
         {
             SessionId = answer.SessionId,
@@ -35674,11 +36040,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             answer.Nonce,
             answer.PayerDecisionId,
             replyTarget.LineageGeneration,
+            answerGeneration,
             ack.ExpiresAtUnixMs,
-            runtimeUnlock,
+            authorityBoundary,
             out var replayWorkerCreated,
             idleOffer, selection);
-        if (replyShadow is null) return false;
+        if (replyShadow is null) return Reject();
         envelope = replyShadow.Envelope;
         replyTarget = replyShadow.ReplyTarget;
         var queued = await SendAccelerationControlEnvelopeWithBulkBypassAsync(
@@ -35686,22 +36053,22 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 envelope,
                 "answer_ack",
                 ct,
-                requireObservedSend: tunaAccelerationOptions.UsesRuntimeLanePreferences,
-                allowObservedQueueSend: tunaAccelerationOptions.UsesRuntimeLanePreferences && !runtimeUnlock,
+                requireObservedSend: true,
+                allowObservedQueueSend: !runtimeUnlock || !tunaAccelerationOptions.UsesRuntimeLanePreferences,
                 expectedIdleAnswer: idleOffer)
             .ConfigureAwait(false);
-        if (selection is not null)
+        lock (accelerationGate)
         {
-            lock (accelerationGate)
+            if (answerGeneration != fileActivationHandoffResetGeneration ||
+                (selection is not null && !ReferenceEquals(finalAckPreferenceOffer, selection)) ||
+                !ReferenceEquals(pendingAccelerationAnswerAckReplyShadow?.Envelope, envelope) ||
+                !IsFinalAckRetryReceiptCurrentLocked(replyShadow)) return Reject();
+            if (FinalAckUtcMs() >= replyShadow.DeadlineUtcMs || (!runtimeUnlock && !queued.Succeeded))
             {
-                if (!ReferenceEquals(finalAckPreferenceOffer, selection) ||
-                    !ReferenceEquals(pendingAccelerationAnswerAckReplyShadow?.Envelope, envelope)) return false;
-                if (FinalAckUtcMs() >= replyShadow.DeadlineUtcMs || (!runtimeUnlock && !queued.Succeeded))
-                {
-                    // No later queued copy may deliver a handshake we have abandoned.
-                    selection.Revoked = true;
-                    return false;
-                }
+                // Invalidate this answer's queued Core work before publishing the rejection.
+                Reject();
+                if (selection is not null) selection.Revoked = true;
+                return false;
             }
         }
         LocalOperationalLog.Info(
@@ -35758,7 +36125,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 lineageGeneration: 0,
                 purpose: "answer_ack"),
             lanes,
-            ct);
+            ct, Interlocked.Read(ref fileActivationHandoffResetGeneration));
 
     private Task SendAccelerationAnswerAsync(
         TransportAccelerationOfferPayload offer,
@@ -35839,8 +36206,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                                 currentShadow.Envelope,
                                 "answer_ack_replay",
                                 CancellationToken.None,
-                                requireObservedSend: tunaAccelerationOptions.UsesRuntimeLanePreferences,
-                                allowObservedQueueSend: tunaAccelerationOptions.UsesRuntimeLanePreferences && currentShadow.AuthorityMode is null,
+                                requireObservedSend: true,
+                                allowObservedQueueSend: currentShadow.AuthorityMode is null || !tunaAccelerationOptions.UsesRuntimeLanePreferences,
                                 expectedIdleAnswer: currentShadow.IdleOffer)
                             .ConfigureAwait(false);
                         LocalOperationalLog.Info(
@@ -37447,15 +37814,14 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             return false;
         }
 
-        var fallbackYieldAdmissionTransferId =
-            ResolveSingleActiveFileTransferDataSessionTransferId(normalizedSessionId, transferId: null);
         var hasFallbackYieldAdmission =
-            !string.IsNullOrWhiteSpace(fallbackYieldAdmissionTransferId) &&
+            HasActiveFileTransferDataSessionForTransfer(normalizedSessionId, authorityBoundary.TransferId) &&
             TryGetEffectiveFallbackPairedTailYieldInstallReceipt(
                 normalizedSessionId,
-                fallbackYieldAdmissionTransferId,
-                direction: null,
-                out _);
+                authorityBoundary.TransferId,
+                authorityBoundary.Direction,
+                out var receipt) &&
+            receipt == authorityBoundary.InstallReceipt;
         var currentOfferMatches = HasCurrentRuntimeUnlockOfferProofState(
             normalizedSessionId,
             offerGeneration);
@@ -38323,7 +38689,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             }
         }
 
-        if (expectedIdleOffer is not null && !IsIdleSessionUnlockCurrent(expectedIdleOffer.Request)) return;
+        if (expectedIdleOffer is not null && !IsIdleSessionAnswerSelectionCurrent(expectedIdleOffer, matchedRetiredOffer)) return;
 
         bool OfferStillCurrentLocked()
         {
@@ -38467,8 +38833,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
         // Core selection is checked outside the transport gate; the original
         // offer and stop lifetime are checked again atomically at mutation.
-        if (expectedIdleOffer is not null && !IsIdleSessionUnlockCurrent(expectedIdleOffer.Request)) return;
         IdleSessionBeforeAnswerCommitForTests?.Invoke();
+        if (expectedIdleOffer is not null && !IsIdleSessionAnswerSelectionCurrent(expectedIdleOffer, matchedRetiredOffer, validation.IsValid)) return;
         lock (accelerationGate) { if (!OfferStillCurrentLocked()) return; }
 
         if (!answer.Accepted || !validation.IsValid)
@@ -38496,7 +38862,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 "NKN.Tuna",
                 $"event=tuna_acceleration_answer_rejected; reason={SanitizeLogToken(effectiveRejectReason)}; offer_trigger={SanitizeLogToken(expectedTrigger)}; payer_decision_id={expectedPayerDecisionId}");
             NotifyTransportAccelerationStateChanged($"answer_rejected_{effectiveRejectReason}");
-            if (rejectedPause is { } owned && ResumeFileTransferDataSessionsAfterTunaActivationFailure(
+            // After duplex completion settle only this offer's pause and payer lease.
+            var completedDuplex = expectedIdleOffer?.Request.Trigger == DuplexSessionUnlockTrigger &&
+                expectedIdleOffer.Request.Selection.IdleWrite?.CanWrite != true;
+            if (completedDuplex)
+                answerScope = ReleaseOfferPause(rejectedPause, answerScope, "tuna_activation_failed_regular_v4_resumed", "transport_acceleration_answer_rejected");
+            else if (rejectedPause is { } owned && ResumeFileTransferDataSessionsAfterTunaActivationFailure(
                 effectiveRejectReason, answer.SessionId, "transport_acceleration_answer_rejected", expectedAckRecovery: owned,
                 expectedOfferGeneration: answerScope.OfferGeneration))
                 answerScope = answerScope with { Ack = owned.Ack, Pause = owned.Pause + 1 };
@@ -38540,6 +38911,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 return;
             }
 
+            if (completedDuplex) return;
             var retryPeerStopAfterUnlock =
                 isRuntimeUnlockOffer &&
                 ShouldRetryPeerUserStoppedAfterRuntimeUnlock(effectiveRejectReason);
@@ -38737,9 +39109,13 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         }
 
         object? supersededAnswerDial;
+        long ordinaryAnswerGeneration;
         var deferUntilAck = tunaAccelerationOptions.UsesRuntimeLanePreferences;
+        var handoffAck = !deferUntilAck && !isRuntimeUnlockOffer && (validation.AcceptedLanes & NknAccelerationLaneKind.File) != 0
+            ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
         var ackSelection = deferUntilAck || expectedPreferenceOffer?.ListenerLease is not null || expectedIdleOffer is not null
             ? expectedPreferenceOffer : null;
+        var fixedListenerCurrent = true;
         RetryPauseScope counterOwner;
         lock (accelerationGate)
         {
@@ -38770,28 +39146,62 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
             supersededAnswerDial = ClearPendingAccelerationAnswerAckForOutboundAnswerLocked(
                 expectedOfferAuthorityBoundary);
+            finalAckPreferenceOffer?.FileReadinessPublication?.TrySetResult(null);
             finalAckPreferenceOffer = ackSelection;
+            if (deferUntilAck && !isRuntimeUnlockOffer && ackSelection?.ListenerLease is not null &&
+                (validation.AcceptedLanes & NknAccelerationLaneKind.File) != 0)
+                ackSelection.FileReadinessPublication = new(TaskCreationOptions.RunContinuationsAsynchronously);
             if (ackSelection is not null) ackSelection.AwaitingFixedAckWrite = !deferUntilAck && ackSelection.ListenerLease is not null;
             accelerationSessionId = answer.SessionId.Trim();
             accelerationNegotiatedLanes = deferUntilAck ? NknAccelerationLaneKind.None : validation.AcceptedLanes;
+            ordinaryAnswerGeneration = Interlocked.Increment(ref fileActivationHandoffResetGeneration);
+            negotiatedFileLaneIsSessionOnly = !isRuntimeUnlockOffer &&
+                (expectedIdleOffer?.Request.Trigger == DuplexSessionUnlockTrigger || HasDuplexFileOffers(accelerationSessionId));
+            acknowledgedDuplexReconnect = false;
+            confirmedRuntimeUnlockAck = null;
+            if (isRuntimeUnlockOffer) Interlocked.Exchange(ref runtimeUnlockAckHoldGeneration, ordinaryAnswerGeneration);
+            ordinaryFileFinalAck = handoffAck is null ? null : new(ordinaryAnswerGeneration, handoffAck.Task);
+            if (!isRuntimeUnlockOffer && ackSelection is not null)
+                ackSelection.OrdinaryFileHandoffGeneration = ordinaryAnswerGeneration;
             counterOwner = CaptureRetryPauseScopeLocked(accelerationSessionId, false);
             if (!isRuntimeUnlockOffer && !deferUntilAck) Interlocked.Exchange(ref accelerationNegotiationRetryAttempts, 0);
             accelerationPreparationAdmission = null;
             acceptedIdleSessionAnswer = expectedIdleOffer;
+            if (!isRuntimeUnlockOffer && !deferUntilAck)
+            {
+                if (ackSelection?.ListenerLease is { } originalLease)
+                {
+                    fixedListenerCurrent = (accelerationLane as INknTunaAccelerationSession)?.TryPublishForListenerLease(
+                        originalLease, () => RecordOrdinaryAnswerReadiness()) == true;
+                    if (!fixedListenerCurrent) accelerationNegotiatedLanes = NknAccelerationLaneKind.None;
+                }
+                else
+                    RecordOrdinaryAnswerReadiness(); // Legacy fixed-lane provider without physical leases.
+            }
         }
         StopOfferDial(supersededAnswerDial, "outbound_answer_replaced_peer_dial");
+
+        InitialTunaReadinessSnapshot? RecordOrdinaryAnswerReadiness() => RecordInitialTunaReadinessAnswerReceived(
+            answer.SessionId, expectedOfferGeneration, answer.PayerDecisionId,
+            "transport_acceleration_answer_received", answerAckReceived: false);
 
         async Task<bool> SubmitFinalAckAsync(bool runtimeUnlock)
         {
             var published = false;
             try
             {
-                if (!await SendAccelerationAnswerAckAsync(answer, answerReplyTarget, validation.AcceptedLanes, CancellationToken.None,
-                        runtimeUnlock: runtimeUnlock, idleOffer: expectedIdleOffer, selection: ackSelection).ConfigureAwait(false))
+                if (!fixedListenerCurrent || !await SendAccelerationAnswerAckAsync(answer, answerReplyTarget, validation.AcceptedLanes, CancellationToken.None,
+                        ordinaryAnswerGeneration, authorityBoundary: expectedOfferAuthorityBoundary, idleOffer: expectedIdleOffer, selection: ackSelection, handoffAck: handoffAck).ConfigureAwait(false))
                     return false;
-                if (ackSelection is null) return expectedIdleOffer is null || IsIdleSessionAcceptedAnswerCurrent(expectedIdleOffer);
                 lock (accelerationGate)
                 {
+                    if (ordinaryAnswerGeneration != fileActivationHandoffResetGeneration) return false;
+                    if (ackSelection is null)
+                    {
+                        if (expectedIdleOffer is not null && !IsIdleSessionAcceptedAnswerCurrentLocked(expectedIdleOffer)) return false;
+                        PublishSessionOnlyDecision();
+                        return published = true;
+                    }
                     if (!ReferenceEquals(finalAckPreferenceOffer, ackSelection) || ackSelection.Revoked ||
                         pendingAccelerationAnswerAckReplyShadow is not { } ack ||
                         (ack.IdleOffer is not null && !IsIdleSessionAcceptedAnswerCurrentLocked(ack.IdleOffer)) ||
@@ -38800,9 +39210,22 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                         accelerationSessionId != answer.SessionId.Trim()) return false;
                     void Publish()
                     {
-                        if (deferUntilAck) accelerationNegotiatedLanes = validation.AcceptedLanes;
+                        PublishSessionOnlyDecision();
+                        if (deferUntilAck)
+                        {
+                            accelerationNegotiatedLanes = validation.AcceptedLanes;
+                            if (!runtimeUnlock && ackSelection.FileReadinessPublication is { } publication)
+                                publication.TrySetResult(RecordOrdinaryAnswerReadiness());
+                        }
                         if (deferUntilAck && !runtimeUnlock && IsRetryPauseCurrentLocked(counterOwner)) Interlocked.Exchange(ref accelerationNegotiationRetryAttempts, 0);
                         published = true;
+                    }
+                    void PublishSessionOnlyDecision()
+                    {
+                        if (runtimeUnlock) return;
+                        // The reverse file can be admitted while the final ACK waits at the writer.
+                        negotiatedFileLaneIsSessionOnly |= HasDuplexFileOffers(answer.SessionId);
+                        acknowledgedDuplexReconnect = expectedIdleOffer?.Request.Trigger == DuplexSessionUnlockTrigger;
                     }
                     if (ackSelection.ListenerLease is { } lease)
                         return (accelerationLane as INknTunaAccelerationSession)?.TryPublishForListenerLease(lease, Publish) == true;
@@ -38816,16 +39239,21 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             }
             finally
             {
-                if (!published && ackSelection is not null)
+                if (!published && handoffAck is not null) BeforeOrdinaryFinalAckCleanupForTests?.Invoke();
+                handoffAck?.TrySetResult(published);
+                if (published && !runtimeUnlock && !deferUntilAck && expectedPreferenceOffer?.OwnedPause is { } held &&
+                    CurrentOrdinaryFileLaneIsSessionOnly(answer.SessionId, ordinaryAnswerGeneration) == true)
+                    TryResumeMatchingActivationPause("duplex_session_ready", answer.SessionId, "final_ack", held, expectedOfferGeneration);
+                if (!published)
                 {
-                    (long Ack, long Pause)? abandoned;
+                    (long Ack, long Pause)? abandoned = null;
                     lock (accelerationGate)
                     {
-                        if (!ReferenceEquals(finalAckPreferenceOffer, ackSelection)) abandoned = null;
-                        else
+                        if ((runtimeUnlock ? ackSelection is not null : RetireOrdinaryFileHandoff(ordinaryAnswerGeneration)) &&
+                            ReferenceEquals(finalAckPreferenceOffer, ackSelection))
                         {
                             if (!deferUntilAck) accelerationNegotiatedLanes = NknAccelerationLaneKind.None;
-                            abandoned = RevokeFinalAckAndTakeOwnedPauseLocked();
+                            if (ackSelection is not null) abandoned = RevokeFinalAckAndTakeOwnedPauseLocked();
                         }
                     }
                     if (abandoned.HasValue)
@@ -38868,9 +39296,20 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                             "answer_ack_submission_rejected");
                         return;
                     }
+                    long? releasedHandoff = null;
+                    lock (accelerationGate)
+                    {
+                        if (ordinaryAnswerGeneration == fileActivationHandoffResetGeneration && ordinaryAnswerGeneration == runtimeUnlockAckHoldGeneration)
+                        {
+                            var boundary = expectedOfferAuthorityBoundary!;
+                            confirmedRuntimeUnlockAck = (ordinaryAnswerGeneration, boundary.SessionId, boundary.TransactionGeneration, boundary.OfferGeneration);
+                            releasedHandoff = TryReleaseOrdinaryHandoffsAfterRuntimeUnlockLocked();
+                        }
+                    }
+                    if (releasedHandoff is long released) DeliverWaitingOrdinaryHandoffs(answer.SessionId, released);
                     await Task.Delay(RuntimeUnlockAnswerAckProbeSettleDelay, CancellationToken.None).ConfigureAwait(false);
                     if (!ValidateRuntimeUnlockAnswerHandoffBarrier(
-                            retainedAnswerHandoffBarrierGeneration, expectedOfferAuthorityBoundary!, counterOwner))
+                            retainedAnswerHandoffBarrierGeneration, expectedOfferAuthorityBoundary!, ordinaryAnswerGeneration, counterOwner))
                     {
                         CompleteRuntimeUnlockRetiredAnswerHandoffBarrier(
                             retainedAnswerHandoffBarrierGeneration,
@@ -38888,7 +39327,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                             validation.AcceptedLanes,
                             "runtime_unlock_answer_ack_probe_ready",
                             expectedOfferAuthorityBoundary,
-                            retainedAnswerHandoffBarrierGeneration);
+                            retainedAnswerHandoffBarrierGeneration, ordinaryAnswerGeneration);
                     if (expectedOfferAuthorityBoundary?.Mode ==
                             RuntimeUnlockOfferAuthorityMode.InstalledRetry &&
                         handoffDisposition is
@@ -38921,28 +39360,26 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             return;
         }
 
-        RecordInitialTunaReadinessAnswerReceived(
-            answer.SessionId,
-            expectedOfferGeneration,
-            answer.PayerDecisionId,
-            "transport_acceleration_answer_received",
-            answerAckReceived: false);
         var idleAnswerAckTask = Task.Run(async () =>
         {
             var submitted = await SubmitFinalAckAsync(runtimeUnlock: false).ConfigureAwait(false);
             if (submitted && deferUntilAck) CompleteOrdinaryNegotiation();
+            else if (submitted && expectedIdleOffer?.Request.Trigger == DuplexSessionUnlockTrigger && IsTransportAccelerationPublishedActive())
+                NotifyTransportAccelerationStateChanged(GetActiveAccelerationStatusReason());
             return submitted;
         }, CancellationToken.None);
         if (expectedIdleOffer is not null || IdleSessionBeforeAnswerAckForTests is not null)
             IdleSessionAnswerAckForTests = idleAnswerAckTask;
-        if (!deferUntilAck) CompleteOrdinaryNegotiation();
+        if (!deferUntilAck && fixedListenerCurrent) CompleteOrdinaryNegotiation();
 
         void CompleteOrdinaryNegotiation()
         {
             LocalOperationalLog.Info("NKN.Tuna",
                 $"event=tuna_acceleration_negotiated; session_id={answer.SessionId}; lanes={FormatAccelerationLanesForLog(validation.AcceptedLanes)}; payer_decision_id={answer.PayerDecisionId}");
-            CompleteRuntimeUnlockRecoveryContractIfActive(answer.SessionId, "transport_acceleration_answer", completionInstallReceipt: null);
-            RequestFileTransferTunaActivationHandoff(answer.SessionId, validation.AcceptedLanes, "tuna_activation_negotiated");
+            CompleteOrdinaryFileNegotiation(answer.SessionId, validation.AcceptedLanes, ordinaryAnswerGeneration,
+                "transport_acceleration_answer", "tuna_activation_negotiated",
+                deferUntilAck || handoffAck is not null ? expectedPreferenceOffer?.OwnedPause : null,
+                expectedOfferGeneration, handoffAck?.Task);
             NotifyTransportAccelerationStateChanged(GetActiveAccelerationStatusReason());
         }
     }
@@ -39537,6 +39974,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         var pendingLanes = NknAccelerationLaneKind.None;
         var pendingPayerDecisionId = 0L;
         var pendingAnswerAckGeneration = 0L;
+        long? ordinaryAckGeneration = null;
+        long? releasedHandoff = null;
         string? pendingTrigger = null;
         RuntimeUnlockOfferAuthorityMode? pendingAuthorityMode = null;
         RuntimeUnlockResponderAnswerProbeConvergenceHold? responderConvergence = null;
@@ -39656,6 +40095,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     }
                     else
                     {
+                        if (pendingResponderHandoffGeneration != fileActivationHandoffResetGeneration) return;
                         var needsProof = pendingAuthorityMode.HasValue &&
                             (IsRuntimeUnlockResponderWaitingForPeerProbe(
                                  runtimeUnlockTransactionState) ||
@@ -39689,9 +40129,24 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                                 runtimeUnlockResponderAnswerProbeConvergence = responderConvergence =
                                     responderConvergence with { DialCleanupOwner = owner };
                             accelerationSessionId = ack.SessionId.Trim();
+                            negotiatedFileLaneIsSessionOnly = pendingAuthorityMode is null &&
+                                (pendingTrigger == DuplexSessionUnlockTrigger || HasDuplexFileOffers(accelerationSessionId));
+                            acknowledgedDuplexReconnect = pendingAuthorityMode is null && pendingTrigger == DuplexSessionUnlockTrigger;
                             accelerationNegotiatedLanes = acceptedLanes;
+                            ordinaryAckGeneration = pendingResponderHandoffGeneration;
+                            if (pendingAuthorityMode.HasValue && (acceptedLanes & NknAccelerationLaneKind.File) != 0)
+                            {
+                                if (pendingResponderAckTransactionGeneration is long tx)
+                                    confirmedRuntimeUnlockAck = (ordinaryAckGeneration.Value, accelerationSessionId, tx, pendingAnswerAckGeneration);
+                                else if (responderConvergence is { } bound)
+                                    confirmedRuntimeUnlockAck = (ordinaryAckGeneration.Value, bound.SessionId, bound.TransactionGeneration, bound.OfferGeneration);
+                                releasedHandoff = TryReleaseOrdinaryHandoffsAfterRuntimeUnlockLocked();
+                            }
                             Interlocked.Exchange(ref accelerationNegotiationRetryAttempts, 0);
                             accelerationPreparationAdmission = null;
+                            if (pendingAuthorityMode is null)
+                                RecordInitialTunaReadinessAnswerReceived(ack.SessionId, pendingAnswerAckGeneration,
+                                    ack.PayerDecisionId, "transport_acceleration_answer_ack_received", answerAckReceived: true);
                             return true;
                         }
                         var committed = owner is not null && accelerationLane is INknTunaAccelerationSession dial &&
@@ -39720,15 +40175,16 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                             responderConvergenceReason =
                                 completionReason;
                         }
-                        ClearPendingAccelerationAnswerAckLocked();
+                        ClearPendingAccelerationAnswerAckLocked(handOffOwnedPause: committed && pendingAuthorityMode is null);
                         if (!committed) rejectedDial = owner;
                     }
-                    if (activationFailureReason is not null && ownedPause is long owned)
+                    if ((activationFailureReason is not null || pendingAuthorityMode is null) && ownedPause is long owned)
                         expectedRecovery = (pendingAccelerationAnswerAckGeneration, owned);
                 }
             }
         }
 
+        if (releasedHandoff is long released) DeliverWaitingOrdinaryHandoffs(ack.SessionId, released);
         if (activationFailureReason is not null)
         {
             StopOfferDial(rejectedDial, activationFailureReason);
@@ -39776,26 +40232,42 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                 ack.SessionId,
                 validation.AcceptedLanes & pendingLanes,
                 "runtime_unlock_answer_ack_probe_ready",
-                responderPeerProbeEvidence: null);
+                responderPeerProbeEvidence: null, ordinaryGeneration: ordinaryAckGeneration);
             NotifyTransportAccelerationStateChanged("runtime_unlock_pending_probe_commit");
             return;
         }
 
-        RecordInitialTunaReadinessAnswerReceived(
-            ack.SessionId,
-            pendingAnswerAckGeneration,
-            ack.PayerDecisionId,
-            "transport_acceleration_answer_ack_received",
-            answerAckReceived: true);
         LocalOperationalLog.Info(
             "NKN.Tuna",
             $"event=tuna_acceleration_negotiated; session_id={ack.SessionId}; lanes={string.Join(",", ack.SupportedLanes)}; payer_decision_id={ack.PayerDecisionId}; handshake=answer_ack");
-        CompleteRuntimeUnlockRecoveryContractIfActive(
-            ack.SessionId,
-            "transport_acceleration_answer_ack",
-            completionInstallReceipt: null);
-        RequestFileTransferTunaActivationHandoff(ack.SessionId, validation.AcceptedLanes & pendingLanes, "tuna_activation_answer_ack");
+        if (ordinaryAckGeneration is long generation)
+            CompleteOrdinaryFileNegotiation(ack.SessionId, validation.AcceptedLanes & pendingLanes, generation,
+                "transport_acceleration_answer_ack", "tuna_activation_answer_ack", expectedRecovery, expectedRecoveryOfferGeneration);
         NotifyTransportAccelerationStateChanged(GetActiveAccelerationStatusReason());
+    }
+
+    private bool? CurrentOrdinaryFileLaneIsSessionOnly(string session, long generation)
+    {
+        lock (accelerationGate)
+        {
+            if (fileActivationHandoffResetGeneration != generation || accelerationSessionId != session) return null;
+            return negotiatedFileLaneIsSessionOnly |= HasDuplexFileOffers(session);
+        }
+    }
+
+    private void CompleteOrdinaryFileNegotiation(string session, NknAccelerationLaneKind lanes, long generation,
+        string source, string reason, (long Ack, long Pause)? pause, long offerGeneration, Task<bool>? finalAck = null)
+    {
+        if (CurrentOrdinaryFileLaneIsSessionOnly(session, generation) == false)
+        {
+            CompleteRuntimeUnlockRecoveryContractIfActive(session, source, completionInstallReceipt: null);
+            RequestFileTransferTunaActivationHandoff(session, lanes, reason, ordinaryGeneration: generation);
+        }
+        // A reverse offer can arrive while subscribers are being dispatched. Only
+        // the exact, acknowledged handshake may release the pause it installed.
+        if (CurrentOrdinaryFileLaneIsSessionOnly(session, generation) == true && pause is { } held &&
+            (finalAck is null || (finalAck.IsCompletedSuccessfully && finalAck.Result)))
+            TryResumeMatchingActivationPause("duplex_session_ready", session, source, held, offerGeneration);
     }
 
     private void HandleTransportAccelerationDown(string source, Envelope env)
@@ -40317,7 +40789,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                         ? IsRuntimeUnlockActivationReason(normalizedReason)
                             ? normalizedReason
                             : "runtime_unlock"
-                        : idleUnlock is not null ? "session_ready_after_user_unlock" : $"retry_{normalizedReason}";
+                        : idleUnlock?.Trigger ?? $"retry_{normalizedReason}";
                     ScheduleAccelerationNegotiationIfEligible(
                         negotiationReason,
                         expectedInstallReceipt,
@@ -41856,7 +42328,9 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
             if (IsFileTransferUsingRegularNknFallbackForCurrentSession(currentSessionId))
             {
-                return false;
+                // A completed session-only handshake is ready even while the file
+                // stays on V6. Do not publish the File lane as a payload route.
+                return acknowledgedDuplexReconnect && negotiatedFileLaneIsSessionOnly && IsAccelerationNegotiatedAndHealthyUnsafe(currentSessionId);
             }
 
             return IsAccelerationNegotiatedAndHealthyUnsafe(currentSessionId) &&
@@ -42205,6 +42679,15 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     RuntimeUnlockPostFallbackSchedulingBoundaryKind
                         .AwaitingRetryAuthority)
                 {
+                    // This boundary forbids reactivating the fallback file. A duplex
+                    // selection reconnects only the session, never either file.
+                    if (routeTransitionAuthority is null && !ct.IsCancellationRequested &&
+                        !IsAccelerationNegotiatedAndHealthy() && IsSessionAccelerationEligible(out _) &&
+                        SelectSessionPreparationRequest() is { Purpose: FileTransferAccelerationRequestPurpose.DuplexSessionReestablishment } duplex)
+                    {
+                        RequestIdleSessionReestablishment(duplex, ct, idleUnlockStopGeneration, idleUnlockRequestedAtUnixMs);
+                        return Task.CompletedTask;
+                    }
                     RequestFallbackListenerPreparation(ct);
                     RecheckPendingRuntimeUnlockRetryNegotiationIntentAfterUnlock(
                         postFallbackSchedulingBoundary,
@@ -42270,9 +42753,10 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             var selection = SelectSessionPreparationRequest();
             if (selection.Purpose != FileTransferAccelerationRequestPurpose.TransferActivation)
             {
-                if (selection.Purpose == FileTransferAccelerationRequestPurpose.IdleSessionReestablishment)
+                if (selection.Purpose is FileTransferAccelerationRequestPurpose.IdleSessionReestablishment or
+                    FileTransferAccelerationRequestPurpose.DuplexSessionReestablishment)
                 {
-                    RequestIdleSessionReestablishment(ct, idleUnlockStopGeneration, idleUnlockRequestedAtUnixMs);
+                    RequestIdleSessionReestablishment(selection, ct, idleUnlockStopGeneration, idleUnlockRequestedAtUnixMs);
                 }
                 else if (selection.Purpose == FileTransferAccelerationRequestPurpose.SessionPreparation)
                 {
@@ -42664,6 +43148,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         RetireFallbackListenerPreparation();
         string? fallbackSessionId;
         NknAccelerationLaneKind fallbackLanes;
+        long stoppedPauseGeneration;
         bool preserveRuntimeUnlockPendingAnswer;
         bool retryUnobservedRuntimeUnlockOfferAfterReset;
         bool retryInterruptedRuntimeUnlockOfferAfterReset;
@@ -42706,6 +43191,14 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             runtimeUnlockResponderProbeAckScopeReceipt = null;
             fallbackSessionId = accelerationSessionId;
             fallbackLanes = accelerationNegotiatedLanes;
+            stoppedPauseGeneration = fileTransferTunaActivationPauseGeneration;
+            // Serialize retirement with new-channel pause writes, including the interval
+            // before fallback distinguishes an owned barrier from an admission-only pause.
+            lock (activationPausePublicationGate)
+            {
+                fileActivationResetGeneration++;
+                Interlocked.Increment(ref fileActivationHandoffResetGeneration);
+            }
             preserveRuntimeUnlockPendingAnswer =
                 ShouldPreserveRuntimeUnlockPendingAnswerAcrossResetLocked(normalizedReason);
             retryUnobservedRuntimeUnlockOfferAfterReset =
@@ -42741,8 +43234,10 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             accelerationSessionId = null;
             accelerationNegotiatedLanes = NknAccelerationLaneKind.None;
             accelerationPreparationAdmission = null;
+            acknowledgedDuplexReconnect = false;
             resetDial = ClearPendingAccelerationAnswerAckLocked();
             acceptedIdleSessionAnswer = null;
+            finalAckPreferenceOffer?.FileReadinessPublication?.TrySetResult(null);
             finalAckPreferenceOffer = null;
             InvalidateInboundRuntimeUnlockDialLifecycleLocked(
                 $"reset_{normalizedReason}");
@@ -42783,6 +43278,20 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
              (!suppressFallbackProof && ShouldStartTunaFallbackProofForResetReason(normalizedReason)));
         if (shouldStartFallbackProof)
         {
+            if ((effectiveFallbackLanes & NknAccelerationLaneKind.File) != 0 && fallbackSessionId is not null)
+            {
+                lock (accelerationGate)
+                {
+                    // Retire only the stopped negotiation's unowned admission pause. Existing channels
+                    // still wait for their coordinator's fallback disposition; do not broadcast resume.
+                    if (accelerationSessionId is null &&
+                        fileTransferTunaActivationPauseSessionId == fallbackSessionId &&
+                        fileTransferTunaActivationPauseGeneration == stoppedPauseGeneration &&
+                        GetFileTransferRouteTransitionPauseAuthorityUnsafe()?.SessionId != fallbackSessionId &&
+                        !IsInitialReceiverBarrierPauseBoundUnsafe(fallbackSessionId))
+                        AdvanceActivationPauseLocked(null);
+                }
+            }
             if (!bootstrapLocalStopAlreadyPublished)
             {
                 StartTunaFallbackProofIfNeeded(normalizedReason, fallbackSessionId, effectiveFallbackLanes);
@@ -42909,23 +43418,22 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
     private void NotifyTransportAccelerationStateChanged(string reason)
     {
-        var active = IsTransportAccelerationPublishedActive();
-        var activeValue = active ? 1 : 0;
-        var previousActiveValue = Interlocked.Exchange(ref transportAccelerationActivePublished, activeValue);
-        var suppressed = TryGetUncommittedRuntimeUnlockFileAccelerationStatusSuppression(out var pendingTransaction);
-        var pending = !active && suppressed;
-        var normalizedReason = active
-            ? GetActiveAccelerationStatusReason()
-            : pending
-                ? "runtime_unlock_pending_route_commit"
-                : IsFileTransferUsingRegularNknFallbackForCurrentSession(currentSessionSecurityState.SessionId?.Value)
-                    ? "post_tuna_fallback_route_active"
-                    : string.IsNullOrWhiteSpace(reason) ? "unknown" : SanitizeLogToken(reason);
-        var reasonChanged = false;
-        TransportAccelerationPendingFileTransfer? pendingFileTransfer = null;
-
+        TransportAccelerationStateChangedEventArgs status;
+        string? sessionId;
+        NknAccelerationLaneKind lanes;
+        long payerDecisionId;
         lock (accelerationGate)
         {
+            var active = IsTransportAccelerationPublishedActive();
+            var pending = TryGetUncommittedRuntimeUnlockFileAccelerationStatusSuppression(out var pendingTransaction) && !active;
+            var normalizedReason = active
+                ? GetActiveAccelerationStatusReason()
+                : pending
+                    ? "runtime_unlock_pending_route_commit"
+                    : IsFileTransferUsingRegularNknFallbackForCurrentSession(currentSessionSecurityState.SessionId?.Value)
+                        ? "post_tuna_fallback_route_active"
+                        : string.IsNullOrWhiteSpace(reason) ? "unknown" : SanitizeLogToken(reason);
+            TransportAccelerationPendingFileTransfer? pendingFileTransfer = null;
             // Correlate presentation to the existing exact attempt binding. Do not
             // derive session/Screen activity from readiness or a file route cache.
             var transaction = runtimeUnlockTransactionState;
@@ -42943,25 +43451,10 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                     transaction.TransactionGeneration, transaction.OfferGeneration);
             }
 
-            if (!string.Equals(transportAccelerationStatusReason, normalizedReason, StringComparison.Ordinal) ||
-                pendingAccelerationFileTransfer != pendingFileTransfer)
-            {
-                transportAccelerationStatusReason = normalizedReason;
-                pendingAccelerationFileTransfer = pendingFileTransfer;
-                reasonChanged = true;
-            }
-        }
-
-        if (previousActiveValue == activeValue && !reasonChanged)
-        {
-            return;
-        }
-
-        string? sessionId;
-        NknAccelerationLaneKind lanes;
-        long payerDecisionId;
-        lock (accelerationGate)
-        {
+            if (publishedAccelerationStatus.IsActive == active && transportAccelerationStatusReason == normalizedReason &&
+                publishedAccelerationStatus.PendingFileTransfer == pendingFileTransfer) return;
+            transportAccelerationStatusReason = normalizedReason;
+            publishedAccelerationStatus = status = new(active, normalizedReason, pendingFileTransfer);
             sessionId = accelerationSessionId ?? currentSessionSecurityState.SessionId?.Value;
             lanes = accelerationNegotiatedLanes;
             payerDecisionId = accelerationPayerDecisionId;
@@ -42969,10 +43462,8 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
 
         LocalOperationalLog.Info(
             "NKN.Tuna",
-            $"event=tuna_acceleration_timeline; status={normalizedReason}; active={activeValue}; session_id={sessionId ?? "(none)"}; lanes={FormatAccelerationLanesForLog(lanes)}; payer_decision_id={payerDecisionId}");
-        TransportAccelerationStateChanged?.Invoke(
-            this,
-            new TransportAccelerationStateChangedEventArgs(active, normalizedReason, pendingFileTransfer));
+            $"event=tuna_acceleration_timeline; status={status.Reason}; active={(status.IsActive ? 1 : 0)}; session_id={sessionId ?? "(none)"}; lanes={FormatAccelerationLanesForLog(lanes)}; payer_decision_id={payerDecisionId}");
+        TransportAccelerationStateChanged?.Invoke(this, status);
     }
 
     private bool TryGetUncommittedRuntimeUnlockFileAccelerationStatusSuppression(
@@ -43011,6 +43502,11 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         var fallbackSessionId = string.IsNullOrWhiteSpace(expectedSessionId)
             ? currentSessionId
             : expectedSessionId.Trim();
+        return HasRegularNknFileFallback(fallbackSessionId, forNewOffer: false);
+    }
+
+    private bool HasRegularNknFileFallback(string? fallbackSessionId, bool forNewOffer)
+    {
         if (string.IsNullOrWhiteSpace(fallbackSessionId))
         {
             return false;
@@ -43022,8 +43518,30 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
                    string.Equals(state.SessionId, fallbackSessionId, StringComparison.Ordinal) &&
                    (state.Lanes & NknAccelerationLaneKind.File) == NknAccelerationLaneKind.File &&
                    !state.IsFileProjectionRetired &&
-                   state.FileState != TunaFallbackLaneState.None;
+                   state.FileState != TunaFallbackLaneState.None &&
+                   // Keep recovery evidence for the original transfers and screen lane. An
+                   // unpublished, zero-epoch hint need not bind a new offer after abandonment.
+                   !(forNewOffer && state.FileState == TunaFallbackLaneState.Pending &&
+                     state.FileProjectionPublication is null && state.FileV6TransportEpoch == 0 &&
+                     state.PendingFileOffers is { Length: > 0 } owners && IsFileFallbackAbandoned(owners));
         }
+    }
+
+    private static bool IsFileFallbackAbandoned(FileFallbackParticipant[] participants)
+    {
+        var hasOwner = false;
+        var hasCancellation = false;
+        foreach (var participant in participants)
+        {
+            // A rolled-back reservation never admitted this transfer. A separately observed
+            // open data channel has no reservation and still counts as an owner.
+            if (participant.Reservation?.RolledBack == true) continue;
+            hasOwner = true;
+            var end = participant.Owner.End;
+            if (end == FileOfferEnd.Live) return false;
+            hasCancellation |= end == FileOfferEnd.Canceled;
+        }
+        return !hasOwner || hasCancellation;
     }
 
     private bool ShouldUseFileTransferV6ForAccelerationCore()
@@ -43104,11 +43622,12 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
         TransportAccelerationOfferPayload? pairedRetryOffer = null,
         InboundPostFallbackPairedRetryOfferScope? pairedRetryScope = null)
     {
-        // Both triggers represent an explicit unlock; automatic startup still
+        // These unlock triggers represent an explicit user action; automatic startup still
         // cannot clear a stop. Callers validate the peer before reaching here.
         if (sentAtUnixMs <= 0 ||
             (!IsRuntimeUnlockNegotiationReason(trigger) &&
              !string.Equals(trigger, "session_ready_after_user_unlock", StringComparison.Ordinal) &&
+             trigger != DuplexSessionUnlockTrigger &&
              !(pairedRetryOffer is not null &&
                pairedRetryScope is { IsDefault: false } paired &&
                string.Equals(SanitizeLogToken(trigger), "fallback_paired_tail_yield", StringComparison.Ordinal) &&
@@ -43622,7 +44141,7 @@ public sealed partial class NknSignalingTransport : INknListenerCapHandoffContro
             !IsHelperSessionRole(offer.SenderRole) ||
             accelerationLane is not INknTunaAccelerationSession tunaSession ||
             !tunaSession.CanOfferListener ||
-            string.IsNullOrWhiteSpace(tunaSession.LocalTunaAddress))
+            (offer.Trigger != DuplexSessionUnlockTrigger && string.IsNullOrWhiteSpace(tunaSession.LocalTunaAddress)))
         {
             return false;
         }
