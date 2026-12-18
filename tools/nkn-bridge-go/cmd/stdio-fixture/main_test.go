@@ -25,11 +25,39 @@ type countedLane struct {
 }
 
 func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
-	const rpc = "https://rpc-a.test"
+	checkFixtureRPCFallback(t, false)
+}
+
+func TestFixtureMultiRPCFallbackWithoutTraffic(t *testing.T) {
+	checkFixtureRPCFallback(t, true)
+}
+
+func checkFixtureRPCFallback(t *testing.T, multiple bool) {
+	const a, b = "https://rpc-a.test", "https://rpc-b.test"
+	type window struct {
+		rpc, key, stage string
+		attempts        float64
+		ready, clients  int
+	}
+	stimulus, seed := "NLINK_FIXTURE_TLS_ONLY_RPC", a
+	windows := []window{
+		{a, "abaaf283", "initial", 0, 0, 3},
+		{a, "abaaf283", "tls_fallback", 1, 1, 6},
+		{a, "abaaf283", "tls_fallback", 0, 1, 6},
+	}
+	if multiple {
+		stimulus, seed = "NLINK_FIXTURE_UNREADY_RPC", a+";"+b
+		windows = []window{
+			{a, "abaaf283", "initial", 0, 0, 3},
+			{a, "abaaf283", "tls_fallback", 1, 0, 6},
+			{b, "6a213cc8", "fallback", 1, 1, 9},
+			{b, "6a213cc8", "fallback", 0, 1, 9},
+		}
+	}
 	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}, {"partial", "1"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
-			t.Setenv("NLINK_FIXTURE_TLS_ONLY_RPC", rpc)
+			t.Setenv(stimulus, a)
 			synctest.Test(t, func(t *testing.T) {
 				in, input := io.Pipe()
 				stderr, diagnostic := io.Pipe()
@@ -53,17 +81,16 @@ func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
 					}
 					diagnostic.Close()
 				}()
-				if _, err := io.WriteString(input, `{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":"https://rpc-a.test","fallbackDelayMs":2500}`+"\n"); err != nil {
+				if _, err := fmt.Fprintf(input, `{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":%q,"fallbackDelayMs":2500}`+"\n", seed); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
 				acks, ready, pongs := 0, 0, 0
-				for i, attempts := range []float64{0, 1, 0} {
-					// Split a ping across the deadline. The pending read must neither
-					// delay fallback nor lose the suffix when the old lanes close.
-					if tc.name == "partial" && i > 0 {
+				for i, want := range windows {
+					// Leave the same ping incomplete across every fallback deadline.
+					if tc.name == "partial" && (i == 1 || i == len(windows)-1) {
 						part := "{\"cmd\":\"pi"
-						if i == 2 {
+						if i != 1 {
 							part = "ng\",\"id\":\"split\"}\n"
 						}
 						if _, err := io.WriteString(input, part); err != nil {
@@ -73,24 +100,24 @@ func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
 					}
 					time.Sleep(2 * time.Second)
 					synctest.Wait()
-					wantReady, stage := 0, "initial"
-					if i > 0 {
-						wantReady, stage = 1, "tls_fallback"
-					}
-					if len(lanes) != 3+3*wantReady {
-						t.Fatalf("tick %d: got %d lanes", i+1, len(lanes))
+					if len(lanes) != want.clients {
+						t.Fatalf("tick %d: got %d lanes, want %d", i+1, len(lanes), want.clients)
 					}
 					for j, l := range lanes {
-						if l.message == nil || l.rpc != rpc || l.tls != (j >= 3) || l.id != []string{"peer", "peer-media", "peer-bulk"}[j%3] {
+						rpc := a
+						if j >= 6 {
+							rpc = b
+						}
+						if l.message == nil || l.rpc != rpc || l.tls != (j/3 == 1) || l.id != []string{"peer", "peer-media", "peer-bulk"}[j%3] {
 							t.Fatalf("tick %d: unexpected bootstrap on lane %d (%s, %q, tls=%v)", i+1, j, l.id, l.rpc, l.tls)
 						}
 						select {
 						case <-l.stopped:
-							if j >= 3 || i == 0 {
+							if j >= want.clients-3 {
 								t.Fatalf("current lane %d closed", j)
 							}
 						default:
-							if j < 3 && i > 0 {
+							if j < want.clients-3 {
 								t.Fatalf("retired lane %d still open", j)
 							}
 						}
@@ -120,10 +147,10 @@ func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
 							t.Fatalf("unexpected protocol record: %v", r)
 						case "bridge_transport_health_summary":
 							summaries++
-							fields := map[string]any{"rpc_fallback_attempt_count_since_last": attempts,
-								"selected_rpc": rpc, "selected_rpc_key": "abaaf283", "selected_rpc_stage": stage,
-								"control_ready": float64(wantReady), "media_ready": float64(wantReady), "bulk_ready": float64(wantReady),
-								"ready_emitted": float64(wantReady), "sample_window_ms": 2000.0, "frames_sent_since_last": 0.0,
+							fields := map[string]any{"rpc_fallback_attempt_count_since_last": want.attempts,
+								"selected_rpc": want.rpc, "selected_rpc_key": want.key, "selected_rpc_stage": want.stage,
+								"control_ready": float64(want.ready), "media_ready": float64(want.ready), "bulk_ready": float64(want.ready),
+								"ready_emitted": float64(want.ready), "sample_window_ms": 2000.0, "frames_sent_since_last": 0.0,
 								"total_messages_received_since_last": 0.0, "total_bytes_received_since_last": 0.0}
 							for name, want := range fields {
 								if r[name] != want {
@@ -132,7 +159,7 @@ func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
 							}
 						}
 					}
-					if acks != 1 || ready != wantReady || (tc.optIn == "1" && summaries != 1) || (tc.optIn == "" && summaries != 0) {
+					if acks != 1 || ready != want.ready || (tc.optIn == "1" && summaries != 1) || (tc.optIn == "" && summaries != 0) {
 						t.Fatalf("tick %d: %d ACKs, %d ready events and %d summaries", i+1, acks, ready, summaries)
 					}
 				}

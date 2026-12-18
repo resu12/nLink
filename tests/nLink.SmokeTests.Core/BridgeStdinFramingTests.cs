@@ -228,24 +228,33 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
-    public async Task NodeTransportHealth_OneTlsFallbackWithoutTraffic()
+    public Task NodeTransportHealth_OneTlsFallbackWithoutTraffic() => CheckRpcFallbackAsync(multiple: false);
+
+    [Fact]
+    public Task NodeTransportHealth_MultiRpcFallbackWithoutTraffic() => CheckRpcFallbackAsync(multiple: true);
+
+    private static async Task CheckRpcFallbackAsync(bool multiple)
     {
-        const string rpc = "https://rpc-a.test";
+        const string a = "https://rpc-a.test", b = "https://rpc-b.test";
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
-        info.Environment["NLINK_FIXTURE_TLS_ONLY_RPC"] = rpc;
+        info.Environment[multiple ? "NLINK_FIXTURE_UNREADY_RPC" : "NLINK_FIXTURE_TLS_ONLY_RPC"] = a;
         await using var child = await FramingChild.StartAsync(info, connect: false);
         var connect = new { cmd = "connect", id = "bootstrap", identifier = "peer", connectId = "attempt-A",
-            seedRpc = rpc, fallbackDelayMs = 2500, preflightRpcEnabled = true };
+            seedRpc = multiple ? $"{a};{b}" : a, fallbackDelayMs = 2500, preflightRpcEnabled = true };
         await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(connect) + "\n"));
         await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "bootstrap").Any());
-        foreach (var (window, attempts, ready) in new[] { (1, 0, 0), (2, 1, 1), (3, 0, 1) })
+        var windows = multiple
+            ? new[] { (a, "initial", 0, 0), (a, "tls_fallback", 1, 0), (b, "fallback", 1, 1), (b, "fallback", 0, 1) }
+            : new[] { (a, "initial", 0, 0), (a, "tls_fallback", 1, 1), (a, "tls_fallback", 0, 1) };
+        int window = 0;
+        foreach (var (rpc, stage, attempts, ready) in windows)
         {
-            var w = await child.TickTransportHealthAsync(window);
+            var w = await child.TickTransportHealthAsync(++window);
             Assert.Equal(attempts, w.GetProperty("rpc_fallback_attempt_count_since_last").GetInt32());
             Assert.Equal(rpc, w.GetProperty("selected_rpc").GetString());
-            Assert.Equal("abaaf283", w.GetProperty("selected_rpc_key").GetString());
-            Assert.Equal(ready == 0 ? "initial" : "tls_fallback", w.GetProperty("selected_rpc_stage").GetString());
+            Assert.Equal(rpc == a ? "abaaf283" : "6a213cc8", w.GetProperty("selected_rpc_key").GetString());
+            Assert.Equal(stage, w.GetProperty("selected_rpc_stage").GetString());
             Assert.Equal((ready, ready, ready, ready), (w.GetProperty("control_ready").GetInt32(), w.GetProperty("media_ready").GetInt32(),
                 w.GetProperty("bulk_ready").GetInt32(), w.GetProperty("ready_emitted").GetInt32()));
             Assert.Equal(ready, child.CountEvent("ready"));
@@ -254,9 +263,13 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
         Assert.Equal(0, child.CountEvent("disconnected"));
         await child.ShutdownAsync();
-        var fallback = Assert.Single(WithTextField(child.Output, "event", "rpc_fallback_attempt"));
-        Assert.Equal((rpc, "tls_fallback", 1, 2500), (fallback.GetProperty("rpc").GetString(), fallback.GetProperty("stage").GetString(),
-            fallback.GetProperty("tls").GetInt32(), fallback.GetProperty("fallbackDelayMs").GetInt32()));
+        var fallbacks = WithTextField(child.Output, "event", "rpc_fallback_attempt").Select(f =>
+            (f.GetProperty("rpc").GetString(), f.GetProperty("stage").GetString(),
+                f.GetProperty("tls").GetInt32(), f.GetProperty("fallbackDelayMs").GetInt32())).ToArray();
+        Assert.Equal(multiple ? 2 : 1, fallbacks.Length);
+        Assert.Equal((a, "tls_fallback", 1, 2500), fallbacks[0]);
+        if (multiple) Assert.Equal((b, "fallback", 0, 2500), fallbacks[1]);
+        Assert.Single(WithTextField(WithTextField(child.Output, "event", "ok"), "id", "bootstrap"));
         Assert.Equal("attempt-A", Assert.Single(WithTextField(child.Output, "event", "ready")).GetProperty("connectId").GetString());
         Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
         Assert.Equal(0, child.CountEvent("error"));

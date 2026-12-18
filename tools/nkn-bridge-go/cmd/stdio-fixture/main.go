@@ -65,15 +65,16 @@ func newFixtureLanes() func(string) stdio.Lane {
 	}
 }
 
-// Only the opt-in TLS-only fixture supplies bootstrap options. No network client is opened.
+// Only the opt-in RPC fixtures supply bootstrap options. No network client is opened.
 func (l *fixtureLane) SetFixtureRPC(rpc string, tls bool) {
 	l.rpc, l.tls = rpc, tls
 }
 
 func (l *fixtureLane) Start(ready func(string) error, message stdio.MessageCallback, disconnected func(bool) error) error {
 	l.message, l.disconnected = message, disconnected
-	if l.rpc != "" && !l.tls {
-		return nil // The initial plain client never becomes ready.
+	if l.rpc != "" && (l.rpc == os.Getenv("NLINK_FIXTURE_UNREADY_RPC") ||
+		(!l.tls && l.rpc == os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC"))) {
+		return nil
 	}
 	return ready(l.id + ".fixture")
 }

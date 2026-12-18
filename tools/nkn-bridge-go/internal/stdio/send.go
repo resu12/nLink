@@ -79,7 +79,7 @@ func (b *bridge) directSend(c command, fields map[string]json.RawMessage, reject
 			return b.out.failure()
 		case <-b.input.fallbackDeadline():
 			// Replacement closes the old lane. Settle its send once, without replay.
-			if err := b.input.startTLSFallback(); err != nil {
+			if err := b.input.startRPCFallback(); err != nil {
 				<-done
 				return err
 			}

@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const clockMode = process.env.NLINK_FIXTURE_RETRY_CLOCK;
 const delayBulkReady = process.env.NLINK_FIXTURE_DELAY_BULK_READY === '1';
 const tlsOnlyRpc = process.env.NLINK_FIXTURE_TLS_ONLY_RPC;
+const unreadyRpc = process.env.NLINK_FIXTURE_UNREADY_RPC;
 const retryClock = ['1', 'summary'].includes(clockMode) ? require('node:test').mock.timers : null;
 retryClock?.enable({ apis: clockMode === 'summary'
   ? ['Date', 'setTimeout', 'setInterval'] : ['Date', 'setTimeout'], now: Date.now() });
@@ -29,12 +30,14 @@ const rejectAllSubclients = new Set(['rr-reject-all.fixture', 'rr-fanout-refused
 exports.MultiClient = class extends EventEmitter {
   constructor({ identifier, rpcServerAddr, seedRPCServerAddr, tls }) {
     super();
-    if (tlsOnlyRpc) {
-      // Require three plain clients followed by three TLS clients at the same RPC.
-      if (bootstrapClients >= 6 || rpcServerAddr !== tlsOnlyRpc || seedRPCServerAddr !== tlsOnlyRpc ||
-          tls !== (bootstrapClients >= 3)) throw new Error('Unexpected fixture RPC bootstrap');
-      bootstrapClients++;
-      this.waitForTls = !tls;
+    if (tlsOnlyRpc || unreadyRpc) {
+      // Three clients per attempt: A plain, A TLS, then (only if A stays unready) B plain.
+      const attempt = Math.floor(bootstrapClients++ / 3);
+      const expectedRpc = attempt === 2 ? 'https://rpc-b.test' : (unreadyRpc || tlsOnlyRpc);
+      if (attempt > (unreadyRpc ? 2 : 1) || rpcServerAddr !== expectedRpc ||
+          seedRPCServerAddr !== expectedRpc || tls !== (attempt === 1))
+        throw new Error('Unexpected fixture RPC bootstrap');
+      this.withholdReady = unreadyRpc ? rpcServerAddr === unreadyRpc : !tls;
     }
     this.addr = identifier + '.fixture';
     if (identifier === 'no-unsubscribe-fixture') this.unsubscribe = undefined;
@@ -66,7 +69,7 @@ exports.MultiClient = class extends EventEmitter {
     }
   }
   onConnect(handler) {
-    if (this.waitForTls) return;
+    if (this.withholdReady) return;
     const ready = () => { if (!this.closed) handler(); };
     if (delayBulkReady) setTimeout(ready, this.lane === 'bulk' ? 2500 : 0);
     else setImmediate(ready);
@@ -99,7 +102,7 @@ exports.MultiClient = class extends EventEmitter {
   }
   subscribe(topic) {
     if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
-      if (tlsOnlyRpc) {
+      if (tlsOnlyRpc || unreadyRpc) {
         // Let the bridge's async fallback finish between the timeout and the next sample.
         return (async () => {
           for (let elapsed = 0; elapsed < 2000; elapsed += 500) {

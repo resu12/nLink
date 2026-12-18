@@ -77,6 +77,7 @@ type bridge struct {
 	newLane              func(identifier string) Lane
 	input                *sendInput
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
+	rpcCursor            int      // Rotate once per valid connect, independently of health sampling.
 	controlWindow        controlSendWindow
 	mediaWindow          mediaSendWindow
 	transportHealth      *transportHealthWindow // Only the opt-in fixture emits a partial transport-health summary.
@@ -139,8 +140,8 @@ type command struct {
 	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
 	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
 	healthSubclients             [3]int          // Diagnostics only; never used to construct lanes or size queues.
-	healthRPCs                   []string        // Only the opt-in TLS fixture passes these labels to fake lanes.
-	fixtureFallbackDelay         time.Duration   // Only the explicit offline TLS-only scenario.
+	healthRPCs                   []string        // Only the opt-in RPC fixtures pass these labels to fake lanes.
+	fixtureFallbackDelay         time.Duration   // Only the explicit offline fallback scenarios.
 }
 
 type record = map[string]any
@@ -297,9 +298,9 @@ func (b *bridge) finishLosses() {
 
 func (b *bridge) closeSession() error {
 	s := b.current
-	if b.input != nil && b.input.tlsFallback != nil {
-		b.input.tlsFallback.timer.Stop()
-		b.input.tlsFallback = nil
+	if b.input != nil && b.input.rpcFallback != nil {
+		b.input.rpcFallback.timer.Stop()
+		b.input.rpcFallback = nil
 	}
 	if s != nil && (!s.control.retireAdmissions(&b.controlWindow) || s.control.completing.Load() != 0) {
 		// A stuck entry or its returned wait can own publication until Close.
@@ -380,10 +381,10 @@ func (b *bridge) lockSessionPublication(s *session) bool {
 }
 
 func (b *bridge) connect(c command) error {
-	return b.startAttempt(c, false)
+	return b.startAttempt(c, 0)
 }
 
-func (b *bridge) startAttempt(c command, tlsFallback bool) error {
+func (b *bridge) startAttempt(c command, attempt int) error {
 	retired := b.current
 	if err := b.closeSession(); err != nil {
 		return err
@@ -403,6 +404,16 @@ func (b *bridge) startAttempt(c command, tlsFallback bool) error {
 		}
 		return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": err.Error()})
 	}
+	// Match Node's rotated list: try plain then TLS on each RPC. Replacements
+	// keep this connect's order and do not consume the next connect's turn.
+	if n := len(c.healthRPCs); attempt == 0 && n > 1 {
+		first := b.rpcCursor % n
+		b.rpcCursor = (first + 1) % n
+		if first != 0 {
+			c.healthRPCs = slices.Concat(c.healthRPCs[first:], c.healthRPCs[:first])
+		}
+	}
+	tls := attempt%2 == 1
 	base := trimJSWhitespace(c.Identifier)
 	s := &session{controlIdentifier: base, connectBulkSlots: slots}
 	for i, name := range channels {
@@ -434,11 +445,16 @@ func (b *bridge) startAttempt(c command, tlsFallback bool) error {
 	if w := b.transportHealth; w != nil {
 		w.mu.Lock()
 		w.connectID = c.healthConnectID
-		if tlsFallback {
-			w.rpcStage = "tls_fallback"
+		if len(c.healthRPCs) > 0 {
+			w.selectedRPC = c.healthRPCs[attempt/2]
+			w.rpcStage = "initial"
+		}
+		if attempt > 0 {
+			w.rpcStage = "fallback"
+			if tls {
+				w.rpcStage = "tls_fallback"
+			}
 			w.rpcFallbackAttempts++
-		} else {
-			w.selectInitialRPCLocked(c.healthRPCs)
 		}
 		if c.healthSubclients != [3]int{} {
 			w.subclients = c.healthSubclients
@@ -446,7 +462,7 @@ func (b *bridge) startAttempt(c command, tlsFallback bool) error {
 		w.setBulkPolicyLocked(s.connectBulkSelection, s.connectBulkSlots)
 		w.mu.Unlock()
 	}
-	if !tlsFallback {
+	if attempt == 0 {
 		err = b.emitLocked(ack(c))
 	}
 	b.unlockPublication()
@@ -457,9 +473,9 @@ func (b *bridge) startAttempt(c command, tlsFallback bool) error {
 		if c.fixtureFallbackDelay > 0 {
 			client, ok := lane.(interface{ SetFixtureRPC(string, bool) })
 			if !ok {
-				return errors.New("TLS-only fixture requires RPC-aware lanes")
+				return errors.New("fallback fixture requires RPC-aware lanes")
 			}
-			client.SetFixtureRPC(c.healthRPCs[0], tlsFallback)
+			client.SetFixtureRPC(c.healthRPCs[attempt/2], tls)
 		}
 		if w := b.transportHealth; w != nil {
 			w.bindSDKErrors(s, lane)
@@ -534,16 +550,16 @@ func (b *bridge) startAttempt(c command, tlsFallback bool) error {
 			return err
 		}
 	}
-	if c.fixtureFallbackDelay > 0 && !tlsFallback && b.input != nil {
+	if c.fixtureFallbackDelay > 0 && attempt+1 < 2*len(c.healthRPCs) && b.input != nil {
 		// Only the command loop may replace the session, never a timer goroutine.
-		b.input.tlsFallback = &fixtureTLSFallback{time.NewTimer(c.fixtureFallbackDelay), func() error {
+		b.input.rpcFallback = &fixtureRPCFallback{time.NewTimer(c.fixtureFallbackDelay), func() error {
 			b.lockPublication()
 			ready := s.readyEmitted
 			b.unlockPublication()
 			if ready {
 				return nil
 			}
-			return b.startAttempt(c, true)
+			return b.startAttempt(c, attempt+1)
 		}}
 	}
 	return nil
@@ -608,16 +624,18 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	case "connect":
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
 		tlsOnly := os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC")
+		unready := os.Getenv("NLINK_FIXTURE_UNREADY_RPC")
 		if b.transportHealth != nil {
 			if raw := fields["connectId"]; raw != nil {
 				_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
 			}
 			c.healthSubclients = configuredSubclients(fields)
 		}
-		if b.transportHealth != nil || tlsOnly != "" {
+		if b.transportHealth != nil || tlsOnly != "" || unready != "" {
 			c.healthRPCs = configuredRPCs(fields["seedRpc"])
 		}
-		if tlsOnly != "" && len(c.healthRPCs) == 1 && c.healthRPCs[0] == tlsOnly {
+		if (tlsOnly != "" && len(c.healthRPCs) == 1 && c.healthRPCs[0] == tlsOnly) ||
+			(unready != "" && len(c.healthRPCs) == 2 && c.healthRPCs[0] == unready) {
 			delay := 12000
 			if raw := fields["fallbackDelayMs"]; raw != nil {
 				_ = json.Unmarshal(raw, &delay)

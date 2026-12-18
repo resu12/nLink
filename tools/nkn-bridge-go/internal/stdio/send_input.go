@@ -18,7 +18,7 @@ type inputChunk struct {
 	err  error
 }
 
-type fixtureTLSFallback struct {
+type fixtureRPCFallback struct {
 	timer *time.Timer
 	start func() error
 }
@@ -32,20 +32,20 @@ type sendInput struct {
 	queued  []inputChunk
 	size    int
 
-	tlsFallback *fixtureTLSFallback
+	rpcFallback *fixtureRPCFallback
 }
 
 func (s *sendInput) fallbackDeadline() <-chan time.Time {
-	if s == nil || s.tlsFallback == nil {
+	if s == nil || s.rpcFallback == nil {
 		return nil
 	}
-	return s.tlsFallback.timer.C
+	return s.rpcFallback.timer.C
 }
 
 // Both stdin and a pending JSON send service this timer on the command loop.
-func (s *sendInput) startTLSFallback() error {
-	f := s.tlsFallback
-	s.tlsFallback = nil
+func (s *sendInput) startRPCFallback() error {
+	f := s.rpcFallback
+	s.rpcFallback = nil
 	return f.start()
 }
 
@@ -83,18 +83,18 @@ func (s *sendInput) retain(c inputChunk) error {
 }
 
 func (s *sendInput) Read(p []byte) (int, error) {
-	if len(s.queued) == 0 {
+	for len(s.queued) == 0 {
 		var c inputChunk
 		if deadline := s.fallbackDeadline(); deadline != nil {
-			// A partial frame can be waiting for more bytes at the deadline.
-			// Keep the same outstanding read across the single fixture retry.
+			// Keep one outstanding read even if multiple deadlines fire before
+			// the next byte. A replacement may arm the next candidate's timer.
 			select {
 			case c = <-s.watch():
 			case <-deadline:
-				if err := s.startTLSFallback(); err != nil {
+				if err := s.startRPCFallback(); err != nil {
 					return 0, err
 				}
-				c = <-s.pending
+				continue
 			}
 		} else if s.pending != nil {
 			c = <-s.pending

@@ -75,7 +75,6 @@ type transportHealthWindow struct {
 	selectedRPC          string
 	rpcStage             string
 	rpcFallbackAttempts  int64
-	rpcCursor            int // Per bridge, not reset by reconnect or a summary tick.
 	subclients           [3]int
 	bulkMode             string
 	bulkConcurrency      int
@@ -93,18 +92,6 @@ type transportHealthWindow struct {
 
 func newTransportHealthWindow() *transportHealthWindow {
 	return &transportHealthWindow{mu: new(sync.Mutex), subclients: defaultSubclients(), bulkMode: "fanout", bulkConcurrency: defaultFanoutSlots}
-}
-
-// Node rotates only multi-candidate lists, after connect validation succeeds.
-func (w *transportHealthWindow) selectInitialRPCLocked(candidates []string) {
-	if len(candidates) == 0 {
-		return
-	}
-	w.selectedRPC = candidates[w.rpcCursor%len(candidates)]
-	w.rpcStage = "initial"
-	if len(candidates) > 1 {
-		w.rpcCursor = (w.rpcCursor + 1) % len(candidates)
-	}
 }
 
 // Copy only the installed policy values; sampling never creates a queue or touches its rotation.
