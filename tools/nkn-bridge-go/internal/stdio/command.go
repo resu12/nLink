@@ -10,11 +10,60 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
 
 var decimalIntegerPrefix = regexp.MustCompile(`^[+-]?[0-9]+`)
+
+func rpcNumber(raw json.RawMessage, fallback float64) float64 {
+	if string(raw) == "null" {
+		return 0 // Node's Number(null) is zero, unlike an omitted field.
+	}
+	var value json.Number
+	if json.Unmarshal(raw, &value) == nil {
+		if n, err := value.Float64(); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+// Node reports Number(value) || null for the adapter's numeric preflight fields.
+func preflightNumber(raw json.RawMessage) any {
+	if n := rpcNumber(raw, 0); n != 0 {
+		return n
+	}
+	return nil
+}
+
+func (c command) rpcCandidate(attempt int) (rpc, stage string, tls bool) {
+	if len(c.healthRPCs) == 0 {
+		return "", "none", false
+	}
+	rpc = c.healthRPCs[attempt/2]
+	if attempt == 0 {
+		return rpc, "initial", false
+	}
+	if attempt%2 == 1 {
+		return rpc, "tls_fallback", true
+	}
+	return rpc, "fallback", false
+}
+
+func (c command) rpcProgress(event string, attempt int) record {
+	rpc, stage, tls := c.rpcCandidate(attempt)
+	r := record{"event": event, "connectId": c.rpcPreflight["connectId"], "rpc": rpc,
+		"stage": stage, "tls": 0, "ts": time.Now().UnixMilli()}
+	if tls {
+		r["tls"] = 1
+	}
+	if event == "rpc_fallback_attempt" {
+		r["fallbackDelayMs"] = c.fixtureFallbackDelay.Milliseconds()
+	}
+	return r
+}
 
 // Match normalizeBulkSendConcurrency: decimal parseInt, default if not finite, clamp to 1..8.
 func connectBulkSlots(raw json.RawMessage) (int, error) {

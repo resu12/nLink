@@ -141,6 +141,7 @@ type command struct {
 	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
 	healthSubclients             [3]int          // Diagnostics only; never used to construct lanes or size queues.
 	healthRPCs                   []string        // Only the opt-in RPC fixtures pass these labels to fake lanes.
+	rpcPreflight                 record          // Opt-in connect progress, independent of health summaries.
 	fixtureFallbackDelay         time.Duration   // Only the explicit offline fallback scenarios.
 }
 
@@ -386,8 +387,17 @@ func (b *bridge) connect(c command) error {
 
 func (b *bridge) startAttempt(c command, attempt int) error {
 	retired := b.current
+	// Node announces a retry before retiring the old clients. Even a failed
+	// progress write must still close the lanes to unblock a pending JSON send.
+	var progressErr error
+	if attempt > 0 && c.rpcPreflight != nil {
+		progressErr = b.emit(c.rpcProgress("rpc_fallback_attempt", attempt))
+	}
 	if err := b.closeSession(); err != nil {
 		return err
+	}
+	if progressErr != nil {
+		return progressErr
 	}
 	if retired != nil && retired.bulk != nil && retired.bulk.counts != (bulkSendCounts{}) {
 		if err := b.emit(retired.bulk.takeSendSummary()); err != nil {
@@ -413,7 +423,7 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 			c.healthRPCs = slices.Concat(c.healthRPCs[first:], c.healthRPCs[:first])
 		}
 	}
-	tls := attempt%2 == 1
+	rpc, stage, tls := c.rpcCandidate(attempt)
 	base := trimJSWhitespace(c.Identifier)
 	s := &session{controlIdentifier: base, connectBulkSlots: slots}
 	for i, name := range channels {
@@ -445,15 +455,10 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 	if w := b.transportHealth; w != nil {
 		w.mu.Lock()
 		w.connectID = c.healthConnectID
-		if len(c.healthRPCs) > 0 {
-			w.selectedRPC = c.healthRPCs[attempt/2]
-			w.rpcStage = "initial"
+		if rpc != "" {
+			w.selectedRPC, w.rpcStage = rpc, stage
 		}
 		if attempt > 0 {
-			w.rpcStage = "fallback"
-			if tls {
-				w.rpcStage = "tls_fallback"
-			}
 			w.rpcFallbackAttempts++
 		}
 		if c.healthSubclients != [3]int{} {
@@ -462,7 +467,17 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 		w.setBulkPolicyLocked(s.connectBulkSelection, s.connectBulkSlots)
 		w.mu.Unlock()
 	}
-	if attempt == 0 {
+	// Fixture Start can synchronously publish ready on the last lane.
+	if c.rpcPreflight != nil {
+		if attempt == 0 {
+			c.rpcPreflight["ts"] = time.Now().UnixMilli()
+			err = b.emitLocked(c.rpcPreflight)
+		}
+		if err == nil && rpc != "" {
+			err = b.emitLocked(c.rpcProgress("rpc_selected", attempt))
+		}
+	}
+	if err == nil && attempt == 0 {
 		err = b.emitLocked(ack(c))
 	}
 	b.unlockPublication()
@@ -475,7 +490,7 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 			if !ok {
 				return errors.New("fallback fixture requires RPC-aware lanes")
 			}
-			client.SetFixtureRPC(c.healthRPCs[attempt/2], tls)
+			client.SetFixtureRPC(rpc, tls)
 		}
 		if w := b.transportHealth; w != nil {
 			w.bindSDKErrors(s, lane)
@@ -625,21 +640,35 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
 		tlsOnly := os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC")
 		unready := os.Getenv("NLINK_FIXTURE_UNREADY_RPC")
-		if b.transportHealth != nil {
+		preflight, _ := truthyJSONValue(fields["preflightRpcEnabled"])
+		if b.transportHealth != nil || preflight != nil {
 			if raw := fields["connectId"]; raw != nil {
 				_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
 			}
+		}
+		if preflight != nil {
+			var id any
+			if c.healthConnectID != "" {
+				id = c.healthConnectID
+			}
+			c.rpcPreflight = record{"event": "rpc_preflight", "connectId": id,
+				"timeoutMs":   preflightNumber(fields["preflightTimeoutMs"]),
+				"concurrency": preflightNumber(fields["preflightConcurrency"]),
+				"cacheTtlMs":  preflightNumber(fields["preflightCacheTtlMs"])}
+		}
+		if b.transportHealth != nil {
 			c.healthSubclients = configuredSubclients(fields)
 		}
-		if b.transportHealth != nil || tlsOnly != "" || unready != "" {
+		if b.transportHealth != nil || preflight != nil || tlsOnly != "" || unready != "" {
 			c.healthRPCs = configuredRPCs(fields["seedRpc"])
 		}
 		if (tlsOnly != "" && len(c.healthRPCs) == 1 && c.healthRPCs[0] == tlsOnly) ||
 			(unready != "" && len(c.healthRPCs) == 2 && c.healthRPCs[0] == unready) {
-			delay := 12000
-			if raw := fields["fallbackDelayMs"]; raw != nil {
-				_ = json.Unmarshal(raw, &delay)
+			delay := 12000.0
+			if preflight != nil {
+				delay = rpcNumber(fields["preflightTimeoutMs"], delay)
 			}
+			delay = rpcNumber(fields["fallbackDelayMs"], delay)
 			c.fixtureFallbackDelay = time.Duration(max(1000, min(delay, 12000))) * time.Millisecond
 		}
 		return false, b.connect(c)

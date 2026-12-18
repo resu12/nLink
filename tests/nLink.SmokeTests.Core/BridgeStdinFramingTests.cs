@@ -231,20 +231,28 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     public Task NodeTransportHealth_OneTlsFallbackWithoutTraffic() => CheckRpcFallbackAsync(multiple: false);
 
     [Fact]
+    public Task NodeTransportHealth_PreflightTimeoutClampsToOneSecond() => CheckRpcFallbackAsync(multiple: false, omitDelay: true);
+
+    [Fact]
     public Task NodeTransportHealth_MultiRpcFallbackWithoutTraffic() => CheckRpcFallbackAsync(multiple: true);
 
-    private static async Task CheckRpcFallbackAsync(bool multiple)
+    [Fact]
+    public Task NodeTransportHealth_MultiRpcFallbackWithoutProgress() => CheckRpcFallbackAsync(multiple: true, preflight: false);
+
+    private static async Task CheckRpcFallbackAsync(bool multiple, bool preflight = true, bool omitDelay = false)
     {
         const string a = "https://rpc-a.test", b = "https://rpc-b.test";
         var info = NodeReference(receiveFixture: true);
         info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
         info.Environment[multiple ? "NLINK_FIXTURE_UNREADY_RPC" : "NLINK_FIXTURE_TLS_ONLY_RPC"] = a;
         await using var child = await FramingChild.StartAsync(info, connect: false);
-        var connect = new { cmd = "connect", id = "bootstrap", identifier = "peer", connectId = "attempt-A",
-            seedRpc = multiple ? $"{a};{b}" : a, fallbackDelayMs = 2500, preflightRpcEnabled = true };
+        var connect = JsonSerializer.SerializeToNode(new { cmd = "connect", id = "bootstrap", identifier = "peer", connectId = "attempt-A",
+            seedRpc = multiple ? $"{a};{b}" : a, preflightRpcEnabled = preflight,
+            preflightTimeoutMs = 700, preflightConcurrency = 8, preflightCacheTtlMs = 600000 })!.AsObject();
+        if (!omitDelay) connect["fallbackDelayMs"] = 2500;
         await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(connect) + "\n"));
         await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "bootstrap").Any());
-        var windows = multiple
+        var windows = omitDelay ? new[] { (a, "tls_fallback", 1, 1), (a, "tls_fallback", 0, 1) } : multiple
             ? new[] { (a, "initial", 0, 0), (a, "tls_fallback", 1, 0), (b, "fallback", 1, 1), (b, "fallback", 0, 1) }
             : new[] { (a, "initial", 0, 0), (a, "tls_fallback", 1, 1), (a, "tls_fallback", 0, 1) };
         int window = 0;
@@ -263,12 +271,43 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         }
         Assert.Equal(0, child.CountEvent("disconnected"));
         await child.ShutdownAsync();
-        var fallbacks = WithTextField(child.Output, "event", "rpc_fallback_attempt").Select(f =>
-            (f.GetProperty("rpc").GetString(), f.GetProperty("stage").GetString(),
-                f.GetProperty("tls").GetInt32(), f.GetProperty("fallbackDelayMs").GetInt32())).ToArray();
-        Assert.Equal(multiple ? 2 : 1, fallbacks.Length);
-        Assert.Equal((a, "tls_fallback", 1, 2500), fallbacks[0]);
-        if (multiple) Assert.Equal((b, "fallback", 0, 2500), fallbacks[1]);
+        // Keep the connect ACK and ready as ordering anchors; ignore clock-subscription ACKs.
+        var records = child.Output.Where(r => r.TryGetProperty("event", out var name) &&
+            (name.GetString()!.StartsWith("rpc_", StringComparison.Ordinal) || name.ValueEquals("ready") ||
+             (name.ValueEquals("ok") && r.GetProperty("id").ValueEquals("bootstrap")))).ToArray();
+        var expected = !preflight ? new[] { "ok", "ready" } : multiple
+            ? new[] { "rpc_preflight", "rpc_selected", "ok", "rpc_fallback_attempt", "rpc_selected", "rpc_fallback_attempt", "rpc_selected", "ready" }
+            : new[] { "rpc_preflight", "rpc_selected", "ok", "rpc_fallback_attempt", "rpc_selected", "ready" };
+        Assert.Equal(expected, records.Select(r => r.GetProperty("event").GetString()));
+        if (preflight)
+        {
+            var first = records[0];
+            long start = first.GetProperty("ts").GetInt64();
+            Assert.True(start > 0);
+            Assert.Equal(6, first.EnumerateObject().Count());
+            Assert.Equal("attempt-A", first.GetProperty("connectId").GetString());
+            Assert.Equal((700, 8, 600000), (first.GetProperty("timeoutMs").GetInt32(),
+                first.GetProperty("concurrency").GetInt32(), first.GetProperty("cacheTtlMs").GetInt32()));
+            int delay = omitDelay ? 1000 : 2500;
+            CheckSelection(records[1], a, "initial", 0, 0);
+            CheckSelection(records[3], a, "tls_fallback", 1, delay);
+            CheckSelection(records[4], a, "tls_fallback", 1, delay);
+            if (multiple)
+            {
+                CheckSelection(records[5], b, "fallback", 0, 2 * delay);
+                CheckSelection(records[6], b, "fallback", 0, 2 * delay);
+            }
+
+            void CheckSelection(JsonElement r, string rpc, string stage, int tls, long elapsed)
+            {
+                bool retry = r.GetProperty("event").ValueEquals("rpc_fallback_attempt");
+                Assert.Equal(retry ? 7 : 6, r.EnumerateObject().Count());
+                Assert.Equal("attempt-A", r.GetProperty("connectId").GetString());
+                Assert.Equal((rpc, stage, tls, elapsed), (r.GetProperty("rpc").GetString(), r.GetProperty("stage").GetString(),
+                    r.GetProperty("tls").GetInt32(), r.GetProperty("ts").GetInt64() - start));
+                if (retry) Assert.Equal(delay, r.GetProperty("fallbackDelayMs").GetInt32());
+            }
+        }
         Assert.Single(WithTextField(WithTextField(child.Output, "event", "ok"), "id", "bootstrap"));
         Assert.Equal("attempt-A", Assert.Single(WithTextField(child.Output, "event", "ready")).GetProperty("connectId").GetString());
         Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);

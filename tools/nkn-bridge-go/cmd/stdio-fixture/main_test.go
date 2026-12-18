@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -54,7 +55,18 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 			{b, "6a213cc8", "fallback", 0, 1, 9},
 		}
 	}
-	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}, {"partial", "1"}} {
+	type scenario struct {
+		name, optIn string
+		preflight   bool
+	}
+	cases := []scenario{
+		{"enabled", "1", false}, {"default", "", false}, {"partial", "1", false},
+		{"progress", "1", true}, {"progress-only", "", true},
+	}
+	if !multiple {
+		cases = append(cases, scenario{"preflight-timeout", "1", true})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
 			t.Setenv(stimulus, a)
@@ -81,14 +93,39 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 					}
 					diagnostic.Close()
 				}()
-				if _, err := fmt.Fprintf(input, `{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":%q,"fallbackDelayMs":2500}`+"\n", seed); err != nil {
+				options := ""
+				if tc.preflight || tc.name == "enabled" {
+					options = fmt.Sprintf(`,"preflightRpcEnabled":%t,"preflightTimeoutMs":700,"preflightConcurrency":8,"preflightCacheTtlMs":600000`, tc.preflight)
+				}
+				delay, ticks := 2500.0, windows
+				if tc.name == "preflight-timeout" {
+					delay, ticks = 1000, windows[1:] // TLS is ready before the first health tick.
+				} else {
+					options += `,"fallbackDelayMs":2500`
+				}
+				started := time.Now()
+				start := float64(started.UnixMilli())
+				if _, err := fmt.Fprintf(input, `{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":%q%s}`+"\n", seed, options); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
+				if tc.name == "preflight-timeout" {
+					time.Sleep(999 * time.Millisecond)
+					synctest.Wait()
+					if len(lanes) != 3 {
+						t.Fatalf("999 ms: got %d lanes, want only the initial three", len(lanes))
+					}
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+					if len(lanes) != 6 {
+						t.Fatalf("1000 ms: got %d lanes, want one TLS retry (six lanes total)", len(lanes))
+					}
+				}
+				var transcript []map[string]any
 				acks, ready, pongs := 0, 0, 0
-				for i, want := range windows {
+				for i, want := range ticks {
 					// Leave the same ping incomplete across every fallback deadline.
-					if tc.name == "partial" && (i == 1 || i == len(windows)-1) {
+					if tc.name == "partial" && (i == 1 || i == len(ticks)-1) {
 						part := "{\"cmd\":\"pi"
 						if i != 1 {
 							part = "ng\",\"id\":\"split\"}\n"
@@ -98,7 +135,7 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 						}
 						synctest.Wait()
 					}
-					time.Sleep(2 * time.Second)
+					time.Sleep(time.Until(started.Add(time.Duration(i+1) * 2 * time.Second)))
 					synctest.Wait()
 					if len(lanes) != want.clients {
 						t.Fatalf("tick %d: got %d lanes, want %d", i+1, len(lanes), want.clients)
@@ -135,11 +172,16 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 						if r["type"] == "pong" && r["id"] == "split" {
 							pongs++
 						}
+						event, _ := r["event"].(string)
+						if strings.HasPrefix(event, "rpc_") || event == "ok" {
+							transcript = append(transcript, r)
+						}
 						switch r["event"] {
 						case "ok":
 							acks++
 						case "ready":
 							ready++
+							transcript = append(transcript, map[string]any{"event": event, "connectId": r["connectId"]})
 							if r["connectId"] != "attempt-A" {
 								t.Fatalf("changed connect identity: %v", r)
 							}
@@ -165,6 +207,27 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 				}
 				if tc.name == "partial" && pongs != 1 {
 					t.Fatalf("got %d replies to split ping", pongs)
+				}
+				// Same progress fields and ACK/ready ordering as the Node transcript.
+				ack := map[string]any{"event": "ok", "cmd": "connect", "id": "bootstrap"}
+				expected := []map[string]any{ack}
+				if tc.preflight {
+					expected = []map[string]any{
+						{"event": "rpc_preflight", "connectId": "attempt-A", "timeoutMs": 700.0, "concurrency": 8.0, "cacheTtlMs": 600000.0, "ts": start},
+						{"event": "rpc_selected", "connectId": "attempt-A", "rpc": a, "stage": "initial", "tls": 0.0, "ts": start},
+						ack,
+						{"event": "rpc_fallback_attempt", "connectId": "attempt-A", "rpc": a, "stage": "tls_fallback", "tls": 1.0, "fallbackDelayMs": delay, "ts": start + delay},
+						{"event": "rpc_selected", "connectId": "attempt-A", "rpc": a, "stage": "tls_fallback", "tls": 1.0, "ts": start + delay},
+					}
+					if multiple {
+						expected = append(expected,
+							map[string]any{"event": "rpc_fallback_attempt", "connectId": "attempt-A", "rpc": b, "stage": "fallback", "tls": 0.0, "fallbackDelayMs": 2500.0, "ts": start + 5000},
+							map[string]any{"event": "rpc_selected", "connectId": "attempt-A", "rpc": b, "stage": "fallback", "tls": 0.0, "ts": start + 5000})
+					}
+				}
+				expected = append(expected, map[string]any{"event": "ready", "connectId": "attempt-A"})
+				if !slices.EqualFunc(transcript, expected, maps.Equal[map[string]any, map[string]any]) {
+					t.Fatalf("bootstrap transcript: got %v, want %v", transcript, expected)
 				}
 			})
 		})
