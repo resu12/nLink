@@ -234,6 +234,131 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 	}
 }
 
+func TestFixtureReconnectCancelsPendingRPCFallback(t *testing.T) {
+	const rpc = "https://rpc-a.test"
+	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")
+	t.Setenv("NLINK_FIXTURE_TLS_ONLY_RPC", rpc)
+	synctest.Test(t, func(t *testing.T) {
+		in, input := io.Pipe()
+		stderr, diagnostic := io.Pipe()
+		defer stderr.Close()
+		go io.Copy(io.Discard, stderr)
+		var out bytes.Buffer
+		var lanes []*fixtureLane
+		factory := newFixtureLanes()
+		done := make(chan error, 1)
+		go func() {
+			done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
+				l := factory(id).(*fixtureLane)
+				lanes = append(lanes, l)
+				return l
+			})
+		}()
+		defer func() {
+			input.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			diagnostic.Close()
+		}()
+		start := time.Now()
+		connect := func(peer string) {
+			t.Helper()
+			if _, err := fmt.Fprintf(input, `{"cmd":"connect","id":%q,"identifier":%q,"connectId":%q,"seedRpc":%q,"preflightRpcEnabled":true,"fallbackDelayMs":2500}`+"\n", peer, peer, peer, rpc); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		checkLanes := func(ms, count int) {
+			t.Helper()
+			time.Sleep(time.Until(start.Add(time.Duration(ms) * time.Millisecond)))
+			synctest.Wait()
+			if len(lanes) != count {
+				t.Fatalf("%d ms: got %d lanes, want %d", ms, len(lanes), count)
+			}
+			wantReady := 0
+			if ms >= 4500 {
+				wantReady = 1
+			}
+			if ready := bytes.Count(out.Bytes(), []byte(`"event":"ready"`)); ready != wantReady {
+				t.Fatalf("%d ms: got %d ready events, want %d", ms, ready, wantReady)
+			}
+			for i, l := range lanes {
+				peer := "replacement"
+				if i < 3 {
+					peer = "original"
+				}
+				if l.id != peer+[]string{"", "-media", "-bulk"}[i%3] || l.message == nil || l.rpc != rpc || l.tls != (i >= 6) {
+					t.Fatalf("%d ms: unexpected bootstrap on lane %d (%s, %q, tls=%v)", ms, i, l.id, l.rpc, l.tls)
+				}
+				select {
+				case <-l.stopped:
+					if i >= count-3 {
+						t.Fatalf("%d ms: current lane %d closed", ms, i)
+					}
+				default:
+					if i < count-3 {
+						t.Fatalf("%d ms: retired lane %d still open", ms, i)
+					}
+				}
+			}
+		}
+		connect("original")
+		checkLanes(2000, 3)
+		connect("replacement")
+		checkLanes(2000, 6)
+		checkLanes(2500, 6) // Retired deadline must not replace the new plain lanes.
+		checkLanes(4499, 6)
+		checkLanes(4500, 9)
+		checkLanes(8000, 9)
+
+		var attempts []any
+		var events []string
+		for dec := json.NewDecoder(&out); ; {
+			var r map[string]any
+			err := dec.Decode(&r)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err) // No binary payloads.
+			}
+			event, _ := r["event"].(string)
+			switch event {
+			case "bridge_transport_health_summary":
+				attempts = append(attempts, r["rpc_fallback_attempt_count_since_last"])
+				if r["frames_sent_since_last"] != 0.0 || r["total_messages_received_since_last"] != 0.0 || r["total_bytes_received_since_last"] != 0.0 {
+					t.Fatalf("unexpected traffic: %v", r)
+				}
+			case "ok":
+				events = append(events, "ok:"+r["id"].(string))
+			case "ready":
+				events = append(events, "ready:"+r["connectId"].(string))
+				if r["controlAddress"] != "replacement.fixture" {
+					t.Fatalf("wrong ready peer: %v", r)
+				}
+			case "error", "disconnected":
+				t.Fatalf("unexpected protocol record: %v", r)
+			default:
+				if strings.HasPrefix(event, "rpc_") {
+					events = append(events, fmt.Sprintf("%s:%s@%d", event, r["connectId"], int64(r["ts"].(float64))-start.UnixMilli()))
+					if event == "rpc_fallback_attempt" && (r["rpc"] != rpc || r["stage"] != "tls_fallback" || r["tls"] != 1.0 || r["fallbackDelayMs"] != 2500.0) {
+						t.Fatalf("wrong retry: %v", r)
+					}
+				}
+			}
+		}
+		want := []string{
+			"rpc_preflight:original@0", "rpc_selected:original@0", "ok:original",
+			"rpc_preflight:replacement@2000", "rpc_selected:replacement@2000", "ok:replacement",
+			"rpc_fallback_attempt:replacement@4500", "rpc_selected:replacement@4500", "ready:replacement",
+		}
+		if !slices.Equal(attempts, []any{0.0, 0.0, 1.0, 0.0}) || !slices.Equal(events, want) {
+			t.Fatalf("fallback counts %v, events %v", attempts, events)
+		}
+	})
+}
+
 func TestFixtureOneTLSFallbackDuringHeldJSONSend(t *testing.T) {
 	const rpc = "https://rpc-a.test"
 	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")

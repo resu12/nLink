@@ -8,6 +8,7 @@ const clockMode = process.env.NLINK_FIXTURE_RETRY_CLOCK;
 const delayBulkReady = process.env.NLINK_FIXTURE_DELAY_BULK_READY === '1';
 const tlsOnlyRpc = process.env.NLINK_FIXTURE_TLS_ONLY_RPC;
 const unreadyRpc = process.env.NLINK_FIXTURE_UNREADY_RPC;
+const reconnectRpc = process.env.NLINK_FIXTURE_RECONNECT_RPC;
 const retryClock = ['1', 'summary'].includes(clockMode) ? require('node:test').mock.timers : null;
 retryClock?.enable({ apis: clockMode === 'summary'
   ? ['Date', 'setTimeout', 'setInterval'] : ['Date', 'setTimeout'], now: Date.now() });
@@ -30,7 +31,15 @@ const rejectAllSubclients = new Set(['rr-reject-all.fixture', 'rr-fanout-refused
 exports.MultiClient = class extends EventEmitter {
   constructor({ identifier, rpcServerAddr, seedRPCServerAddr, tls }) {
     super();
-    if (tlsOnlyRpc || unreadyRpc) {
+    if (reconnectRpc) {
+      // Old plain, replacement plain, then only the replacement may try TLS.
+      const attempt = Math.floor(bootstrapClients++ / 3);
+      const peer = attempt === 0 ? 'original' : 'replacement';
+      if (attempt > 2 || identifier !== peer + ['', '-media', '-bulk'][nextLane] ||
+          rpcServerAddr !== reconnectRpc || seedRPCServerAddr !== reconnectRpc || tls !== (attempt === 2))
+        throw new Error('Unexpected fixture reconnect bootstrap');
+      this.withholdReady = !tls;
+    } else if (tlsOnlyRpc || unreadyRpc) {
       // Three clients per attempt: A plain, A TLS, then (only if A stays unready) B plain.
       const attempt = Math.floor(bootstrapClients++ / 3);
       const expectedRpc = attempt === 2 ? 'https://rpc-b.test' : (unreadyRpc || tlsOnlyRpc);
@@ -102,7 +111,7 @@ exports.MultiClient = class extends EventEmitter {
   }
   subscribe(topic) {
     if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
-      if (tlsOnlyRpc || unreadyRpc) {
+      if (tlsOnlyRpc || unreadyRpc || reconnectRpc) {
         // Let the bridge's async fallback finish between the timeout and the next sample.
         return (async () => {
           for (let elapsed = 0; elapsed < 2000; elapsed += 500) {
