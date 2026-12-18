@@ -113,6 +113,9 @@ const (
 	pacedBC drainPattern = iota
 	pacedBCD
 	burstBCD
+	retryInner
+	retryMulti
+	retryDrain
 )
 
 func TestSDKReceiveDrain(t *testing.T) { testDrain(t, pacedBC) }
@@ -120,6 +123,12 @@ func TestSDKReceiveDrain(t *testing.T) { testDrain(t, pacedBC) }
 func TestSDKReceiveOverflow(t *testing.T) { testDrain(t, pacedBCD) }
 
 func TestSDKReceiveBurst(t *testing.T) { testDrain(t, burstBCD) }
+
+func TestSDKReceiveRetry(t *testing.T) {
+	t.Run("inner", func(t *testing.T) { testDrain(t, retryInner) })
+	t.Run("multiclient", func(t *testing.T) { testDrain(t, retryMulti) })
+	t.Run("drain", func(t *testing.T) { testDrain(t, retryDrain) })
+}
 
 func testDrain(t *testing.T, pattern drainPattern) {
 	v := readIdentityVectors(t)
@@ -138,8 +147,11 @@ func testDrain(t *testing.T, pattern drainPattern) {
 	}
 	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(sender.PrivKey()))
 	actions := []string{"drain", "reconnect", "shutdown"}
-	if pattern != pacedBC {
+	switch pattern {
+	case pacedBCD, burstBCD:
 		actions = append(actions, "disconnect", "close")
+	case retryInner, retryMulti, retryDrain:
+		actions = []string{"drain"}
 	}
 	for i, lane := range readSendVectors(t) {
 		for _, action := range actions {
@@ -245,14 +257,15 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 	if !bytes.Equal(out.Bytes(), a[:7]) {
 		t.Fatal("A did not block inside its header")
 	}
-	var b, c []byte
+	var b, c, retry []byte
 	var rejected drainOverflow
-	if pattern == burstBCD {
-		b, c = wantFrame('B'), wantFrame('C')
-		rejected = checkBurst(t, current, src, data, packet)
-	} else {
+	switch pattern {
+	case pacedBC, pacedBCD:
 		b = inject('B')
 		c = inject('C')
+	default:
+		b, c = wantFrame('B'), wantFrame('C')
+		rejected, retry = checkBurst(t, current, src, data, packet, pattern)
 	}
 	if cap(current.queue) != 2 || len(current.queue) != 2 || !bytes.Equal(out.Bytes(), a[:7]) || current.overflow != rejected || diag.Len() != 0 {
 		t.Fatal("expected B and C queued behind the blocked A")
@@ -288,6 +301,11 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 			t.Fatal("expected exactly B then C after A")
 		}
 		out.Reset()
+		switch pattern {
+		case retryInner, retryMulti, retryDrain:
+			checkRetry(t, current, retry, pattern, src, data, out, wantFrame('D'))
+			out.Reset()
+		}
 	case "reconnect":
 		connected("replacement")
 		if old.queue != nil || !old.mc.IsClosed() || !old.mc.GetDefaultClient().IsClosed() {

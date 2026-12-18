@@ -340,13 +340,15 @@ Overflow alone emitted no disconnect. Separately injected disconnect and close c
 
 Normal release produced A → B → C, then fresh E with exact source and bytes. Separate control and optional-lane loss checks kept the same rules as paced overflow. Reconnect and shutdown completed A but suppressed retired B/C and joined both workers. Only the replacement delivered E after reconnect.
 
+**Go [same-ID retry after drain](../tools/nkn-bridge-go/testdata/identity/retry_test.go) (fixture only):** Nine separate cases forced each loss point on control, media and bulk. After A → B → C reached stdout and the queues emptied, the fixture replayed the identical encrypted D on the same connection. The SDK decrypted the retry once in every case. After inner-client loss, D reached stdout exactly once. After MultiClient or drain loss, the SDK had already cached D's ID and suppressed the retry before the drain. A fresh E arrived once in every case. The fixture checked source and binary bytes throughout. This covers an immediate retry while cached IDs remain valid, not automatic recovery.
+
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
-go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst)$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst|Retry)$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.

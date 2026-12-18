@@ -12,16 +12,8 @@ import (
 	nkn "github.com/nknorg/nkn-sdk-go"
 )
 
-// A has reached stdout and both SDK receivers are waiting with one free slot.
-// B can hand off directly and C can buffer. D can hit either SDK queue or
-// reach the full drain. Don't impose a schedule by waiting between packets.
-func checkBurst(t *testing.T, lane *drainLane, src string, data []byte, packet func(byte) []byte) drainOverflow {
+func writeBurst(t *testing.T, lane *drainLane, packet func(byte) []byte) {
 	t.Helper()
-	inner, outer := lane.mc.GetDefaultClient().OnMessage, lane.mc.OnMessage
-	if inner.Callback != nil || outer.Callback != nil {
-		t.Fatal("burst requires both native SDK receive queues")
-	}
-
 	// Three complete unmasked server WebSocket frames in one net.Pipe write.
 	// Separate WriteMessage calls would rendezvous with the SDK between frames.
 	var wire []byte
@@ -34,7 +26,19 @@ func checkBurst(t *testing.T, lane *drainLane, src string, data []byte, packet f
 		wire = binary.BigEndian.AppendUint16(wire, uint16(len(p)))
 		wire = append(wire, p...)
 	}
+	if n, err := lane.ws.UnderlyingConn().Write(wire); err != nil || n != len(wire) {
+		t.Fatalf("burst write: %d/%d bytes, err=%v", n, len(wire), err)
+	}
+}
 
+// The unpaced burst can lose D at any of the three boundaries. The retry
+// cases force each boundary separately but must pass the same loss checks.
+func checkBurst(t *testing.T, lane *drainLane, src string, data []byte, packet func(byte) []byte, pattern drainPattern) (drainOverflow, []byte) {
+	t.Helper()
+	inner, outer := lane.mc.GetDefaultClient().OnMessage, lane.mc.OnMessage
+	if inner.Callback != nil || outer.Callback != nil {
+		t.Fatal("expected native SDK receive queues")
+	}
 	var read []byte
 	lane.observe = func(msg *nkn.Message) {
 		tag := byte('B' + len(read))
@@ -49,12 +53,15 @@ func checkBurst(t *testing.T, lane *drainLane, src string, data []byte, packet f
 	defer func() { lane.observe = nil }()
 
 	// v1.4.8 logs the same warning on either full channel. Scope observation
-	// to this nonparallel burst; neither SDK receiver is replaced.
+	// to this nonparallel case. The queue under pressure is always native.
 	var warnings bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(io.MultiWriter(log.Writer(), &warnings))
-	if n, err := lane.ws.UnderlyingConn().Write(wire); err != nil || n != len(wire) {
-		t.Fatalf("burst write: %d/%d bytes, err=%v", n, len(wire), err)
+	var retry []byte
+	if pattern == burstBCD {
+		writeBurst(t, lane, packet)
+	} else {
+		retry = forceDrop(t, lane, packet, pattern)
 	}
 	synctest.Wait()
 	if len(inner.C) != 0 || len(outer.C) != 0 {
@@ -73,16 +80,23 @@ func checkBurst(t *testing.T, lane *drainLane, src string, data []byte, packet f
 	}
 	drops := bytes.Count(warnings.Bytes(), []byte("Message channel full, discarding msg..."))
 	var rejected drainOverflow
+	var loss drainPattern
 	switch {
 	case string(cached) == "ABC" && string(read) == "BC" && drops == 1:
+		loss = retryInner
 		t.Log("BCD: client discarded D, drain accepted BC")
 	case string(cached) == "ABCD" && string(read) == "BC" && drops == 1:
+		loss = retryMulti
 		t.Log("BCD: MultiClient discarded D, drain accepted BC")
 	case string(cached) == "ABCD" && string(read) == "BCD" && drops == 0:
+		loss = retryDrain
 		rejected = drainOverflow{count: 1, bytes: len(data) + 1, lastID: [8]byte{7: 'D'}}
 		t.Log("BCD: no SDK discard, drain accepted BC and rejected D")
 	default:
 		t.Fatalf("unaccounted burst: cached=%s drain intake=%s SDK discards=%d", cached, read, drops)
 	}
-	return rejected
+	if pattern != burstBCD && loss != pattern {
+		t.Fatal("D did not hit the requested loss boundary")
+	}
+	return rejected, retry
 }
