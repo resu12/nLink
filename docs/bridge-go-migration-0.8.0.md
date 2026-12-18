@@ -283,6 +283,17 @@ With `fallbackDelayMs` omitted and preflight enabled, both fixtures kept the rep
 
 **Reconnect before RPC fallback (offline only):** At 2,000 ms a new connection to the same RPC replaced the unready original. Neither Node nor Go retried at the old 2,500 ms deadline. Only the replacement retried over TLS at 4,500 ms and became ready once. Go kept the replacement’s three plain lanes open through 4,499 ms and replaced them at 4,500 ms. At 2/4/6/8 s both fixtures reported `0/0/1/0` fallback attempts and no payload traffic.
 
+**SDK identity (offline only):** Node SDK 1.3.6 and Go SDK v1.4.8 matched one public key and all 24 control/media/bulk addresses in the [eight shared vectors](../tools/nkn-bridge-go/testdata/identity/vectors.json). The synthetic seed is the byte sequence 0 through 31. Blank control identifiers yield the bare public key; the other lanes default to `nlink-media` and `nlink-bulk`. Existing suffixes match case-insensitively without changing the original casing: `Peer-MeDiA` becomes `Peer-MeDiA-media-client` on media.
+
+The Node bridge decodes `seedBase64` and uses the SDK’s real `Key` and `MultiClient` with a key-only client in place of transport. Go injects an SDK account into the stdio fixture and uses the same `address.MakeAddressString` as `NewMultiClient`, without starting it. This does not test production Go seed loading or network readiness. To repeat with the locked Node dependencies installed locally and the pinned Go modules cached, run Node then Go from the repository root. The test-only workspace reuses the sidecar’s SDK pin without changing the bridge module.
+
+```powershell
+node tools/nkn-bridge-go/testdata/identity/node.cjs
+$env:GOPROXY = 'off'
+$env:GOTOOLCHAIN = 'local'
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -run '^TestSDKIdentity$' .
+```
+
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 
 Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms to enter in order; reconnect gives an already-admitted entry the same grace to finish inline. Neither is a delivery timeout. If entry still blocks, reconnect closes the old control lane and joins its worker before acknowledging the replacement. Close-only fake lanes exercised a blocked head, a blocked follower, and a head blocked during publication. In each case, the trailing frame made zero old SDK calls and the replacement sent once.

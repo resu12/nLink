@@ -1,0 +1,13 @@
+{
+  "publicKey": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "cases": [
+    { "input": "peer", "lanes": ["peer", "peer-media", "peer-bulk"] },
+    { "input": "", "lanes": ["", "nlink-media", "nlink-bulk"] },
+    { "input": " \t ", "lanes": ["", "nlink-media", "nlink-bulk"] },
+    { "input": "  Family.Peer  ", "lanes": ["Family.Peer", "Family.Peer-media", "Family.Peer-bulk"] },
+    { "input": "peer-media", "lanes": ["peer-media", "peer-media-media-client", "peer-media-bulk"] },
+    { "input": "peer-bulk", "lanes": ["peer-bulk", "peer-bulk-media", "peer-bulk-bulk-client"] },
+    { "input": " Peer-MeDiA ", "lanes": ["Peer-MeDiA", "Peer-MeDiA-media-client", "Peer-MeDiA-bulk"] },
+    { "input": " Peer-BULK ", "lanes": ["Peer-BULK", "Peer-BULK-media", "Peer-BULK-bulk-client"] }
+  ]
+}
