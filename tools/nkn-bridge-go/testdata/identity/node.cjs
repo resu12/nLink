@@ -8,6 +8,7 @@ const { publicKey, publicKeyB, cases, seedErrors } = require('./vectors.json');
 // Public test vectors only. Never read a wallet, identity file or user-supplied seed.
 const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
 const seedB = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 32));
+const staleBulk = process.argv.includes('--stale-bulk');
 
 if (require.main !== module) {
   // Preload in the child only. Keep the actual SDK Key and MultiClient address
@@ -17,25 +18,108 @@ if (require.main !== module) {
   const sdk = createRequire(load.resolve('nkn-sdk'));
   assert.equal(sdk('../package.json').version, '1.3.6');
   const { Key } = sdk('./common');
+  const held = new Map();
   class KeyOnlyClient {
     constructor(options) {
       this.key = new Key(options.seed);
       assert.equal(this.key.publicKey, options.seed === seedB.toString('hex') ? publicKeyB : publicKey);
+      this.identifier = options.identifier;
+      this.closed = false;
     }
-    onConnect(handler) { setImmediate(handler); }
+    onConnect(handler) {
+      // MultiClient needs only one subclient. Hold all bulk signals and release
+      // just the original client's pending callback for the specified key.
+      if (staleBulk && this.identifier.endsWith('peer-bulk')) {
+        if (this.identifier === 'peer-bulk') held.set(this.key.publicKey, { client: this, handler });
+        return;
+      }
+      setImmediate(handler);
+    }
     onConnectFailed() {}
     onMessage() {}
     onWsError() {}
-    close() {}
+    close() { this.closed = true; }
   }
   sdk('./client/client').default = KeyOnlyClient;
   assert.equal(load('nkn-sdk').Client, KeyOnlyClient);
+  if (staleBulk) {
+    const clock = require('node:test').mock.timers;
+    clock.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.now() });
+    process.on('message', step => {
+      if (step !== 'sample') {
+        const key = step === 'release-A' ? publicKey : publicKeyB;
+        const { client, handler } = held.get(key);
+        assert.equal(client.closed, step === 'release-A');
+        held.delete(key);
+        handler();
+      }
+      // Let the real SDK's Promise.any and bridge callbacks settle before sampling.
+      setImmediate(() => clock.tick(2000));
+    });
+  }
 } else {
-  check().catch(() => {
+  (staleBulk ? checkStaleBulk() : check()).catch(() => {
     // Never print a child record, command, or assertion diff containing seed material.
     console.error('Offline identity check failed.');
     process.exitCode = 1;
   });
+}
+
+async function checkStaleBulk() {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { createInterface } = require('node:readline');
+  const child = spawn(process.execPath, ['--require', __filename, bridge, '--stale-bulk'], {
+    env: { ...process.env, NLINK_BRIDGE_FAKE_NKN_RUNTIME: '0' },
+    stdio: ['pipe', 'pipe', 'pipe', 'ipc'], timeout: 20000, windowsHide: true
+  });
+  const exit = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  let diagnostics = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
+  const secrets = [seed, seedB].flatMap(s => [s.toString('base64').slice(0, -1), s.toString('hex'), s.toString('hex').toUpperCase()]);
+  const connect = (id, value) => child.stdin.write(JSON.stringify({
+    cmd: 'connect', id, connectId: id, identifier: 'peer', seedBase64: value.toString('base64')
+  }) + '\n');
+  const acks = [], samples = [], ready = [];
+  try {
+    connect('A', seed);
+    for await (const line of lines) {
+      assert.ok(!secrets.some(s => line.includes(s)));
+      const r = JSON.parse(line);
+      assert.notEqual(r.event, 'error');
+      if (r.event === 'ok') {
+        assert.equal(r.cmd, 'connect');
+        acks.push(r.id);
+        child.send('sample');
+      } else if (r.event === 'ready') {
+        ready.push({ phase: samples.length, record: r });
+      } else if (r.event === 'bridge_transport_health_summary') {
+        assert.equal(r.connect_id, samples.length ? 'B' : 'A');
+        samples.push([r.control_ready, r.media_ready, r.bulk_ready, r.ready_emitted]);
+        if (samples.length < 3) assert.deepEqual(samples.at(-1), [1, 1, 0, 0]);
+        if (samples.length === 1) connect('B', seedB);
+        else if (samples.length === 2) child.send('release-A');
+        else if (samples.length === 3) child.send('release-B');
+        else child.stdin.end('{"cmd":"shutdown"}\n');
+      }
+    }
+    assert.equal((await exit)[0], 0);
+    assert.ok(!secrets.some(s => diagnostics.includes(s)));
+    assert.deepEqual(acks, ['A', 'B']);
+    assert.equal(samples.length, 4);
+    assert.equal(ready.length, 1);
+    const { phase, record: r } = ready[0];
+    assert.equal(r.connectId, 'B');
+    assert.deepEqual([r.controlAddress, r.mediaAddress, r.bulkAddress], cases[0].lanes.map(id => id + '.' + publicKeyB));
+    assert.equal(r.address, r.controlAddress);
+    console.log(`Node: bulk flags ${samples.map(s => s[2]).join('/')}; one ready with B addresses after ${['start', 'replacement', 'release-A', 'release-B'][phase]}; no seed echoes.`);
+    assert.deepEqual(samples[2], [1, 1, 0, 0]);
+    assert.deepEqual(samples[3], [1, 1, 1, 1]);
+    assert.equal(phase, 3);
+  } finally {
+    child.stdin.destroy();
+  }
 }
 
 async function check() {

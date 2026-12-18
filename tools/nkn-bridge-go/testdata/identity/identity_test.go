@@ -54,17 +54,20 @@ type vector struct {
 	publicKey string
 }
 
-func TestSDKIdentity(t *testing.T) {
+type identityVectors struct {
+	PublicKey  string
+	PublicKeyB string
+	Cases      []vector
+	SeedErrors map[string]string
+}
+
+func readIdentityVectors(t *testing.T) identityVectors {
+	t.Helper()
 	data, err := os.ReadFile("vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var vectors struct {
-		PublicKey  string
-		PublicKeyB string
-		Cases      []vector
-		SeedErrors map[string]string
-	}
+	var vectors identityVectors
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +80,10 @@ func TestSDKIdentity(t *testing.T) {
 	for i := range vectors.Cases {
 		vectors.Cases[i].publicKey = vectors.PublicKey
 	}
+	return vectors
+}
 
+func identitySeeds() ([]byte, []byte) {
 	// Construct the same inputs as Node. Only the JSON command supplies seed bytes.
 	seed := make([]byte, 32)
 	seedB := make([]byte, 32)
@@ -85,6 +91,12 @@ func TestSDKIdentity(t *testing.T) {
 		seed[i] = byte(i)
 		seedB[i] = byte(i + 32)
 	}
+	return seed, seedB
+}
+
+func TestSDKIdentity(t *testing.T) {
+	vectors := readIdentityVectors(t)
+	seed, seedB := identitySeeds()
 	h, b := hex.EncodeToString(seed), base64.StdEncoding.EncodeToString(seed)
 	hexB, base64B := hex.EncodeToString(seedB), base64.StdEncoding.EncodeToString(seedB)
 	badHex, badBase64 := strings.Repeat("g", 64), strings.Repeat("!", 44)
@@ -246,4 +258,127 @@ func TestSDKIdentity(t *testing.T) {
 		t.Fatal("extra connect response")
 	}
 	t.Logf("A -> B -> rejected -> A: 3 ACKs, 3 ready, 9 lane addresses; %d addresses per encoding, %d rejection summaries, 2 normalization cases; no seed echoes", 3*len(vectors.Cases), rejected)
+}
+
+type heldBulk struct {
+	identityLane
+	ready  func(string) error
+	closed bool
+}
+
+func (l *heldBulk) Start(ready func(string) error, _ stdio.MessageCallback, _ func(bool) error) error {
+	l.ready = ready
+	return nil
+}
+
+func (l *heldBulk) Close() { l.closed = true }
+
+func TestSDKIdentityStaleBulk(t *testing.T) {
+	v := readIdentityVectors(t)
+	a, b := identitySeeds()
+	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")
+	synctest.Test(t, func(t *testing.T) {
+		var bulk []*heldBulk
+		bind := func(seed []byte) (func(string) stdio.Lane, error) {
+			lanes, err := identityLanes(seed)
+			if err != nil {
+				return nil, err
+			}
+			return func(id string) stdio.Lane {
+				lane := lanes(id)
+				if id != "peer-bulk" {
+					return lane
+				}
+				held := &heldBulk{identityLane: lane.(identityLane)}
+				bulk = append(bulk, held)
+				return held
+			}, nil
+		}
+		reader, input := io.Pipe()
+		var out bytes.Buffer
+		var diag diagnostics
+		done := make(chan error, 1)
+		go func() { done <- stdio.RunIdentityFixture(reader, &out, &diag, bind) }()
+		defer func() {
+			input.Close()
+			if err := <-done; err != nil {
+				t.Error("identity fixture failed")
+			}
+			for _, seed := range [][]byte{a, b} {
+				h := hex.EncodeToString(seed)
+				for _, secret := range []string{h, strings.ToUpper(h), base64.RawStdEncoding.EncodeToString(seed)} {
+					if bytes.Contains(out.Bytes(), []byte(secret)) || bytes.Contains(diag.Bytes(), []byte(secret)) {
+						t.Error("seed echoed in protocol or diagnostics")
+					}
+				}
+			}
+		}()
+		enc := json.NewEncoder(input)
+		for i, phase := range []string{"connect-A", "connect-B", "release-A", "release-B"} {
+			start := out.Len()
+			id := "B"
+			if i == 0 {
+				id = "A"
+			}
+			if i < 2 {
+				seed := [][]byte{a, b}[i]
+				if err := enc.Encode(map[string]string{"cmd": "connect", "id": id, "connectId": id,
+					"identifier": "peer", "seedBase64": base64.StdEncoding.EncodeToString(seed)}); err != nil {
+					t.Fatal("connect encoding failed")
+				}
+			} else {
+				if len(bulk) != 2 || !bulk[0].closed || bulk[1].closed ||
+					bulk[0].addr != "peer-bulk."+v.PublicKey || bulk[1].addr != "peer-bulk."+v.PublicKeyB {
+					t.Fatal("expected retired A and current B bulk lanes")
+				}
+				lane := bulk[i-2]
+				if lane.ready == nil || lane.ready(lane.addr) != nil {
+					t.Fatalf("%s: bulk callback failed", phase)
+				}
+			}
+			synctest.Wait()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			dec := json.NewDecoder(bytes.NewReader(out.Bytes()[start:]))
+			acks, ready, ticks := 0, 0, 0
+			for {
+				var r map[string]any
+				if err := dec.Decode(&r); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal("invalid fixture output")
+				}
+				switch r["event"] {
+				case "error", "disconnected":
+					t.Fatalf("%s: unexpected rejection or loss", phase)
+				case "ok":
+					acks++
+					if r["cmd"] != "connect" || r["id"] != id {
+						t.Fatalf("%s: wrong ACK", phase)
+					}
+				case "ready":
+					ready++
+					if r["connectId"] != "B" || r["address"] != r["controlAddress"] ||
+						r["controlAddress"] != "peer."+v.PublicKeyB || r["mediaAddress"] != "peer-media."+v.PublicKeyB ||
+						r["bulkAddress"] != "peer-bulk."+v.PublicKeyB {
+						t.Fatalf("%s: wrong ready identity", phase)
+					}
+				case "bridge_transport_health_summary":
+					ticks++
+					want := 0.0
+					if phase == "release-B" {
+						want = 1
+					}
+					if r["connect_id"] != id || r["control_ready"] != 1.0 || r["media_ready"] != 1.0 ||
+						r["bulk_ready"] != want || r["ready_emitted"] != want {
+						t.Fatalf("%s: unexpected lane readiness", phase)
+					}
+				}
+			}
+			if ticks != 1 || acks != []int{1, 1, 0, 0}[i] || ready != []int{0, 0, 0, 1}[i] {
+				t.Fatalf("%s: %d health ticks, %d ACKs, %d ready events", phase, ticks, acks, ready)
+			}
+		}
+		t.Log("bulk flags 0/0/0/1; one ready with B addresses only after release-B")
+	})
 }
