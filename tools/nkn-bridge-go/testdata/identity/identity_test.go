@@ -49,8 +49,9 @@ func identityLanes(seed []byte) (func(string) stdio.Lane, error) {
 }
 
 type vector struct {
-	Input string
-	Lanes []string
+	Input     string
+	Lanes     []string
+	publicKey string
 }
 
 func TestSDKIdentity(t *testing.T) {
@@ -60,6 +61,7 @@ func TestSDKIdentity(t *testing.T) {
 	}
 	var vectors struct {
 		PublicKey  string
+		PublicKeyB string
 		Cases      []vector
 		SeedErrors map[string]string
 	}
@@ -69,13 +71,22 @@ func TestSDKIdentity(t *testing.T) {
 	if len(vectors.Cases) == 0 {
 		t.Fatal("no identity vectors")
 	}
+	if vectors.PublicKeyB == "" || vectors.PublicKeyB == vectors.PublicKey {
+		t.Fatal("expected a distinct second public key")
+	}
+	for i := range vectors.Cases {
+		vectors.Cases[i].publicKey = vectors.PublicKey
+	}
 
 	// Construct the same inputs as Node. Only the JSON command supplies seed bytes.
 	seed := make([]byte, 32)
+	seedB := make([]byte, 32)
 	for i := range seed {
 		seed[i] = byte(i)
+		seedB[i] = byte(i + 32)
 	}
 	h, b := hex.EncodeToString(seed), base64.StdEncoding.EncodeToString(seed)
+	hexB, base64B := hex.EncodeToString(seedB), base64.StdEncoding.EncodeToString(seedB)
 	badHex, badBase64 := strings.Repeat("g", 64), strings.Repeat("!", 44)
 	type request struct {
 		test      vector
@@ -85,6 +96,8 @@ func TestSDKIdentity(t *testing.T) {
 	rpcs := []string{"https://rpc-a.test", "https://rpc-b.test"}
 	rpcKeys := []string{"abaaf283", "6a213cc8"}
 	first := vectors.Cases[0]
+	second := first
+	second.publicKey = vectors.PublicKeyB
 	malformed := []request{
 		{first, map[string]string{"seedHex": h, "seedBase64": b}, "conflict"},
 		{first, map[string]string{"seedHex": badHex, "seedBase64": badBase64}, "conflict"},
@@ -93,10 +106,14 @@ func TestSDKIdentity(t *testing.T) {
 		{first, map[string]string{"seedBase64": badBase64}, "invalidBase64"},
 	}
 	requests := []request{
-		// Each SDK rejection consumes A; the next valid connect must select B.
+		// Same identifier, A -> B -> rejected -> A. Only the seed changes identity.
+		{first, map[string]string{"seedBase64": b}, ""},
+		{second, map[string]string{"seedBase64": base64B}, ""},
+		{first, map[string]string{"seedBase64": base64.StdEncoding.EncodeToString(append(seed, 32))}, "wrongSize"},
+		{first, map[string]string{"seedBase64": b}, ""},
+		// Each SDK rejection consumes RPC A; the next valid connect must select RPC B.
 		{first, map[string]string{"seedHex": hex.EncodeToString(seed[:31])}, "wrongSize"},
 		{first, map[string]string{"seedHex": " " + strings.ToUpper(h) + " ", "seedBase64": ""}, ""},
-		{first, map[string]string{"seedBase64": base64.StdEncoding.EncodeToString(append(seed, 32))}, "wrongSize"},
 		{first, map[string]string{"seedBase64": "!" + strings.TrimSuffix(b, "="), "seedHex": ""}, ""},
 	}
 	// Follow every early rejection with a valid connect so two skipped turns can't cancel out.
@@ -115,7 +132,7 @@ func TestSDKIdentity(t *testing.T) {
 
 	var out bytes.Buffer
 	var diag diagnostics
-	secrets := []string{strings.ToUpper(h), strings.TrimSuffix(b, "=")}
+	secrets := []string{strings.ToUpper(h), strings.TrimSuffix(b, "="), hexB, strings.ToUpper(hexB), strings.TrimSuffix(base64B, "=")}
 	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")
 	synctest.Test(t, func(t *testing.T) {
 		reader, input := io.Pipe()
@@ -198,8 +215,12 @@ func TestSDKIdentity(t *testing.T) {
 			last := (selections - 1) % len(rpcs)
 			if health["event"] != "bridge_transport_health_summary" || health["connect_id"] != id ||
 				health["connect_key"] != hex.EncodeToString(key[:4]) || health["selected_rpc"] != rpcs[last] ||
-				health["selected_rpc_key"] != rpcKeys[last] || health["selected_rpc_stage"] != "initial" || health["ready_emitted"] != 0.0 {
+				health["selected_rpc_key"] != rpcKeys[last] || health["selected_rpc_stage"] != "initial" {
 				t.Fatalf("unexpected rejected-attempt health for request %d", i)
+			}
+			if health["ready_emitted"] != 0.0 || health["client_ready_age_ms"] != -1.0 ||
+				health["control_ready"] != 0.0 || health["media_ready"] != 0.0 || health["bulk_ready"] != 0.0 {
+				t.Fatalf("stale readiness after rejected request %d", i)
 			}
 			rejected++
 			continue
@@ -212,7 +233,7 @@ func TestSDKIdentity(t *testing.T) {
 			t.Fatalf("unexpected ready for request %d", i)
 		}
 		for j, field := range []string{"controlAddress", "mediaAddress", "bulkAddress"} {
-			want := vectors.PublicKey
+			want := req.test.publicKey
 			if req.test.Lanes[j] != "" {
 				want = req.test.Lanes[j] + "." + want
 			}
@@ -224,5 +245,5 @@ func TestSDKIdentity(t *testing.T) {
 	if next() != nil {
 		t.Fatal("extra connect response")
 	}
-	t.Logf("%d addresses per encoding, %d rejection summaries, 2 normalization cases; IDs, keys and RPC rotation verified; no seed echoes", 3*len(vectors.Cases), rejected)
+	t.Logf("A -> B -> rejected -> A: 3 ACKs, 3 ready, 9 lane addresses; %d addresses per encoding, %d rejection summaries, 2 normalization cases; no seed echoes", 3*len(vectors.Cases), rejected)
 }
