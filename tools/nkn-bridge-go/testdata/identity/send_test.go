@@ -54,9 +54,8 @@ func (l *sdkSendLane) BeginDirectSend(dst string, data []byte, noReply bool) (fu
 	return nil, err
 }
 
-func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSendLane {
+func openSDKPipe(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string) (*nkn.MultiClient, *websocket.Conn) {
 	t.Helper()
-	cfg := nkn.GetDefaultClientConfig()
 	cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
 	cfg.ConnectRetries, cfg.RPCConcurrency = 1, 1
 	cfg.HttpDialContext = func(context.Context, string, string) (net.Conn, error) {
@@ -121,6 +120,12 @@ func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSen
 	case <-time.After(2 * time.Second):
 		t.Fatal("offline SDK did not become ready")
 	}
+	return mc, ws
+}
+
+func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSendLane {
+	t.Helper()
+	mc, ws := openSDKPipe(t, nkn.GetDefaultClientConfig(), account, id, nodeKey)
 	lane := &sdkSendLane{identityLane{mc.Address()}, mc, make(chan []byte, 1)}
 	go func() {
 		defer close(lane.packet)
@@ -130,6 +135,19 @@ func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSen
 		}
 	}()
 	return lane
+}
+
+type sendVector struct{ Channel, Sender, Recipient, Hex string }
+
+func readSendVectors(t *testing.T) []sendVector {
+	t.Helper()
+	var sends []sendVector
+	raw, err := os.ReadFile("send-vectors.json")
+	if err != nil || json.Unmarshal(raw, &sends) != nil || len(sends) != 3 ||
+		sends[0].Channel != "control" || sends[1].Channel != "media" || sends[2].Channel != "bulk" {
+		t.Fatal("invalid send vectors")
+	}
+	return sends
 }
 
 func TestSDKSendParity(t *testing.T) {
@@ -148,11 +166,7 @@ func TestSDKSendParity(t *testing.T) {
 		t.Fatal("invalid sender public key")
 	}
 	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(receiver.PrivKey()))
-	var sends []struct{ Channel, Sender, Recipient, Hex string }
-	raw, err := os.ReadFile("send-vectors.json")
-	if err != nil || json.Unmarshal(raw, &sends) != nil || len(sends) != 3 {
-		t.Fatal("invalid send vectors")
-	}
+	sends := readSendVectors(t)
 
 	lanes := make(map[string]*sdkSendLane)
 	var input, out bytes.Buffer
@@ -199,23 +213,32 @@ func TestSDKSendParity(t *testing.T) {
 		if cache.Elem().FieldByName("items").Len() != 0 {
 			t.Fatalf("%s registered a reply waiter", send.Channel)
 		}
-		var frame pb.ClientMessage
-		var outbound pb.OutboundMessage
-		if proto.Unmarshal(<-lane.packet, &frame) != nil || frame.MessageType != pb.ClientMessageType_OUTBOUND_MESSAGE ||
-			proto.Unmarshal(frame.Message, &outbound) != nil || len(outbound.Payloads) != 1 ||
-			!slices.Equal(outbound.Dests, []string{send.Recipient + "." + v.PublicKeyB}) {
-			t.Fatalf("%s: wrong destination or frame", send.Channel)
-		}
-		var envelope payloads.Message
-		if proto.Unmarshal(outbound.Payloads[0], &envelope) != nil || !envelope.Encrypted || len(envelope.Nonce) != 24 {
-			t.Fatalf("%s: expected encrypted envelope", send.Channel)
-		}
-		clear, ok := box.Open(nil, envelope.Payload, (*[24]byte)(envelope.Nonce), pub, priv)
-		var payload payloads.Payload
-		if !ok || proto.Unmarshal(clear, &payload) != nil || payload.Type != payloads.PayloadType_BINARY ||
+		payload := decryptOutbound(t, <-lane.packet, send.Recipient+"."+v.PublicKeyB, pub, priv)
+		if payload.Type != payloads.PayloadType_BINARY ||
 			!payload.NoReply || hex.EncodeToString(payload.Data) != send.Hex {
 			t.Fatalf("%s: invalid decrypted payload or missing NoReply", send.Channel)
 		}
 	}
 	t.Log("Go: control/media/bulk encrypted, exact destinations and bytes, noReply=true, no waiters; wire NoReply=true/true/true")
+}
+
+func decryptOutbound(t *testing.T, data []byte, destination string, pub, priv *[32]byte) *payloads.Payload {
+	t.Helper()
+	var frame pb.ClientMessage
+	var outbound pb.OutboundMessage
+	if proto.Unmarshal(data, &frame) != nil || frame.MessageType != pb.ClientMessageType_OUTBOUND_MESSAGE ||
+		proto.Unmarshal(frame.Message, &outbound) != nil || len(outbound.Payloads) != 1 ||
+		!slices.Equal(outbound.Dests, []string{destination}) {
+		t.Fatal("wrong destination or frame")
+	}
+	var envelope payloads.Message
+	if proto.Unmarshal(outbound.Payloads[0], &envelope) != nil || !envelope.Encrypted || len(envelope.Nonce) != 24 {
+		t.Fatal("expected encrypted envelope")
+	}
+	clear, ok := box.Open(nil, envelope.Payload, (*[24]byte)(envelope.Nonce), pub, priv)
+	var payload payloads.Payload
+	if !ok || proto.Unmarshal(clear, &payload) != nil {
+		t.Fatal("invalid encrypted payload")
+	}
+	return &payload
 }

@@ -320,6 +320,18 @@ $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Pat
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKSendParity$' .
 ```
 
+**SDK receive and automatic ACKs (offline):** The [Node](../tools/nkn-bridge-go/testdata/identity/receive.cjs) and [Go](../tools/nkn-bridge-go/testdata/identity/receive_test.go) fixtures injected encrypted messages into one original client per lane. Each lane received two distinct IDs, one per serialized `NoReply` value, with each packet repeated once. Both SDKs delivered exactly six messages from twelve inputs, preserving the source address, ID, flag and binary bytes. Neither delivered a duplicate or wrote an unexpected reply.
+
+With no application reply, Node 1.3.6 sent one encrypted ACK per lane for `NoReply=false` (three total), each addressed to the sender with the original ID in `ReplyToId`. Go v1.4.8 sent none: receiving from its message channel does not call `Reply`. Neither SDK acknowledged `NoReply=true` or any duplicate. These are SDK ACKs, not bridge command acknowledgments or proof of peer delivery. The fixtures do not cover simultaneous arrivals across subclients or live peers.
+
+```powershell
+node tools/nkn-bridge-go/testdata/identity/receive.cjs
+$env:GOPROXY = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceiveACK$' .
+```
+
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 
 Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms to enter in order; reconnect gives an already-admitted entry the same grace to finish inline. Neither is a delivery timeout. If entry still blocks, reconnect closes the old control lane and joins its worker before acknowledging the replacement. Close-only fake lanes exercised a blocked head, a blocked follower, and a head blocked during publication. In each case, the trailing frame made zero old SDK calls and the replacement sent once.
