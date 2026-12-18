@@ -332,13 +332,17 @@ Both `NoReply` values gave the same delivery order and exact bytes. With `false`
 
 **Bounded Go receive drain ([offline fixture](../tools/nkn-bridge-go/testdata/identity/drain_test.go)):** With one SDK slot, a reader and a separate stdout worker per tested lane, B and C filled a two-entry FIFO while stdout stopped seven bytes into A's header. Both SDK channels were empty. On release, control, media and bulk each produced exactly A → B → C with the expected source and bytes. Reconnecting with the same connect ID while blocked finished A, discarded the old B and C, then delivered only the replacement's D after its ACK and ready. Shutdown while blocked also finished A, discarded B and C, joined both workers and emitted one terminal disconnect after stdout resumed. These nine cases cover a temporary stall with two waiting messages, not sustained overload or a permanently blocked writer. The original saturation test remains unchanged.
 
+**Go receive overflow (fixture only):** In 15 additional cases, D arrived while A was blocked and B and C filled the FIFO. The drain rejected D once and recorded the count, rejected bytes and last synthetic ID in fixed-size per-lane state without waiting for stdout. Normal release delivered A → B → C, then a fresh E. Reconnect finished A, retired B and C, ignored a stale close callback and delivered E with a fresh counter. Shutdown after release joined both workers without recounting D.
+
+Overflow alone emitted no disconnect. Separately injected disconnect and close callbacks produced one protocol disconnect for control, but only a diagnostic for media or bulk; a subsequent control message still passed in both optional-lane cases. The overflow record is a test observation, not a notification to the sender or a production recovery policy.
+
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
-go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceiveDrain$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow)$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
