@@ -35,6 +35,7 @@ type drainLane struct {
 	queue        chan *nkn.Message
 	workers      sync.WaitGroup
 	overflow     drainOverflow
+	observe      func(*nkn.Message)
 	disconnected func(bool) error
 }
 
@@ -43,6 +44,9 @@ func (l *drainLane) Start(ready func(string) error, publish stdio.MessageCallbac
 	l.workers.Go(func() {
 		defer close(l.queue)
 		for msg := range l.mc.OnMessage.C {
+			if l.observe != nil {
+				l.observe(msg)
+			}
 			select {
 			case l.queue <- msg:
 			default:
@@ -103,11 +107,21 @@ func (p *controlProbe) Start(ready func(string) error, publish stdio.MessageCall
 	return ready(p.addr)
 }
 
-func TestSDKReceiveDrain(t *testing.T) { testDrain(t, false) }
+type drainPattern int
 
-func TestSDKReceiveOverflow(t *testing.T) { testDrain(t, true) }
+const (
+	pacedBC drainPattern = iota
+	pacedBCD
+	burstBCD
+)
 
-func testDrain(t *testing.T, overflow bool) {
+func TestSDKReceiveDrain(t *testing.T) { testDrain(t, pacedBC) }
+
+func TestSDKReceiveOverflow(t *testing.T) { testDrain(t, pacedBCD) }
+
+func TestSDKReceiveBurst(t *testing.T) { testDrain(t, burstBCD) }
+
+func testDrain(t *testing.T, pattern drainPattern) {
 	v := readIdentityVectors(t)
 	a, b := identitySeeds()
 	sender, err := nkn.NewAccount(a)
@@ -124,21 +138,21 @@ func testDrain(t *testing.T, overflow bool) {
 	}
 	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(sender.PrivKey()))
 	actions := []string{"drain", "reconnect", "shutdown"}
-	if overflow {
+	if pattern != pacedBC {
 		actions = append(actions, "disconnect", "close")
 	}
 	for i, lane := range readSendVectors(t) {
 		for _, action := range actions {
 			t.Run(lane.Channel+"/"+action, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					checkDrain(t, i, lane, action, overflow, v, receiver, pub, priv)
+					checkDrain(t, i, lane, action, pattern, v, receiver, pub, priv)
 				})
 			})
 		}
 	}
 }
 
-func checkDrain(t *testing.T, index int, lane sendVector, action string, overflow bool, v identityVectors, receiver *nkn.Account, pub, priv *[32]byte) {
+func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern drainPattern, v identityVectors, receiver *nkn.Account, pub, priv *[32]byte) {
 	open := func() *drainLane {
 		cfg := nkn.GetDefaultClientConfig()
 		cfg.MsgChanLen, cfg.MsgCacheCleanupInterval = 1, -1
@@ -206,34 +220,44 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, overflo
 	command("connect", "first")
 	connected("first")
 
-	// Return the exact expected stdout record, including lane and media metadata.
+	packet := func(tag byte) []byte {
+		return encryptedInbound(t, src, &payloads.Payload{
+			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, 0, tag},
+			NoReply: true, Data: append(bytes.Clone(data), tag),
+		}, pub, priv)
+	}
+	// Exact stdout record, including lane and media metadata.
+	wantFrame := func(tag byte) []byte {
+		return drainFrame(index, src, append(bytes.Clone(data), tag))
+	}
 	inject := func(tag byte) []byte {
 		t.Helper()
-		payload := append(bytes.Clone(data), tag)
-		frame := encryptedInbound(t, src, &payloads.Payload{
-			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, 0, tag},
-			NoReply: true, Data: payload,
-		}, pub, priv)
-		if err := current.ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+		if err := current.ws.WriteMessage(websocket.BinaryMessage, packet(tag)); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 		if len(current.mc.GetDefaultClient().OnMessage.C) != 0 || len(current.mc.OnMessage.C) != 0 {
 			t.Fatal("message left in SDK instead of draining")
 		}
-		return drainFrame(index, src, payload)
+		return wantFrame(tag)
 	}
 	a := inject('A')
 	if !bytes.Equal(out.Bytes(), a[:7]) {
 		t.Fatal("A did not block inside its header")
 	}
-	b := inject('B')
-	c := inject('C')
-	if cap(current.queue) != 2 || len(current.queue) != 2 || !bytes.Equal(out.Bytes(), a[:7]) || current.overflow != (drainOverflow{}) {
+	var b, c []byte
+	var rejected drainOverflow
+	if pattern == burstBCD {
+		b, c = wantFrame('B'), wantFrame('C')
+		rejected = checkBurst(t, current, src, data, packet)
+	} else {
+		b = inject('B')
+		c = inject('C')
+	}
+	if cap(current.queue) != 2 || len(current.queue) != 2 || !bytes.Equal(out.Bytes(), a[:7]) || current.overflow != rejected || diag.Len() != 0 {
 		t.Fatal("expected B and C queued behind the blocked A")
 	}
-	var rejected drainOverflow
-	if overflow {
+	if pattern == pacedBCD {
 		inject('D')
 		rejected = drainOverflow{count: 1, bytes: len(data) + 1, lastID: [8]byte{7: 'D'}}
 		if current.overflow != rejected || cap(current.queue) != 2 || len(current.queue) != 2 ||
@@ -269,7 +293,7 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, overflo
 		if old.queue != nil || !old.mc.IsClosed() || !old.mc.GetDefaultClient().IsClosed() {
 			t.Fatal("old SDK or drain still active")
 		}
-		if overflow {
+		if pattern != pacedBC {
 			if current.overflow != (drainOverflow{}) {
 				t.Fatal("replacement inherited overflow")
 			}
@@ -278,9 +302,9 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, overflo
 			}
 		}
 	}
-	if action != "shutdown" && (overflow || action == "reconnect") {
+	if action != "shutdown" && (pattern != pacedBC || action == "reconnect") {
 		tag := byte('D')
-		if overflow {
+		if pattern != pacedBC {
 			tag = 'E'
 		}
 		want := inject(tag)

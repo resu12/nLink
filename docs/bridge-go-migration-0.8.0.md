@@ -336,13 +336,17 @@ Both `NoReply` values gave the same delivery order and exact bytes. With `false`
 
 Overflow alone emitted no disconnect. Separately injected disconnect and close callbacks produced one protocol disconnect for control, but only a diagnostic for media or bulk; a subsequent control message still passed in both optional-lane cases. The overflow record is a test observation, not a notification to the sender or a production recovery policy.
 
+**Go receive [burst](../tools/nkn-bridge-go/testdata/identity/burst_test.go) (fixture only):** With stdout blocked inside A, one pipe write supplied three encrypted WebSocket frames B/C/D without waits. B and C reached the two-slot drain in all 15 cases. D was discarded exactly once. The SDK's queue-full warning, its ID cache between the two one-slot queues, and the IDs seen by the drain distinguish where D stopped. In this run the inner client, MultiClient and drain respectively discarded D in 2/1/2 control, 3/0/2 media and 3/2/0 bulk cases. The split depends on scheduling. A zero drain overflow count does not prove lossless reception.
+
+Normal release produced A → B → C, then fresh E with exact source and bytes. Separate control and optional-lane loss checks kept the same rules as paced overflow. Reconnect and shutdown completed A but suppressed retired B/C and joined both workers. Only the replacement delivered E after reconnect.
+
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
-go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow)$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst)$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
