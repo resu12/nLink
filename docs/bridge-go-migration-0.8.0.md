@@ -330,12 +330,15 @@ With no application reply, Node 1.3.6 sent one encrypted ACK per lane for `NoRep
 
 Both `NoReply` values gave the same delivery order and exact bytes. With `false`, Node sent three encrypted ACKs per lane (none for the retry); Go sent none. Neither emitted any reply with `true`. Passing this fixture records the difference, not receive parity.
 
+**Bounded Go receive drain ([offline fixture](../tools/nkn-bridge-go/testdata/identity/drain_test.go)):** With one SDK slot, a reader and a separate stdout worker per tested lane, B and C filled a two-entry FIFO while stdout stopped seven bytes into A's header. Both SDK channels were empty. On release, control, media and bulk each produced exactly A → B → C with the expected source and bytes. Reconnecting with the same connect ID while blocked finished A, discarded the old B and C, then delivered only the replacement's D after its ACK and ready. Shutdown while blocked also finished A, discarded B and C, joined both workers and emitted one terminal disconnect after stdout resumed. These nine cases cover a temporary stall with two waiting messages, not sustained overload or a permanently blocked writer. The original saturation test remains unchanged.
+
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceiveDrain$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
