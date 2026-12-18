@@ -54,7 +54,7 @@ func (l *sdkSendLane) BeginDirectSend(dst string, data []byte, noReply bool) (fu
 	return nil, err
 }
 
-func openSDKPipe(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string) (*nkn.MultiClient, *websocket.Conn) {
+func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string, subClients int) (*nkn.MultiClient, []*websocket.Conn) {
 	t.Helper()
 	cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
 	cfg.ConnectRetries, cfg.RPCConcurrency = 1, 1
@@ -75,7 +75,8 @@ func openSDKPipe(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, 
 		}()
 		return client, nil
 	}
-	sockets := make(chan *websocket.Conn, 1)
+	count := max(1, subClients)
+	sockets := make(chan *websocket.Conn, count)
 	cfg.WsDialContext = func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go func() {
@@ -94,38 +95,61 @@ func openSDKPipe(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, 
 		}()
 		return client, nil
 	}
-	// As on Node, only the unprefixed original client sends on each lane.
-	mc, err := nkn.NewMultiClient(account, id, 0, true, cfg)
+	// Either the unprefixed original alone, or only numbered subclients.
+	mc, err := nkn.NewMultiClient(account, id, subClients, subClients == 0, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws := <-sockets
+	pipes := make([]*websocket.Conn, count)
+	addresses := []string{mc.Address()}
+	if subClients > 0 {
+		addresses = make([]string, subClients)
+		for i := range addresses {
+			addresses[i] = fmt.Sprintf("__%d__.%s", i, mc.Address())
+		}
+	}
 	t.Cleanup(func() {
 		mc.Close()
-		mc.GetDefaultClient().Close()
-		ws.Close()
+		for _, client := range mc.GetClients() {
+			client.Close()
+		}
+		for _, ws := range pipes {
+			if ws != nil {
+				ws.Close()
+			}
+		}
 	})
-	if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": "0123"}); err != nil {
-		t.Fatal(err)
+	for range count {
+		ws := <-sockets
+		if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": "0123"}); err != nil {
+			t.Fatal(err)
+		}
+		var hello struct{ Action, Addr string }
+		if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" {
+			t.Fatal("invalid SDK registration")
+		}
+		// Subclients can dial in either order. Bind each socket by its registration.
+		slot := slices.Index(addresses, hello.Addr)
+		if slot < 0 || pipes[slot] != nil {
+			t.Fatal("unexpected or repeated SDK address")
+		}
+		pipes[slot] = ws
+		if err := ws.WriteJSON(map[string]any{"Action": "setClient", "Error": 0, "Result": struct{}{}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-mc.OnConnect.C:
+		case <-time.After(2 * time.Second):
+			t.Fatal("offline SDK did not become ready")
+		}
 	}
-	var hello struct{ Action, Addr string }
-	if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" || hello.Addr != mc.Address() {
-		t.Fatal("invalid SDK registration")
-	}
-	if err := ws.WriteJSON(map[string]any{"Action": "setClient", "Error": 0, "Result": struct{}{}}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-mc.OnConnect.C:
-	case <-time.After(2 * time.Second):
-		t.Fatal("offline SDK did not become ready")
-	}
-	return mc, ws
+	return mc, pipes
 }
 
 func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSendLane {
 	t.Helper()
-	mc, ws := openSDKPipe(t, nkn.GetDefaultClientConfig(), account, id, nodeKey)
+	mc, pipes := openSDKPipes(t, nkn.GetDefaultClientConfig(), account, id, nodeKey, 0)
+	ws := pipes[0]
 	lane := &sdkSendLane{identityLane{mc.Address()}, mc, make(chan []byte, 1)}
 	go func() {
 		defer close(lane.packet)

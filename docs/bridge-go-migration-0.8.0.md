@@ -322,14 +322,16 @@ go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout
 
 **SDK receive and automatic ACKs (offline):** The [Node](../tools/nkn-bridge-go/testdata/identity/receive.cjs) and [Go](../tools/nkn-bridge-go/testdata/identity/receive_test.go) fixtures injected encrypted messages into one original client per lane. Each lane received two distinct IDs, one per serialized `NoReply` value, with each packet repeated once. Both SDKs delivered exactly six messages from twelve inputs, preserving the source address, ID, flag and binary bytes. Neither delivered a duplicate or wrote an unexpected reply.
 
-With no application reply, Node 1.3.6 sent one encrypted ACK per lane for `NoReply=false` (three total), each addressed to the sender with the original ID in `ReplyToId`. Go v1.4.8 sent none: receiving from its message channel does not call `Reply`. Neither SDK acknowledged `NoReply=true` or any duplicate. These are SDK ACKs, not bridge command acknowledgments or proof of peer delivery. The fixtures do not cover simultaneous arrivals across subclients or live peers.
+With no application reply, Node 1.3.6 sent one encrypted ACK per lane for `NoReply=false` (three total), each addressed to the sender with the original ID in `ReplyToId`. Go v1.4.8 sent none: receiving from its message channel does not call `Reply`. Neither SDK acknowledged `NoReply=true` or any duplicate. These are SDK ACKs, not bridge command acknowledgments or proof of peer delivery.
+
+**Overlapping subclient copies (offline):** With only `__0__` and `__1__` connected on each lane, the fixtures held both decrypted copies of each ID before releasing them to the SDK's MultiClient handlers. Each SDK delivered six messages from twelve inputs, with the subclient prefix removed and the source, ID, flag and bytes otherwise unchanged. For `NoReply=false`, Node sent one encrypted ACK on each ready subclient to its corresponding prefixed source (six total); Go sent none. Neither sent anything for `NoReply=true` or any unexpected reply. The gate establishes overlap before deduplication, not atomicity of Go's separate cache lookup and insertion under every possible schedule.
 
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
-go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceiveACK$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap)$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
