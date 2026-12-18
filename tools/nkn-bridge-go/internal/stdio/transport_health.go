@@ -1,19 +1,54 @@
 package stdio
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
+	"strconv"
 	"sync"
 	"time"
 )
 
 const transportHealthInterval = 2 * time.Second
 
+func defaultSubclients() [3]int { return [3]int{4, 8, 4} }
+
+// Match Node's resolveSubClientTopology without changing connect validation.
+func configuredSubclients(fields map[string]json.RawMessage) [3]int {
+	counts := defaultSubclients()
+	for i, key := range [...]string{"numSubClients", "mediaNumSubClients", "bulkNumSubClients"} {
+		raw := fields[key]
+		if raw == nil {
+			continue
+		}
+		var value any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&value) != nil || value == nil {
+			continue
+		}
+		text, err := selectorText(value)
+		text = trimJSWhitespace(text)
+		if err != nil || text == "" {
+			continue
+		}
+		if n, err := strconv.ParseFloat(decimalIntegerPrefix.FindString(text), 64); err == nil {
+			counts[i] = int(max(1, min(n, 16)))
+		}
+		if i == 0 { // An explicit control value supplies both lane fallbacks.
+			counts[1], counts[2] = counts[0], counts[0]
+		}
+	}
+	return counts
+}
+
 type transportReceiveCounts struct{ messages, bytes int64 }
 
 type transportHealthWindow struct {
 	mu                   sync.Locker
 	connectID            string
+	subclients           [3]int
 	bulkMode             string
 	bulkConcurrency      int
 	framesSent           int64
@@ -29,7 +64,7 @@ type transportHealthWindow struct {
 }
 
 func newTransportHealthWindow() *transportHealthWindow {
-	return &transportHealthWindow{mu: new(sync.Mutex), bulkMode: "fanout", bulkConcurrency: defaultFanoutSlots}
+	return &transportHealthWindow{mu: new(sync.Mutex), subclients: defaultSubclients(), bulkMode: "fanout", bulkConcurrency: defaultFanoutSlots}
 }
 
 // Copy only the installed policy values; sampling never creates a queue or touches its rotation.
@@ -53,6 +88,7 @@ func (w *transportHealthWindow) retireSession(s *session) {
 	clear(w.ready[:])
 	w.readyAt = time.Time{}
 	w.sdkErrorOwner = nil
+	w.subclients = defaultSubclients()
 	if s != nil {
 		w.setBulkPolicyLocked(s.connectBulkSelection, defaultFanoutSlots)
 	}
@@ -118,6 +154,7 @@ func (w *transportHealthWindow) take() record {
 	w.mu.Lock()
 	nowMs := time.Now().UnixMilli()
 	connectID := w.connectID
+	subclients := w.subclients
 	bulkMode, bulkConcurrency := w.bulkMode, w.bulkConcurrency
 	sent, received, last := w.framesSent, w.received, w.lastReceived
 	ready, readyAt := w.ready, w.readyAt
@@ -153,6 +190,7 @@ func (w *transportHealthWindow) take() record {
 		"connect_failed_count_since_last": connectFailed, "ws_error_count_since_last": wsErrors}
 	var total transportReceiveCounts
 	for i, lane := range channels {
+		r[lane+"_subclients"] = subclients[i]
 		r[lane+"_ready"] = ready[i]
 		r[lane+"_messages_received_since_last"] = received[i].messages
 		r[lane+"_bytes_received_since_last"] = received[i].bytes

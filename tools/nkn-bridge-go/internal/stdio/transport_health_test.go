@@ -19,6 +19,25 @@ func TestFixtureTransportHealthCountsInjectedReceivesWithoutSending(t *testing.T
 	testFixtureTransportHealth(t, true)
 }
 
+func TestConfiguredSubclients(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    [3]int
+	}{
+		{`{"numSubClients":null,"NumSubClients":2}`, [3]int{4, 8, 4}},
+		{`{"numSubClients":" ","mediaNumSubClients":"12 media"}`, [3]int{4, 12, 4}},
+		{`{"numSubClients":"invalid"}`, [3]int{4, 4, 4}},
+		{`{"numSubClients":0,"mediaNumSubClients":20}`, [3]int{1, 16, 1}},
+		{`{"numSubClients":5,"mediaNumSubClients":3,"bulkNumSubClients":2,"BulkNumSubClients":9}`, [3]int{5, 3, 2}},
+	} {
+		var fields map[string]json.RawMessage
+		requireOK(t, json.Unmarshal([]byte(tc.command), &fields))
+		if got := configuredSubclients(fields); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
+
 func TestFixtureTransportHealthBulkPolicyAcrossSwitchAndReconnect(t *testing.T) {
 	t.Setenv("NLINK_NKN_BULK_SEND_MODE", "")
 	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
@@ -127,12 +146,13 @@ func TestFixtureTransportHealthTickAtFirstReconnectUnlock(t *testing.T) {
 		gate := &pauseAfterHealthUnlock{Locker: w.mu}
 		w.mu = gate
 		b.transportHealth = w
-		requireOK(t, b.connect(command{Identifier: "peer"}))
+		_, err := b.dispatch([]byte(`{"cmd":"connect","identifier":"peer","numSubClients":2,"bulkNumSubClients":3}`))
+		requireOK(t, err)
 		defer b.closeSession()
 		for _, l := range lanes {
 			requireOK(t, l.ready(l.id))
 		}
-		_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":6}`))
+		_, err = b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":6}`))
 		requireOK(t, err)
 		ticks := make(chan record, 1)
 		stop := b.startSummaryMonitor(transportHealthInterval, func() record {
@@ -164,10 +184,48 @@ func TestFixtureTransportHealthTickAtFirstReconnectUnlock(t *testing.T) {
 		}
 		check(before, 1, "round_robin", 6)
 		check(during, 0, "fanout", 4)
+		if before["control_subclients"] != 2 || before["media_subclients"] != 2 || before["bulk_subclients"] != 3 ||
+			during["control_subclients"] != 4 || during["media_subclients"] != 8 || during["bulk_subclients"] != 4 {
+			t.Fatalf("subclients not reset with readiness and policy: before %v, during %v", before, during)
+		}
+	})
+}
+
+type healthConnectStep struct {
+	members, id, key string
+	readyID          any // Legacy Go ready-event projection, independent of telemetry.
+	subclients       [3]float64
+	rejected         bool
+}
+
+func TestFixtureTransportHealthSubclientsAcrossReconnect(t *testing.T) {
+	checkHealthReconnects(t, []healthConnectStep{
+		{"", "(none)", "3c6b183d", nil, [3]float64{4, 8, 4}, false},
+		{`,"numSubClients":2,"bulkNumSubClients":3`, "(none)", "3c6b183d", nil, [3]float64{2, 2, 3}, false},
+		{"", "(none)", "3c6b183d", nil, [3]float64{4, 8, 4}, false},
+	})
+}
+
+func TestFixtureTransportHealthRejectedReconnectReportsAttemptedIdentity(t *testing.T) {
+	checkHealthReconnects(t, []healthConnectStep{
+		{`,"connectId":"attempt-A","numSubClients":2`, "attempt-A", "fc3a54c3", "attempt-A", [3]float64{2, 2, 2}, false},
+		{`,"connectId":"attempt-B","bulkSendConcurrency":{"toString":null}`, "attempt-B", "7c4d25c3", nil, [3]float64{4, 8, 4}, true},
 	})
 }
 
 func TestFixtureTransportHealthConnectIdentityAcrossReconnect(t *testing.T) {
+	defaults := [3]float64{4, 8, 4}
+	checkHealthReconnects(t, []healthConnectStep{
+		{`,"connectId":" attempt-A "`, " attempt-A ", "fc3a54c3", " attempt-A ", defaults, false},
+		{`,"connectId":"attempt-B"`, "attempt-B", "7c4d25c3", "attempt-B", defaults, false},
+		{"", "(none)", "3c6b183d", nil, defaults, false},
+		{`,"connectId":"attempt-A","ConnectID":"attempt-B"`, "attempt-A", "fc3a54c3", "attempt-B", defaults, false},
+		{`,"ConnectID":"attempt-B"`, "(none)", "3c6b183d", "attempt-B", defaults, false},
+	})
+}
+
+func checkHealthReconnects(t *testing.T, steps []healthConnectStep) {
+	t.Helper()
 	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
@@ -184,29 +242,25 @@ func TestFixtureTransportHealthConnectIdentityAcrossReconnect(t *testing.T) {
 					})
 				}()
 				defer func() { input.Close(); requireOK(t, <-done) }()
-				for i, want := range []struct {
-					members, id, key string
-					readyID          any // Legacy Go ready-event projection, independent of telemetry.
-				}{
-					{`,"connectId":" attempt-A "`, " attempt-A ", "fc3a54c3", " attempt-A "},
-					{`,"connectId":"attempt-B"`, "attempt-B", "7c4d25c3", "attempt-B"},
-					{"", "(none)", "3c6b183d", nil},
-					{`,"connectId":"attempt-A","ConnectID":"attempt-B"`, "attempt-A", "fc3a54c3", "attempt-B"},
-					{`,"ConnectID":"attempt-B"`, "(none)", "3c6b183d", "attempt-B"},
-				} {
+				for i, want := range steps {
+					prior := len(lanes)
+					wantReady := 1
+					if want.rejected {
+						wantReady = 0
+					}
 					// A map encoder would sort the lookalike before the exact key and miss the overwrite.
 					_, err := io.WriteString(input, `{"cmd":"connect","identifier":"peer","id":"request"`+want.members+"}\n")
 					requireOK(t, err)
 					synctest.Wait()
-					if len(lanes) != 3*(i+1) {
-						t.Fatalf("connect %d: got %d lanes", i+1, len(lanes))
+					if len(lanes)-prior != 3*wantReady {
+						t.Fatalf("connect %d: got %d new lanes", i+1, len(lanes)-prior)
 					}
-					for _, l := range lanes[3*i:] {
+					for _, l := range lanes[prior:] {
 						requireOK(t, l.ready(l.id))
 					}
 					time.Sleep(2 * time.Second)
 					synctest.Wait()
-					var summaries, ready int
+					var summaries, ready, rejected int
 					for dec := json.NewDecoder(&out); ; {
 						var r record
 						err := dec.Decode(&r)
@@ -220,21 +274,34 @@ func TestFixtureTransportHealthConnectIdentityAcrossReconnect(t *testing.T) {
 							if got := r["connectId"]; got != want.readyID {
 								t.Errorf("tick %d: ready connectId = %v, want %v", i+1, got, want.readyID)
 							}
-						case "error", "disconnected":
+						case "error":
+							if !want.rejected || r["cmd"] != "connect" || r["id"] != "request" {
+								t.Fatalf("unexpected error: %v", r)
+							}
+							rejected++
+						case "disconnected", "bridge_bulk_send_summary", "bulk_queue_state":
 							t.Fatalf("unexpected protocol record: %v", r)
 						case "bridge_transport_health_summary":
 							summaries++
+							if r["ready_emitted"] != float64(wantReady) {
+								t.Errorf("tick %d: ready_emitted = %v, want %d", i+1, r["ready_emitted"], wantReady)
+							}
 							if r["connect_id"] != want.id || r["connect_key"] != want.key {
 								t.Errorf("tick %d: got identity %v / %v, want %q / %s", i+1, r["connect_id"], r["connect_key"], want.id, want.key)
 							}
-							if r["sample_window_ms"] != 2000.0 || r["frames_sent_since_last"] != 0.0 ||
+							for j, lane := range channels {
+								if r[lane+"_subclients"] != want.subclients[j] {
+									t.Errorf("tick %d: want %s subclients %v, got %v", i+1, lane, want.subclients[j], r[lane+"_subclients"])
+								}
+							}
+							if r["bulk_send_concurrency"] != 4.0 || r["sample_window_ms"] != 2000.0 || r["frames_sent_since_last"] != 0.0 ||
 								r["total_messages_received_since_last"] != 0.0 || r["total_bytes_received_since_last"] != 0.0 {
-								t.Errorf("unexpected window or traffic: %v", r)
+								t.Errorf("unexpected concurrency, window or traffic: %v", r)
 							}
 						}
 					}
-					if ready != 1 || (tc.optIn == "" && summaries != 0) || (tc.optIn == "1" && summaries != 1) {
-						t.Fatalf("tick %d: got %d ready events and %d health summaries", i+1, ready, summaries)
+					if ready != wantReady || ready+rejected != 1 || (tc.optIn == "" && summaries != 0) || (tc.optIn == "1" && summaries != 1) {
+						t.Fatalf("tick %d: got %d ready, %d rejected and %d health summaries", i+1, ready, rejected, summaries)
 					}
 				}
 				for _, l := range lanes {
@@ -367,7 +434,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 						continue
 					}
 					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 27 {
+						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 30 {
 						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {

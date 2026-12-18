@@ -224,6 +224,9 @@ exports.MultiClient = class extends EventEmitter {
   }
   close() {
     this.closed = true;
+    // A rejected reconnect has no control client left to advance the summary clock via subscribe.
+    if (clockMode === 'summary' && this.addr === 'tick-after-close.fixture')
+      setImmediate(() => retryClock.tick(2000));
     if (this.holdGate) {
       for (const held of this.holdGate.values()) held.reject(new Error(`fixture ${this.lane} lane closed`));
       this.holdGate.clear();

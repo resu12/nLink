@@ -138,6 +138,7 @@ type command struct {
 	Protocol                     json.RawMessage
 	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
 	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
+	healthSubclients             [3]int          // Diagnostics only; never used to construct lanes or size queues.
 }
 
 type record = map[string]any
@@ -377,11 +378,6 @@ func (b *bridge) connect(c command) error {
 	if err := b.closeSession(); err != nil {
 		return err
 	}
-	if w := b.transportHealth; w != nil {
-		w.mu.Lock()
-		w.connectID = c.healthConnectID
-		w.mu.Unlock()
-	}
 	if retired != nil && retired.bulk != nil && retired.bulk.counts != (bulkSendCounts{}) {
 		if err := b.emit(retired.bulk.takeSendSummary()); err != nil {
 			return err
@@ -389,6 +385,12 @@ func (b *bridge) connect(c command) error {
 	}
 	slots, err := connectBulkSlots(c.bulkSendConcurrency)
 	if err != nil {
+		// Node labels the attempt even when topology validation rejects it.
+		if w := b.transportHealth; w != nil {
+			w.mu.Lock()
+			w.connectID = c.healthConnectID
+			w.mu.Unlock()
+		}
 		return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": err.Error()})
 	}
 	base := trimJSWhitespace(c.Identifier)
@@ -420,7 +422,13 @@ func (b *bridge) connect(c command) error {
 	b.lockPublication()
 	b.current = s
 	if w := b.transportHealth; w != nil {
-		w.observeBulkPolicy(s.connectBulkSelection, s.connectBulkSlots)
+		w.mu.Lock()
+		w.connectID = c.healthConnectID
+		if c.healthSubclients != [3]int{} {
+			w.subclients = c.healthSubclients
+		}
+		w.setBulkPolicyLocked(s.connectBulkSelection, s.connectBulkSlots)
+		w.mu.Unlock()
 	}
 	err = b.emitLocked(ack(c))
 	b.unlockPublication()
@@ -562,8 +570,11 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
-		if raw := fields["connectId"]; b.transportHealth != nil && raw != nil {
-			_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
+		if b.transportHealth != nil {
+			if raw := fields["connectId"]; raw != nil {
+				_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
+			}
+			c.healthSubclients = configuredSubclients(fields)
 		}
 		return false, b.connect(c)
 	case "setBulkSendPolicy":

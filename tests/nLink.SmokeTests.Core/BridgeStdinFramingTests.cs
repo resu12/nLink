@@ -228,6 +228,33 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeTransportHealth_SubclientCountsFollowConnectOverridesWithoutTraffic()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        foreach (var (window, members, expected) in new[] {
+            (1, "", (4, 8, 4)),
+            (2, ",\"numSubClients\":2,\"bulkNumSubClients\":3", (2, 2, 3)),
+            (3, "", (4, 8, 4)) })
+        {
+            await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"identifier\":\"peer\",\"id\":\"request\"" + members + "}\n"));
+            await child.WaitAsync(() => child.CountEvent("ready") == window);
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal(expected, (w.GetProperty("control_subclients").GetInt32(),
+                w.GetProperty("media_subclients").GetInt32(), w.GetProperty("bulk_subclients").GetInt32()));
+            Assert.Equal(4, w.GetProperty("bulk_send_concurrency").GetInt32());
+            Assert.Equal((2000, 0, 0, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32(),
+                w.GetProperty("total_messages_received_since_last").GetInt32(), w.GetProperty("total_bytes_received_since_last").GetInt32()));
+            Assert.Equal(0, child.CountEvent("disconnected"));
+        }
+        await child.ShutdownAsync();
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+    }
+
+    [Fact]
     public async Task NodeTransportHealth_BulkPolicyFollowsSwitchAndPlainReconnectWithoutTraffic()
     {
         var info = NodeReference(receiveFixture: true);
@@ -252,6 +279,31 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
         Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
         Assert.Equal(0, child.CountEvent("error"));
         Assert.Empty(child.Errors);
+    }
+
+    [Fact]
+    public async Task NodeTransportHealth_RejectedReconnectReportsAttemptedIdentity()
+    {
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"identifier\":\"tick-after-close\",\"id\":\"a\",\"connectId\":\"attempt-A\"}\n"));
+        await child.WaitAsync(() => child.CountEvent("ready") == 1);
+        var first = await child.TickTransportHealthAsync(1);
+        Assert.Equal("attempt-A", first.GetProperty("connect_id").GetString());
+        Assert.Equal("fc3a54c3", first.GetProperty("connect_key").GetString());
+
+        await child.WriteAsync(Encoding.UTF8.GetBytes("{\"cmd\":\"connect\",\"id\":\"b\",\"connectId\":\"attempt-B\",\"bulkSendConcurrency\":{\"toString\":null}}\n"));
+        await child.WaitAsync(() => child.CountEvent("error") == 1 && child.CountEvent("bridge_transport_health_summary") == 2);
+        await child.ShutdownAsync();
+        Assert.Equal("b", Assert.Single(WithTextField(child.Output, "event", "error")).GetProperty("id").GetString());
+        Assert.Contains("Command failed (connect)", Assert.Single(child.Errors));
+        Assert.Equal(1, child.CountEvent("ready"));
+        var rejected = Assert.Single(WithTextField(child.Output, "event", "bridge_transport_health_summary").Skip(1));
+        Assert.Equal("attempt-B", rejected.GetProperty("connect_id").GetString());
+        Assert.Equal("7c4d25c3", rejected.GetProperty("connect_key").GetString());
+        Assert.Equal(0, rejected.GetProperty("ready_emitted").GetInt32());
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
     }
 
     [Fact]
