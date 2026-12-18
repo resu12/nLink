@@ -71,7 +71,59 @@ async function overlapCopies(clients, frames, sources, id, hex, noReply) {
   }
 }
 
-async function checkLane(lane, index, overlap) {
+async function checkSaturation(mc, lane, index, src, checkReplies) {
+  // Node has callbacks, not a bounded receive channel. Hold A and B until consumed.
+  const delivered = [];
+  let gate;
+  mc.onMessage(async msg => {
+    if (gate) {
+      gate.arrived.resolve(msg);
+      await gate.release.promise;
+    }
+    delivered.push(msg);
+  });
+  for (const noReply of [false, true]) {
+    const [a, b, c] = await Promise.all(['41', '42', '43'].map(async (tag, offset) => {
+      const id = Buffer.alloc(8);
+      id.writeUInt32BE(index * 6 + Number(noReply) * 3 + offset + 1, 4);
+      const hex = lane.hex + tag;
+      return { id, hex, frame: await inbound(src, id, Buffer.from(hex, 'hex'), noReply) };
+    }));
+    async function hold(packet) {
+      const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+      gate = { arrived, release };
+      const done = mc.defaultClient._handleMsg(packet.frame);
+      const msg = await Promise.race([arrived.promise, done]);
+      gate = null;
+      checkMessage(msg, src, packet.id, packet.hex, noReply);
+      return async () => {
+        release.resolve();
+        assert.equal(await done, true);
+        checkMessage(delivered.shift(), src, packet.id, packet.hex, noReply);
+        assert.equal(delivered.length, 0);
+        return checkReplies(packet.id, !noReply);
+      };
+    }
+
+    const drainA = await hold(a);
+    const drainB = await hold(b);
+    assert.equal(delivered.length, 0);
+    await checkReplies(a.id, false);
+    const ackA = await drainA();
+    assert.equal(await mc.defaultClient._handleMsg(b.frame), true);
+    assert.equal(delivered.length, 0);
+    await checkReplies(b.id, false);
+    const ackB = await drainB();
+    assert.equal(await mc.defaultClient._handleMsg(c.frame), true);
+    checkMessage(delivered.shift(), src, c.id, c.hex, noReply);
+    assert.equal(delivered.length, 0);
+    const ackC = await checkReplies(c.id, !noReply);
+    console.log('Node', lane.channel, { noReply, delivered: 'ABC', retryB: 0, acks: ackA + ackB + ackC, unexpected: 0 });
+  }
+}
+
+async function checkLane(lane, index, mode) {
+  const overlap = mode === 'overlapping';
   const mc = new MultiClient({ identifier: lane.recipient, seed: seed.map(i => i + 32).toString('hex'),
     originalClient: !overlap, numSubClients: overlap ? 2 : 0, tls: false });
   try {
@@ -96,6 +148,32 @@ async function checkLane(lane, index, overlap) {
         };
       }
     }
+    async function checkReplies(id, expectAck) {
+      await Promise.all(pending.splice(0));
+      const ackClients = [];
+      for (const { i, bytes } of writes.splice(0)) {
+        const packet = pb.messages.ClientMessage.deserializeBinary(bytes);
+        assert.equal(packet.getMessageType(), pb.messages.ClientMessageType.OUTBOUND_MESSAGE);
+        const out = pb.messages.OutboundMessage.deserializeBinary(packet.getMessage_asU8());
+        assert.deepEqual(out.getDestsList(), [sources[i]]);
+        const payloads = out.getPayloadsList_asU8();
+        assert.equal(payloads.length, 1);
+        const envelope = pb.payloads.Message.deserializeBinary(payloads[0]);
+        assert.equal(envelope.getEncrypted(), true);
+        const clear = await sender.decrypt(envelope.getPayload_asU8(), envelope.getNonce_asU8(), publicKeyB);
+        const reply = pb.payloads.Payload.deserializeBinary(clear);
+        assert.equal(reply.getType(), pb.payloads.PayloadType.ACK);
+        assert.deepEqual(Buffer.from(reply.getReplyToId_asU8()), id);
+        assert.equal(reply.getData_asU8().length, 0);
+        ackClients.push(i);
+      }
+      assert.deepEqual(ackClients.sort(), expectAck ? clients.map((_, i) => i) : []);
+      return ackClients.length;
+    }
+    if (mode === 'saturation') {
+      await checkSaturation(mc, lane, index, src, checkReplies);
+      return;
+    }
     mc.onMessage(msg => { received.push(msg); }); // No application reply.
 
     for (const noReply of [false, true]) {
@@ -105,30 +183,10 @@ async function checkLane(lane, index, overlap) {
       for (const duplicate of overlap ? [false] : [false, true]) {
         if (overlap) await overlapCopies(clients, frames, sources, id, lane.hex, noReply);
         else assert.equal(await clients[0]._handleMsg(frames[0]), true);
-        await Promise.all(pending.splice(0));
+        const acks = await checkReplies(id, !noReply && !duplicate);
         assert.equal(received.length, duplicate ? 0 : 1);
         if (!duplicate) checkMessage(received.shift(), src, id, lane.hex, noReply);
-
-        const ackClients = [];
-        let unexpected = 0;
-        for (const { i, bytes } of writes.splice(0)) {
-          const packet = pb.messages.ClientMessage.deserializeBinary(bytes);
-          assert.equal(packet.getMessageType(), pb.messages.ClientMessageType.OUTBOUND_MESSAGE);
-          const out = pb.messages.OutboundMessage.deserializeBinary(packet.getMessage_asU8());
-          assert.deepEqual(out.getDestsList(), [sources[i]]);
-          const payloads = out.getPayloadsList_asU8();
-          assert.equal(payloads.length, 1);
-          const envelope = pb.payloads.Message.deserializeBinary(payloads[0]);
-          assert.equal(envelope.getEncrypted(), true);
-          const clear = await sender.decrypt(envelope.getPayload_asU8(), envelope.getNonce_asU8(), publicKeyB);
-          const reply = pb.payloads.Payload.deserializeBinary(clear);
-          if (reply.getType() === pb.payloads.PayloadType.ACK &&
-              id.equals(reply.getReplyToId_asU8()) && !reply.getData_asU8().length) ackClients.push(i);
-          else unexpected++;
-        }
-        assert.deepEqual(ackClients.sort(), noReply || duplicate ? [] : clients.map((_, i) => i));
-        assert.equal(unexpected, 0);
-        if (!duplicate) console.log('Node', lane.channel, { overlap, noReply, acks: ackClients.length, unexpected });
+        if (!duplicate) console.log('Node', lane.channel, { overlap, noReply, acks, unexpected: 0 });
       }
     }
   } finally {
@@ -138,9 +196,9 @@ async function checkLane(lane, index, overlap) {
 
 async function check() {
   assert.deepEqual(lanes.map(lane => lane.channel), ['control', 'media', 'bulk']);
-  for (const overlap of [false, true]) {
-    for (const [index, lane] of lanes.entries()) await checkLane(lane, index, overlap);
-    console.log('Node', overlap ? 'overlapping' : 'sequential', '12 inputs, 6 exact deliveries, no duplicate ACKs per client.');
+  for (const mode of ['sequential', 'overlapping', 'saturation']) {
+    for (const [index, lane] of lanes.entries()) await checkLane(lane, index, mode);
+    if (mode !== 'saturation') console.log('Node', mode, '12 inputs, 6 exact deliveries, no duplicate ACKs per client.');
   }
 }
 

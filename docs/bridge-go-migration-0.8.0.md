@@ -326,12 +326,16 @@ With no application reply, Node 1.3.6 sent one encrypted ACK per lane for `NoRep
 
 **Overlapping subclient copies (offline):** With only `__0__` and `__1__` connected on each lane, the fixtures held both decrypted copies of each ID before releasing them to the SDK's MultiClient handlers. Each SDK delivered six messages from twelve inputs, with the subclient prefix removed and the source, ID, flag and bytes otherwise unchanged. For `NoReply=false`, Node sent one encrypted ACK on each ready subclient to its corresponding prefixed source (six total); Go sent none. Neither sent anything for `NoReply=true` or any unexpected reply. The gate establishes overlap before deduplication, not atomicity of Go's separate cache lookup and insertion under every possible schedule.
 
+**Held consumption (offline, SDK behavior differs):** On each lane with one original client, the fixtures injected A and B, consumed A, retried B with the same ID, then sent C. Node held both callbacks, released B after the retry, and delivered A → B → C once each. Go v1.4.8 delivered A → C. With `MsgChanLen=1`, A occupied the MultiClient slot and the SDK discarded B. Both B copies reached the inner client with the correct source, ID and bytes. MultiClient caches the ID before attempting delivery, so it suppressed the retry even with the slot free. This demonstrates loss under forced saturation, not its frequency at the default capacity of 1,024.
+
+Both `NoReply` values gave the same delivery order and exact bytes. With `false`, Node sent three encrypted ACKs per lane (none for the retry); Go sent none. Neither emitted any reply with `true`. Passing this fixture records the difference, not receive parity.
+
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
-go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap)$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.

@@ -74,11 +74,70 @@ func overlapCopies(t *testing.T, mc *nkn.MultiClient, pipes []*websocket.Conn, s
 	}
 }
 
-func TestSDKReceiveACK(t *testing.T) { checkSDKReceive(t, 0) }
+func TestSDKReceiveACK(t *testing.T) { checkSDKReceive(t, 0, false) }
 
-func TestSDKReceiveOverlap(t *testing.T) { checkSDKReceive(t, 2) }
+func TestSDKReceiveOverlap(t *testing.T) { checkSDKReceive(t, 2, false) }
 
-func checkSDKReceive(t *testing.T, subClients int) {
+func TestSDKReceiveSaturation(t *testing.T) { checkSDKReceive(t, 0, true) }
+
+func checkSaturation(t *testing.T, mc *nkn.MultiClient, ws *websocket.Conn, src string, index int, data []byte, pub, priv *[32]byte) {
+	t.Helper()
+	// Observe both B copies after decryption. Only the outer MultiClient queue may fill.
+	in := mc.GetDefaultClient().OnMessage
+	if cap(in.C) != 1 || cap(mc.OnMessage.C) != 1 || mc.OnMessage.Callback != nil {
+		t.Fatal("expected one-slot SDK channels and an unmodified MultiClient receiver")
+	}
+	var arrivals []*nkn.Message
+	in.Callback = receiveGate(func(msg *nkn.Message) {
+		arrivals = append(arrivals, msg)
+		select {
+		case in.C <- msg:
+		default:
+			t.Error("unexpected inner client overflow")
+		}
+	})
+	inject := func(want *payloads.Payload, frame []byte, depth int) {
+		t.Helper()
+		if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(arrivals) != 1 || len(in.C) != 0 || len(mc.OnMessage.C) != depth {
+			t.Fatalf("ID %x: arrivals=%d inner=%d outer=%d, want 1/0/%d", want.MessageId, len(arrivals), len(in.C), len(mc.OnMessage.C), depth)
+		}
+		checkMessage(t, arrivals[0], src, want)
+		arrivals = nil
+	}
+	for flag, noReply := range []bool{false, true} {
+		packet := func(tag byte) *payloads.Payload {
+			return &payloads.Payload{
+				Type: payloads.PayloadType_BINARY, NoReply: noReply, Data: append(bytes.Clone(data), tag),
+				MessageId: []byte{0, 0, 0, 0, 0, 0, 0, byte(6*index+3*flag+1) + tag - 'A'},
+			}
+		}
+		a, b, c := packet('A'), packet('B'), packet('C')
+		frameB := encryptedInbound(t, src, b, pub, priv)
+		inject(a, encryptedInbound(t, src, a, pub, priv), 1)
+		inject(b, frameB, 1)
+		checkMessage(t, mc.OnMessage.MaybeNext(), src, a)
+		synctest.Wait()
+		if mc.OnMessage.MaybeNext() != nil {
+			t.Fatal("B was deferred rather than dropped")
+		}
+		// v1.4.8 caches B's ID before attempting the full queue. The retry
+		// remains suppressed even with the slot free; a fresh ID still works.
+		inject(b, frameB, 0)
+		inject(c, encryptedInbound(t, src, c, pub, priv), 1)
+		checkMessage(t, mc.OnMessage.MaybeNext(), src, c)
+		synctest.Wait()
+		if mc.OnMessage.MaybeNext() != nil {
+			t.Fatal("unexpected extra delivery")
+		}
+		t.Logf("NoReply=%t input=ABBC delivered=AC retryB=0", noReply)
+	}
+}
+
+func checkSDKReceive(t *testing.T, subClients int, saturation bool) {
 	v := readIdentityVectors(t)
 	a, b := identitySeeds()
 	sender, err := nkn.NewAccount(a)
@@ -100,6 +159,9 @@ func checkSDKReceive(t *testing.T, subClients int) {
 				cfg := nkn.GetDefaultClientConfig()
 				// Keep the normal duplicate TTL, but no background cache janitor outliving this test.
 				cfg.MsgCacheCleanupInterval = -1
+				if saturation {
+					cfg.MsgChanLen = 1
+				}
 				mc, pipes := openSDKPipes(t, cfg, receiver, lane.Recipient, v.PublicKey, subClients)
 				src := lane.Sender + "." + v.PublicKey
 				data, err := hex.DecodeString(lane.Hex)
@@ -134,6 +196,15 @@ func checkSDKReceive(t *testing.T, subClients int) {
 					}()
 				}
 				synctest.Wait()
+
+				if saturation {
+					checkSaturation(t, mc, pipes[0], src, index, data, pub, priv)
+					if readErrs[0] != nil || len(writes[0]) != 0 {
+						t.Fatalf("expected silence: reader error=%v writes=%d", readErrs[0], len(writes[0]))
+					}
+					t.Log("both flags: ACKs=0 unexpected=0")
+					return
+				}
 
 				for flag, noReply := range []bool{false, true} {
 					id := []byte{0, 0, 0, 0, 0, 0, 0, byte(2*index + flag + 1)}
