@@ -6,6 +6,7 @@ const { pathToFileURL } = require('node:url');
 // The bridge owns its timers. Only the summary-clock transcripts also advance sampling intervals.
 const clockMode = process.env.NLINK_FIXTURE_RETRY_CLOCK;
 const delayBulkReady = process.env.NLINK_FIXTURE_DELAY_BULK_READY === '1';
+const tlsOnlyRpc = process.env.NLINK_FIXTURE_TLS_ONLY_RPC;
 const retryClock = ['1', 'summary'].includes(clockMode) ? require('node:test').mock.timers : null;
 retryClock?.enable({ apis: clockMode === 'summary'
   ? ['Date', 'setTimeout', 'setInterval'] : ['Date', 'setTimeout'], now: Date.now() });
@@ -20,13 +21,21 @@ registerHooks({
 // The bridge constructs control, media, then bulk for each connection.
 // Each connection's control lane releases its own independent media and bulk gates.
 let nextLane = 0;
+let bootstrapClients = 0;
 let nextGates;
 // Opt-in SDK-entry witness, shared across the old and replacement fixture clients.
 const controlEntries = process.env.NLINK_FIXTURE_TRACE_CONTROL_SENDS === '1' ? [] : null;
 const rejectAllSubclients = new Set(['rr-reject-all.fixture', 'rr-fanout-refused.fixture', 'rr-fanout-not-ready-once.fixture']);
 exports.MultiClient = class extends EventEmitter {
-  constructor({ identifier }) {
+  constructor({ identifier, rpcServerAddr, seedRPCServerAddr, tls }) {
     super();
+    if (tlsOnlyRpc) {
+      // Require three plain clients followed by three TLS clients at the same RPC.
+      if (bootstrapClients >= 6 || rpcServerAddr !== tlsOnlyRpc || seedRPCServerAddr !== tlsOnlyRpc ||
+          tls !== (bootstrapClients >= 3)) throw new Error('Unexpected fixture RPC bootstrap');
+      bootstrapClients++;
+      this.waitForTls = !tls;
+    }
     this.addr = identifier + '.fixture';
     if (identifier === 'no-unsubscribe-fixture') this.unsubscribe = undefined;
     if (nextLane === 0) {
@@ -57,6 +66,7 @@ exports.MultiClient = class extends EventEmitter {
     }
   }
   onConnect(handler) {
+    if (this.waitForTls) return;
     const ready = () => { if (!this.closed) handler(); };
     if (delayBulkReady) setTimeout(ready, this.lane === 'bulk' ? 2500 : 0);
     else setImmediate(ready);
@@ -89,6 +99,15 @@ exports.MultiClient = class extends EventEmitter {
   }
   subscribe(topic) {
     if (clockMode === 'summary' && topic === 'tick-health-window.fixture') {
+      if (tlsOnlyRpc) {
+        // Let the bridge's async fallback finish between the timeout and the next sample.
+        return (async () => {
+          for (let elapsed = 0; elapsed < 2000; elapsed += 500) {
+            retryClock.tick(500);
+            await new Promise(resolve => setImmediate(resolve));
+          }
+        })();
+      }
       // Step to each scheduled callback, so Date.now() is its arrival time, not the window end.
       const step = delayBulkReady || process.env.NLINK_FIXTURE_INJECT_HEALTH_RECEIVES === 'ages' ? 500 : 2000;
       for (let elapsed = 0; elapsed < 2000; elapsed += step) retryClock.tick(step);

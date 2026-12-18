@@ -24,6 +24,214 @@ type countedLane struct {
 	closes int
 }
 
+func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
+	const rpc = "https://rpc-a.test"
+	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}, {"partial", "1"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
+			t.Setenv("NLINK_FIXTURE_TLS_ONLY_RPC", rpc)
+			synctest.Test(t, func(t *testing.T) {
+				in, input := io.Pipe()
+				stderr, diagnostic := io.Pipe()
+				defer stderr.Close()
+				go io.Copy(io.Discard, stderr)
+				var out bytes.Buffer
+				var lanes []*fixtureLane
+				factory := newFixtureLanes()
+				done := make(chan error, 1)
+				go func() {
+					done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
+						l := factory(id).(*fixtureLane)
+						lanes = append(lanes, l)
+						return l
+					})
+				}()
+				defer func() {
+					input.Close()
+					if err := <-done; err != nil {
+						t.Error(err)
+					}
+					diagnostic.Close()
+				}()
+				if _, err := io.WriteString(input, `{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":"https://rpc-a.test","fallbackDelayMs":2500}`+"\n"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				acks, ready, pongs := 0, 0, 0
+				for i, attempts := range []float64{0, 1, 0} {
+					// Split a ping across the deadline. The pending read must neither
+					// delay fallback nor lose the suffix when the old lanes close.
+					if tc.name == "partial" && i > 0 {
+						part := "{\"cmd\":\"pi"
+						if i == 2 {
+							part = "ng\",\"id\":\"split\"}\n"
+						}
+						if _, err := io.WriteString(input, part); err != nil {
+							t.Fatal(err)
+						}
+						synctest.Wait()
+					}
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					wantReady, stage := 0, "initial"
+					if i > 0 {
+						wantReady, stage = 1, "tls_fallback"
+					}
+					if len(lanes) != 3+3*wantReady {
+						t.Fatalf("tick %d: got %d lanes", i+1, len(lanes))
+					}
+					for j, l := range lanes {
+						if l.message == nil || l.rpc != rpc || l.tls != (j >= 3) || l.id != []string{"peer", "peer-media", "peer-bulk"}[j%3] {
+							t.Fatalf("tick %d: unexpected bootstrap on lane %d (%s, %q, tls=%v)", i+1, j, l.id, l.rpc, l.tls)
+						}
+						select {
+						case <-l.stopped:
+							if j >= 3 || i == 0 {
+								t.Fatalf("current lane %d closed", j)
+							}
+						default:
+							if j < 3 && i > 0 {
+								t.Fatalf("retired lane %d still open", j)
+							}
+						}
+					}
+					summaries := 0
+					for dec := json.NewDecoder(&out); ; {
+						var r map[string]any
+						err := dec.Decode(&r)
+						if err == io.EOF {
+							break
+						}
+						if err != nil {
+							t.Fatal(err) // No binary payloads.
+						}
+						if r["type"] == "pong" && r["id"] == "split" {
+							pongs++
+						}
+						switch r["event"] {
+						case "ok":
+							acks++
+						case "ready":
+							ready++
+							if r["connectId"] != "attempt-A" {
+								t.Fatalf("changed connect identity: %v", r)
+							}
+						case "error", "disconnected":
+							t.Fatalf("unexpected protocol record: %v", r)
+						case "bridge_transport_health_summary":
+							summaries++
+							fields := map[string]any{"rpc_fallback_attempt_count_since_last": attempts,
+								"selected_rpc": rpc, "selected_rpc_key": "abaaf283", "selected_rpc_stage": stage,
+								"control_ready": float64(wantReady), "media_ready": float64(wantReady), "bulk_ready": float64(wantReady),
+								"ready_emitted": float64(wantReady), "sample_window_ms": 2000.0, "frames_sent_since_last": 0.0,
+								"total_messages_received_since_last": 0.0, "total_bytes_received_since_last": 0.0}
+							for name, want := range fields {
+								if r[name] != want {
+									t.Errorf("tick %d: %s = %v, want %v", i+1, name, r[name], want)
+								}
+							}
+						}
+					}
+					if acks != 1 || ready != wantReady || (tc.optIn == "1" && summaries != 1) || (tc.optIn == "" && summaries != 0) {
+						t.Fatalf("tick %d: %d ACKs, %d ready events and %d summaries", i+1, acks, ready, summaries)
+					}
+				}
+				if tc.name == "partial" && pongs != 1 {
+					t.Fatalf("got %d replies to split ping", pongs)
+				}
+			})
+		})
+	}
+}
+
+func TestFixtureOneTLSFallbackDuringHeldJSONSend(t *testing.T) {
+	const rpc = "https://rpc-a.test"
+	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")
+	t.Setenv("NLINK_FIXTURE_TLS_ONLY_RPC", rpc)
+	synctest.Test(t, func(t *testing.T) {
+		in, input := io.Pipe()
+		stderr, diagnostic := io.Pipe()
+		defer stderr.Close()
+		go io.Copy(io.Discard, stderr)
+		var out bytes.Buffer
+		var lanes []*fixtureLane
+		factory := newFixtureLanes()
+		done := make(chan error, 1)
+		go func() {
+			done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
+				l := factory(id).(*fixtureLane)
+				lanes = append(lanes, l)
+				return l
+			})
+		}()
+		defer func() {
+			input.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			diagnostic.Close()
+		}()
+		write := func(line string) {
+			t.Helper()
+			if _, err := io.WriteString(input, line+"\n"); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		write(`{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":"https://rpc-a.test","fallbackDelayMs":2500}`)
+		write(`{"cmd":"send","id":"held","destination":"hold-control.fixture","payloadBase64":"YQ=="}`)
+		if bytes.Count(out.Bytes(), []byte("entered-control.fixture")) != 1 || strings.Contains(out.String(), `"event":"ready"`) {
+			t.Fatalf("expected one send entry before readiness: %q", out.Bytes())
+		}
+		out.Reset() // Discard the connect ACK and binary entry marker.
+		write(`{"cmd":"ping","id":"queued"}`)
+		time.Sleep(2499 * time.Millisecond)
+		synctest.Wait()
+		if len(lanes) != 3 || len(lanes[0].gates["control"]) != 1 ||
+			strings.Contains(out.String(), `"id":`) || strings.Contains(out.String(), `"event":"ready"`) {
+			t.Fatalf("send did not stay pending until fallback: %s", &out)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if ready := strings.Count(out.String(), `"event":"ready"`); len(lanes) != 6 || ready != 1 {
+			t.Fatalf("at 2500 ms: got %d lanes and %d ready events, want 6 and 1", len(lanes), ready)
+		}
+		time.Sleep(3500 * time.Millisecond)
+		synctest.Wait()
+		if len(lanes) != 6 {
+			t.Fatalf("unexpected additional bootstrap: %d lanes", len(lanes))
+		}
+		for i, l := range lanes {
+			if l.rpc != rpc || l.tls != (i >= 3) || l.message == nil {
+				t.Fatalf("unexpected bootstrap on lane %d", i)
+			}
+		}
+		var attempts []any
+		var replies []map[string]any
+		for dec := json.NewDecoder(&out); ; {
+			var r map[string]any
+			err := dec.Decode(&r)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r["event"] == "bridge_transport_health_summary" {
+				attempts = append(attempts, r["rpc_fallback_attempt_count_since_last"])
+			} else if r["id"] != nil || r["event"] == "ready" || r["event"] == "disconnected" {
+				replies = append(replies, r)
+			}
+		}
+		if !slices.Equal(attempts, []any{0.0, 1.0, 0.0}) || len(replies) != 3 ||
+			replies[0]["event"] != "ready" || replies[0]["connectId"] != "attempt-A" ||
+			replies[1]["event"] != "error" || replies[1]["id"] != "held" || replies[1]["reason"] != "send failed." ||
+			replies[2]["type"] != "pong" || replies[2]["id"] != "queued" {
+			t.Fatalf("fallback counts %v, replies %v", attempts, replies)
+		}
+	})
+}
+
 func TestFixtureSDKErrorHealthWindows(t *testing.T) {
 	for _, tc := range []struct{ name, optIn string }{{"enabled", "1"}, {"default", ""}} {
 		t.Run(tc.name, func(t *testing.T) {

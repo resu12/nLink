@@ -228,6 +228,42 @@ public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
     }
 
     [Fact]
+    public async Task NodeTransportHealth_OneTlsFallbackWithoutTraffic()
+    {
+        const string rpc = "https://rpc-a.test";
+        var info = NodeReference(receiveFixture: true);
+        info.Environment["NLINK_FIXTURE_RETRY_CLOCK"] = "summary";
+        info.Environment["NLINK_FIXTURE_TLS_ONLY_RPC"] = rpc;
+        await using var child = await FramingChild.StartAsync(info, connect: false);
+        var connect = new { cmd = "connect", id = "bootstrap", identifier = "peer", connectId = "attempt-A",
+            seedRpc = rpc, fallbackDelayMs = 2500, preflightRpcEnabled = true };
+        await child.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(connect) + "\n"));
+        await child.WaitAsync(() => WithTextField(WithTextField(child.Output, "event", "ok"), "id", "bootstrap").Any());
+        foreach (var (window, attempts, ready) in new[] { (1, 0, 0), (2, 1, 1), (3, 0, 1) })
+        {
+            var w = await child.TickTransportHealthAsync(window);
+            Assert.Equal(attempts, w.GetProperty("rpc_fallback_attempt_count_since_last").GetInt32());
+            Assert.Equal(rpc, w.GetProperty("selected_rpc").GetString());
+            Assert.Equal("abaaf283", w.GetProperty("selected_rpc_key").GetString());
+            Assert.Equal(ready == 0 ? "initial" : "tls_fallback", w.GetProperty("selected_rpc_stage").GetString());
+            Assert.Equal((ready, ready, ready, ready), (w.GetProperty("control_ready").GetInt32(), w.GetProperty("media_ready").GetInt32(),
+                w.GetProperty("bulk_ready").GetInt32(), w.GetProperty("ready_emitted").GetInt32()));
+            Assert.Equal(ready, child.CountEvent("ready"));
+            Assert.Equal((2000, 0, 0, 0), (w.GetProperty("sample_window_ms").GetInt32(), w.GetProperty("frames_sent_since_last").GetInt32(),
+                w.GetProperty("total_messages_received_since_last").GetInt32(), w.GetProperty("total_bytes_received_since_last").GetInt32()));
+        }
+        Assert.Equal(0, child.CountEvent("disconnected"));
+        await child.ShutdownAsync();
+        var fallback = Assert.Single(WithTextField(child.Output, "event", "rpc_fallback_attempt"));
+        Assert.Equal((rpc, "tls_fallback", 1, 2500), (fallback.GetProperty("rpc").GetString(), fallback.GetProperty("stage").GetString(),
+            fallback.GetProperty("tls").GetInt32(), fallback.GetProperty("fallbackDelayMs").GetInt32()));
+        Assert.Equal("attempt-A", Assert.Single(WithTextField(child.Output, "event", "ready")).GetProperty("connectId").GetString());
+        Assert.DoesNotContain(child.Transcript, entry => entry.Frame is not null);
+        Assert.Equal(0, child.CountEvent("error"));
+        Assert.Empty(child.Errors);
+    }
+
+    [Fact]
     public async Task NodeTransportHealth_InitialRpcRotatesAcrossReconnectWithoutTraffic()
     {
         var info = NodeReference(receiveFixture: true);

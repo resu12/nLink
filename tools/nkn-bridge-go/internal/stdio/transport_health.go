@@ -73,6 +73,8 @@ type transportHealthWindow struct {
 	mu                   sync.Locker
 	connectID            string
 	selectedRPC          string
+	rpcStage             string
+	rpcFallbackAttempts  int64
 	rpcCursor            int // Per bridge, not reset by reconnect or a summary tick.
 	subclients           [3]int
 	bulkMode             string
@@ -99,6 +101,7 @@ func (w *transportHealthWindow) selectInitialRPCLocked(candidates []string) {
 		return
 	}
 	w.selectedRPC = candidates[w.rpcCursor%len(candidates)]
+	w.rpcStage = "initial"
 	if len(candidates) > 1 {
 		w.rpcCursor = (w.rpcCursor + 1) % len(candidates)
 	}
@@ -201,6 +204,8 @@ func (w *transportHealthWindow) take() record {
 	w.mu.Lock()
 	nowMs := time.Now().UnixMilli()
 	connectID, rpc := w.connectID, w.selectedRPC
+	rpcStage, fallbackAttempts := w.rpcStage, w.rpcFallbackAttempts
+	w.rpcFallbackAttempts = 0
 	subclients := w.subclients
 	bulkMode, bulkConcurrency := w.bulkMode, w.bulkConcurrency
 	sent, received, last := w.framesSent, w.received, w.lastReceived
@@ -223,7 +228,7 @@ func (w *transportHealthWindow) take() record {
 	if connectID == "" {
 		connectID = "(none)"
 	}
-	rpcKey, rpcStage := healthKey(rpc), "initial"
+	rpcKey := healthKey(rpc)
 	if rpc == "" {
 		rpc, rpcStage = "(none)", "none"
 	}
@@ -233,7 +238,8 @@ func (w *transportHealthWindow) take() record {
 		"bulk_send_mode": bulkMode, "bulk_send_concurrency": bulkConcurrency,
 		"frames_sent_since_last": sent, "ready_emitted": emitted, "client_ready_age_ms": readyAge,
 		"disconnect_count_since_last": disconnects, "latest_disconnect_reason": reason,
-		"connect_failed_count_since_last": connectFailed, "ws_error_count_since_last": wsErrors}
+		"connect_failed_count_since_last": connectFailed, "ws_error_count_since_last": wsErrors,
+		"rpc_fallback_attempt_count_since_last": fallbackAttempts}
 	var total transportReceiveCounts
 	for i, lane := range channels {
 		r[lane+"_subclients"] = subclients[i]

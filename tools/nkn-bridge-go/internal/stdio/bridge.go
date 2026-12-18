@@ -139,7 +139,8 @@ type command struct {
 	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
 	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
 	healthSubclients             [3]int          // Diagnostics only; never used to construct lanes or size queues.
-	healthRPCs                   []string        // Fixture labels only; never passed to a lane.
+	healthRPCs                   []string        // Only the opt-in TLS fixture passes these labels to fake lanes.
+	fixtureFallbackDelay         time.Duration   // Only the explicit offline TLS-only scenario.
 }
 
 type record = map[string]any
@@ -296,6 +297,10 @@ func (b *bridge) finishLosses() {
 
 func (b *bridge) closeSession() error {
 	s := b.current
+	if b.input != nil && b.input.tlsFallback != nil {
+		b.input.tlsFallback.timer.Stop()
+		b.input.tlsFallback = nil
+	}
 	if s != nil && (!s.control.retireAdmissions(&b.controlWindow) || s.control.completing.Load() != 0) {
 		// A stuck entry or its returned wait can own publication until Close.
 		// Interrupt outside publication; do not grant the replacement ownership yet.
@@ -375,6 +380,10 @@ func (b *bridge) lockSessionPublication(s *session) bool {
 }
 
 func (b *bridge) connect(c command) error {
+	return b.startAttempt(c, false)
+}
+
+func (b *bridge) startAttempt(c command, tlsFallback bool) error {
 	retired := b.current
 	if err := b.closeSession(); err != nil {
 		return err
@@ -425,19 +434,33 @@ func (b *bridge) connect(c command) error {
 	if w := b.transportHealth; w != nil {
 		w.mu.Lock()
 		w.connectID = c.healthConnectID
-		w.selectInitialRPCLocked(c.healthRPCs)
+		if tlsFallback {
+			w.rpcStage = "tls_fallback"
+			w.rpcFallbackAttempts++
+		} else {
+			w.selectInitialRPCLocked(c.healthRPCs)
+		}
 		if c.healthSubclients != [3]int{} {
 			w.subclients = c.healthSubclients
 		}
 		w.setBulkPolicyLocked(s.connectBulkSelection, s.connectBulkSlots)
 		w.mu.Unlock()
 	}
-	err = b.emitLocked(ack(c))
+	if !tlsFallback {
+		err = b.emitLocked(ack(c))
+	}
 	b.unlockPublication()
 	if err != nil {
 		return err
 	}
 	for i, lane := range s.lanes {
+		if c.fixtureFallbackDelay > 0 {
+			client, ok := lane.(interface{ SetFixtureRPC(string, bool) })
+			if !ok {
+				return errors.New("TLS-only fixture requires RPC-aware lanes")
+			}
+			client.SetFixtureRPC(c.healthRPCs[0], tlsFallback)
+		}
 		if w := b.transportHealth; w != nil {
 			w.bindSDKErrors(s, lane)
 		}
@@ -511,6 +534,18 @@ func (b *bridge) connect(c command) error {
 			return err
 		}
 	}
+	if c.fixtureFallbackDelay > 0 && !tlsFallback && b.input != nil {
+		// Only the command loop may replace the session, never a timer goroutine.
+		b.input.tlsFallback = &fixtureTLSFallback{time.NewTimer(c.fixtureFallbackDelay), func() error {
+			b.lockPublication()
+			ready := s.readyEmitted
+			b.unlockPublication()
+			if ready {
+				return nil
+			}
+			return b.startAttempt(c, true)
+		}}
+	}
 	return nil
 }
 
@@ -572,12 +607,22 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
+		tlsOnly := os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC")
 		if b.transportHealth != nil {
 			if raw := fields["connectId"]; raw != nil {
 				_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
 			}
 			c.healthSubclients = configuredSubclients(fields)
+		}
+		if b.transportHealth != nil || tlsOnly != "" {
 			c.healthRPCs = configuredRPCs(fields["seedRpc"])
+		}
+		if tlsOnly != "" && len(c.healthRPCs) == 1 && c.healthRPCs[0] == tlsOnly {
+			delay := 12000
+			if raw := fields["fallbackDelayMs"]; raw != nil {
+				_ = json.Unmarshal(raw, &delay)
+			}
+			c.fixtureFallbackDelay = time.Duration(max(1000, min(delay, 12000))) * time.Millisecond
 		}
 		return false, b.connect(c)
 	case "setBulkSendPolicy":

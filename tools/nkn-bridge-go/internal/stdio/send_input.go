@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"time"
 )
 
 const (
@@ -17,6 +18,11 @@ type inputChunk struct {
 	err  error
 }
 
+type fixtureTLSFallback struct {
+	timer *time.Timer
+	start func() error
+}
+
 // All state except the scratch read is owned by Run. At most one raw read is
 // outstanding. No command is parsed ahead of the pending send.
 type sendInput struct {
@@ -25,6 +31,22 @@ type sendInput struct {
 	scratch []byte
 	queued  []inputChunk
 	size    int
+
+	tlsFallback *fixtureTLSFallback
+}
+
+func (s *sendInput) fallbackDeadline() <-chan time.Time {
+	if s == nil || s.tlsFallback == nil {
+		return nil
+	}
+	return s.tlsFallback.timer.C
+}
+
+// Both stdin and a pending JSON send service this timer on the command loop.
+func (s *sendInput) startTLSFallback() error {
+	f := s.tlsFallback
+	s.tlsFallback = nil
+	return f.start()
 }
 
 func (s *sendInput) watch() <-chan inputChunk {
@@ -62,10 +84,23 @@ func (s *sendInput) retain(c inputChunk) error {
 
 func (s *sendInput) Read(p []byte) (int, error) {
 	if len(s.queued) == 0 {
-		if s.pending == nil {
+		var c inputChunk
+		if deadline := s.fallbackDeadline(); deadline != nil {
+			// A partial frame can be waiting for more bytes at the deadline.
+			// Keep the same outstanding read across the single fixture retry.
+			select {
+			case c = <-s.watch():
+			case <-deadline:
+				if err := s.startTLSFallback(); err != nil {
+					return 0, err
+				}
+				c = <-s.pending
+			}
+		} else if s.pending != nil {
+			c = <-s.pending
+		} else {
 			return s.source.Read(p)
 		}
-		c := <-s.pending
 		s.pending = nil
 		// Run can start another watch before this chunk has fully drained.
 		n := copy(p, c.data)

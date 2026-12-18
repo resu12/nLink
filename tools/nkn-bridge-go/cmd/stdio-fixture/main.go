@@ -15,6 +15,8 @@ import (
 
 type fixtureLane struct {
 	id                 string
+	rpc                string
+	tls                bool
 	message            stdio.MessageCallback
 	disconnected       func(bool) error
 	stopped            chan struct{}
@@ -63,8 +65,16 @@ func newFixtureLanes() func(string) stdio.Lane {
 	}
 }
 
+// Only the opt-in TLS-only fixture supplies bootstrap options. No network client is opened.
+func (l *fixtureLane) SetFixtureRPC(rpc string, tls bool) {
+	l.rpc, l.tls = rpc, tls
+}
+
 func (l *fixtureLane) Start(ready func(string) error, message stdio.MessageCallback, disconnected func(bool) error) error {
 	l.message, l.disconnected = message, disconnected
+	if l.rpc != "" && !l.tls {
+		return nil // The initial plain client never becomes ready.
+	}
 	return ready(l.id + ".fixture")
 }
 
