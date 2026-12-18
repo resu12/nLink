@@ -285,7 +285,13 @@ With `fallbackDelayMs` omitted and preflight enabled, both fixtures kept the rep
 
 **SDK identity (offline only):** Node SDK 1.3.6 and Go SDK v1.4.8 matched one public key and all 24 control/media/bulk addresses in the [eight shared vectors](../tools/nkn-bridge-go/testdata/identity/vectors.json). The synthetic seed is the byte sequence 0 through 31. Blank control identifiers yield the bare public key; the other lanes default to `nlink-media` and `nlink-bulk`. Existing suffixes match case-insensitively without changing the original casing: `Peer-MeDiA` becomes `Peer-MeDiA-media-client` on media.
 
-The Node bridge decodes `seedBase64` and uses the SDK’s real `Key` and `MultiClient` with a key-only client in place of transport. Go injects an SDK account into the stdio fixture and uses the same `address.MakeAddressString` as `NewMultiClient`, without starting it. This does not test production Go seed loading or network readiness. To repeat with the locked Node dependencies installed locally and the pinned Go modules cached, run Node then Go from the repository root. The test-only workspace reuses the sidecar’s SDK pin without changing the bridge module.
+**Connect seed loading (offline only):** Both fixtures now take the synthetic seed from each `connect` command. Each matched all 24 addresses with `seedBase64` and again with `seedHex`. Both accepted trimmed uppercase hex and unpadded Base64 with an ignored character when the other field was empty. Seven requests returned matching errors without an ACK or `ready`. The tests checked stdout and stderr for seed echoes.
+
+Two conflicting pairs, odd-length hex, non-hex input and Base64 decoding to zero bytes failed before RPC selection. After each rejection, the next health summary showed the attempted connect ID and key, retained the previous RPC, key and stage, and reported `ready_emitted=0`. A valid connect immediately after each summary confirmed that the rejection consumed no rotation turn.
+
+For both 31-byte hex and 33-byte Base64 inputs, `rpc_preflight` and `rpc_selected` (A) preceded the SDK size error. The next health summary reported the rejected attempt’s connect ID, RPC A, both matching keys, `initial` stage and `ready_emitted=0`. Only then did the tests submit a valid connect, which selected B and became ready.
+
+Node uses the SDK’s real `Key` and `MultiClient` with a key-only client in place of transport. Go’s opt-in `RunIdentityFixture` passes the decoded bytes to `nkn.NewAccount` and binds the public key to all three lanes using the same address builder as `NewMultiClient`, without starting it. This does not test production credential storage or network readiness. To repeat with the locked Node dependencies installed locally and the pinned Go modules cached, run Node then Go from the repository root. The test-only workspace reuses the sidecar’s SDK pin without changing the bridge module.
 
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/node.cjs

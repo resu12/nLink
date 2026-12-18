@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
 const bridge = require('node:path').resolve(__dirname, '../../../nkn-bridge/index.js');
-const { publicKey, cases } = require('./vectors.json');
+const { publicKey, cases, seedErrors } = require('./vectors.json');
 
 // Public test vector only. Never read a wallet, identity file or user-supplied seed.
 const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
@@ -30,40 +30,136 @@ if (require.main !== module) {
   sdk('./client/client').default = KeyOnlyClient;
   assert.equal(load('nkn-sdk').Client, KeyOnlyClient);
 } else {
-  check().catch(err => { console.error(err); process.exitCode = 1; });
+  check().catch(() => {
+    // Never print a child record, command, or assertion diff containing seed material.
+    console.error('Offline identity check failed.');
+    process.exitCode = 1;
+  });
 }
 
 async function check() {
   const { spawn } = require('node:child_process');
+  const { createHash } = require('node:crypto');
   const { once } = require('node:events');
   const { createInterface } = require('node:readline');
+  const seedHex = seed.toString('hex');
+  const seedBase64 = seed.toString('base64');
+  const invalidHex = 'g'.repeat(64);
+  const invalidBase64 = '!'.repeat(44);
+  const rpcs = ['https://rpc-a.test', 'https://rpc-b.test'];
+  const rpcKeys = ['abaaf283', '6a213cc8'];
+  const malformed = [
+    [{ seedHex, seedBase64 }, seedErrors.conflict],
+    [{ seedHex: invalidHex, seedBase64: invalidBase64 }, seedErrors.conflict],
+    [{ seedHex: seedHex.slice(1) }, seedErrors.invalidHex],
+    [{ seedHex: invalidHex }, seedErrors.invalidHex],
+    [{ seedBase64: invalidBase64 }, seedErrors.invalidBase64]
+  ];
+  const requests = [
+    // Each SDK rejection consumes A; the next valid connect must select B.
+    { test: cases[0], fields: { seedHex: seed.subarray(0, 31).toString('hex') }, reason: seedErrors.wrongSize },
+    { test: cases[0], fields: { seedHex: ' ' + seedHex.toUpperCase() + ' ', seedBase64: '' } },
+    { test: cases[0], fields: { seedBase64: Buffer.concat([seed, Buffer.of(32)]).toString('base64') }, reason: seedErrors.wrongSize },
+    { test: cases[0], fields: { seedBase64: '!' + seedBase64.slice(0, -1), seedHex: '' } },
+    // Follow every early rejection with a valid connect so two skipped turns can't cancel out.
+    ...malformed.flatMap(([fields, reason], i) => [
+      { test: cases[0], fields, reason },
+      { test: cases[i], fields: { seedBase64 } }
+    ]),
+    ...cases.slice(malformed.length).map(test => ({ test, fields: { seedBase64 } })),
+    ...cases.map(test => ({ test, fields: { seedHex } }))
+  ];
+  const secrets = new Set(requests.flatMap(r => Object.values(r.fields)).filter(Boolean));
+  secrets.add(seedHex.toUpperCase());
+  secrets.add(seedBase64.slice(0, -1));
   const child = spawn(process.execPath, ['--require', __filename, bridge], {
     env: { ...process.env, NLINK_BRIDGE_FAKE_NKN_RUNTIME: '0' },
-    stdio: ['pipe', 'pipe', 'inherit'], timeout: 20000, windowsHide: true
+    stdio: ['pipe', 'pipe', 'pipe'], timeout: 20000, windowsHide: true
   });
+  let diagnostics = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
   const exit = once(child, 'close');
   const lines = createInterface({ input: child.stdout });
   let index = 0;
+  let ack = false;
+  let awaitingHealth = false;
+  let selections = 0;
+  const progress = [];
   function connect() {
+    const { test, fields } = requests[index];
     child.stdin.write(JSON.stringify({ cmd: 'connect', id: index, connectId: String(index),
-      identifier: cases[index].input, seedBase64: seed.toString('base64') }) + '\n');
+      identifier: test.input, seedRpc: rpcs.join(';'), preflightRpcEnabled: true, ...fields }) + '\n');
+  }
+  function advance() {
+    ack = false;
+    if (++index < requests.length) connect();
+    else child.stdin.end('{"cmd":"shutdown"}\n');
   }
   try {
     connect();
     for await (const line of lines) {
+      for (const secret of secrets) assert.ok(!line.includes(secret));
       const r = JSON.parse(line);
-      assert.notEqual(r.event, 'error');
-      if (r.event !== 'ready') continue;
-      assert.equal(r.connectId, String(index));
-      const expected = cases[index].lanes.map(id => id ? id + '.' + publicKey : publicKey);
-      assert.deepEqual([r.controlAddress, r.mediaAddress, r.bulkAddress], expected);
-      assert.equal(r.address, expected[0]);
-      if (++index < cases.length) connect();
-      else child.stdin.end('{"cmd":"shutdown"}\n');
+      if (awaitingHealth && r.event === 'bridge_transport_health_summary') {
+        assert.equal(progress.length, 0);
+        assert.equal(r.connect_id, String(index));
+        assert.equal(r.connect_key, createHash('sha1').update(String(index)).digest('hex').slice(0, 8));
+        const last = (selections - 1) % rpcs.length;
+        assert.equal(r.selected_rpc, rpcs[last]);
+        assert.equal(r.selected_rpc_key, rpcKeys[last]);
+        assert.equal(r.selected_rpc_stage, 'initial');
+        assert.equal(r.ready_emitted, 0);
+        awaitingHealth = false;
+        advance();
+        continue;
+      }
+      if (r.event?.startsWith('rpc_')) {
+        assert.equal(r.connectId, String(index));
+        progress.push(r);
+        continue;
+      }
+      if (!['ok', 'ready', 'error'].includes(r.event)) continue;
+      assert.equal(awaitingHealth, false);
+      const { test, reason } = requests[index];
+      if (!ack && (!reason || reason === seedErrors.wrongSize)) {
+        assert.deepEqual(progress.map(p => p.event), ['rpc_preflight', 'rpc_selected']);
+        const selected = progress[1];
+        assert.equal(selected.rpc, rpcs[selections++ % 2]);
+        assert.equal(selected.stage, 'initial');
+        assert.equal(selected.tls, 0);
+        progress.length = 0;
+      }
+      assert.equal(progress.length, 0);
+      if (r.event === 'ready') {
+        assert.ok(ack && !reason);
+        assert.equal(r.connectId, String(index));
+        const expected = test.lanes.map(id => id ? id + '.' + publicKey : publicKey);
+        assert.deepEqual([r.controlAddress, r.mediaAddress, r.bulkAddress], expected);
+        assert.equal(r.address, expected[0]);
+      } else {
+        assert.equal(r.cmd, 'connect');
+        assert.equal(r.id, index);
+        assert.equal(ack, false);
+        if (r.event === 'ok') {
+          assert.ok(!reason);
+          ack = true;
+          continue;
+        }
+        assert.ok(reason);
+        assert.equal(r.reason, reason);
+        // Don't let the next valid connect replace the rejected attempt before the tick.
+        awaitingHealth = true;
+        continue;
+      }
+      advance();
     }
     assert.equal((await exit)[0], 0);
-    assert.equal(index, cases.length);
-    console.log(`Node SDK 1.3.6: public key and ${index * 3} lane addresses matched (${index} cases).`);
+    for (const secret of secrets) assert.ok(!diagnostics.includes(secret));
+    assert.equal(index, requests.length);
+    console.log(`Node SDK 1.3.6: ${cases.length * 3} addresses per encoding, ${malformed.length + 2} rejection summaries, 2 normalization cases; IDs, keys and RPC rotation verified; no seed echoes.`);
+  } catch {
+    console.error(`Offline identity check failed at request index ${index}.`);
+    process.exitCode = 1;
   } finally {
     child.stdin.destroy();
   }

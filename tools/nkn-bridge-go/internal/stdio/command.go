@@ -3,6 +3,7 @@ package stdio
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -16,6 +17,49 @@ import (
 )
 
 var decimalIntegerPrefix = regexp.MustCompile(`^[+-]?[0-9]+`)
+
+const badSeedSize = "bad seed size"
+
+// Match decodeSeed on already-validated JSON tokens. Conflict takes precedence
+// over either decoder, and decoder errors must not include input material.
+func decodeFixtureSeed(rawHex, rawBase64 json.RawMessage) ([]byte, string) {
+	h, _ := truthyJSONValue(rawHex)
+	b, _ := truthyJSONValue(rawBase64)
+	if h != nil && b != nil {
+		return nil, "Provide only one of seedHex or seedBase64."
+	}
+	if h != nil {
+		text, err := selectorText(h)
+		if err != nil {
+			return nil, "Cannot convert object to primitive value"
+		}
+		seed, err := hex.DecodeString(trimJSWhitespace(text))
+		if err != nil || len(seed) == 0 {
+			clear(seed)
+			return nil, "seedHex must be even-length hex."
+		}
+		return seed, ""
+	}
+	if b == nil {
+		return nil, ""
+	}
+	if rawBase64[0] != '"' {
+		text, err := selectorText(b)
+		if err != nil {
+			return nil, "Cannot convert object to primitive value"
+		}
+		rawBase64, _ = json.Marshal(text)
+	}
+	// Reuse the fixture's Buffer.from(..., "base64") semantics.
+	seed, reason := decodeBase64Payload(rawBase64)
+	if reason == "payload too large" {
+		return nil, badSeedSize
+	}
+	if len(seed) == 0 {
+		return nil, "seedBase64 is empty or invalid."
+	}
+	return seed, ""
+}
 
 func rpcNumber(raw json.RawMessage, fallback float64) float64 {
 	if string(raw) == "null" {

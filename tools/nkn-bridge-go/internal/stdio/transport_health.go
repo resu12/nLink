@@ -94,6 +94,13 @@ func newTransportHealthWindow() *transportHealthWindow {
 	return &transportHealthWindow{mu: new(sync.Mutex), subclients: defaultSubclients(), bulkMode: "fanout", bulkConcurrency: defaultFanoutSlots}
 }
 
+func (w *transportHealthWindow) setAttemptLocked(connectID, rpc, stage string) {
+	w.connectID = connectID
+	if rpc != "" {
+		w.selectedRPC, w.rpcStage = rpc, stage
+	}
+}
+
 // Copy only the installed policy values; sampling never creates a queue or touches its rotation.
 func (w *transportHealthWindow) observeBulkPolicy(selection *bulkSelection, slots int) {
 	w.mu.Lock()

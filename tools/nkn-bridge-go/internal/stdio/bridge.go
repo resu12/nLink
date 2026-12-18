@@ -75,9 +75,10 @@ type bridge struct {
 	losses               chan string // Only current callbacks enqueue, under publication.
 	lossesDone           chan struct{}
 	newLane              func(identifier string) Lane
+	identityLanes        func([]byte) (func(string) Lane, error)
 	input                *sendInput
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
-	rpcCursor            int      // Rotate once per valid connect, independently of health sampling.
+	rpcCursor            int      // Rotate at RPC selection, before SDK identity validation.
 	controlWindow        controlSendWindow
 	mediaWindow          mediaSendWindow
 	transportHealth      *transportHealthWindow // Only the opt-in fixture emits a partial transport-health summary.
@@ -143,6 +144,7 @@ type command struct {
 	healthRPCs                   []string        // Only the opt-in RPC fixtures pass these labels to fake lanes.
 	rpcPreflight                 record          // Opt-in connect progress, independent of health summaries.
 	fixtureFallbackDelay         time.Duration   // Only the explicit offline fallback scenarios.
+	seedHex, seedBase64          json.RawMessage // Only the opt-in SDK identity fixture.
 }
 
 type record = map[string]any
@@ -385,6 +387,22 @@ func (b *bridge) connect(c command) error {
 	return b.startAttempt(c, 0)
 }
 
+func (b *bridge) emitRPCProgressLocked(c command, attempt int) error {
+	if c.rpcPreflight == nil {
+		return nil
+	}
+	if attempt == 0 {
+		c.rpcPreflight["ts"] = time.Now().UnixMilli()
+		if err := b.emitLocked(c.rpcPreflight); err != nil {
+			return err
+		}
+	}
+	if len(c.healthRPCs) != 0 {
+		return b.emitLocked(c.rpcProgress("rpc_selected", attempt))
+	}
+	return nil
+}
+
 func (b *bridge) startAttempt(c command, attempt int) error {
 	retired := b.current
 	// Node announces a retry before retiring the old clients. Even a failed
@@ -404,15 +422,29 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 			return err
 		}
 	}
-	slots, err := connectBulkSlots(c.bulkSendConcurrency)
-	if err != nil {
-		// Node labels the attempt even when topology validation rejects it.
+	rejectBeforeRPC := func(reason string) error {
+		// Node labels the attempt but keeps the last RPC until another is selected.
 		if w := b.transportHealth; w != nil {
 			w.mu.Lock()
 			w.connectID = c.healthConnectID
 			w.mu.Unlock()
 		}
-		return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": err.Error()})
+		return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": reason})
+	}
+	bindIdentity := attempt == 0 && b.identityLanes != nil
+	var seed []byte
+	var seedReason string
+	if bindIdentity {
+		seed, seedReason = decodeFixtureSeed(c.seedHex, c.seedBase64)
+		c.seedHex, c.seedBase64 = nil, nil // A retry only needs the bound lane factory.
+		if seedReason != "" && seedReason != badSeedSize {
+			return rejectBeforeRPC(seedReason)
+		}
+		defer clear(seed) // Also wipe on topology or progress failure.
+	}
+	slots, err := connectBulkSlots(c.bulkSendConcurrency)
+	if err != nil {
+		return rejectBeforeRPC(err.Error())
 	}
 	// Match Node's rotated list: try plain then TLS on each RPC. Replacements
 	// keep this connect's order and do not consume the next connect's turn.
@@ -424,6 +456,34 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 		}
 	}
 	rpc, stage, tls := c.rpcCandidate(attempt)
+	if bindIdentity {
+		// Node selects and announces the RPC before the SDK validates seed size.
+		b.lockPublication()
+		if w := b.transportHealth; w != nil {
+			w.mu.Lock()
+			w.setAttemptLocked(c.healthConnectID, rpc, stage)
+			w.mu.Unlock()
+		}
+		err = b.emitRPCProgressLocked(c, attempt)
+		b.unlockPublication()
+		if err != nil {
+			return err
+		}
+		if seedReason == "" {
+			lanes, bindErr := b.identityLanes(seed)
+			clear(seed)
+			if bindErr == nil {
+				b.newLane = lanes
+			} else if len(seed) != 0 && len(seed) != 32 {
+				seedReason = badSeedSize
+			} else {
+				seedReason = "identity setup failed"
+			}
+		}
+		if seedReason != "" {
+			return b.emit(record{"event": "error", "id": c.ID, "cmd": c.Cmd, "reason": seedReason})
+		}
+	}
 	base := trimJSWhitespace(c.Identifier)
 	s := &session{controlIdentifier: base, connectBulkSlots: slots}
 	for i, name := range channels {
@@ -454,9 +514,8 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 	b.current = s
 	if w := b.transportHealth; w != nil {
 		w.mu.Lock()
-		w.connectID = c.healthConnectID
-		if rpc != "" {
-			w.selectedRPC, w.rpcStage = rpc, stage
+		if !bindIdentity {
+			w.setAttemptLocked(c.healthConnectID, rpc, stage)
 		}
 		if attempt > 0 {
 			w.rpcFallbackAttempts++
@@ -468,14 +527,8 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 		w.mu.Unlock()
 	}
 	// Fixture Start can synchronously publish ready on the last lane.
-	if c.rpcPreflight != nil {
-		if attempt == 0 {
-			c.rpcPreflight["ts"] = time.Now().UnixMilli()
-			err = b.emitLocked(c.rpcPreflight)
-		}
-		if err == nil && rpc != "" {
-			err = b.emitLocked(c.rpcProgress("rpc_selected", attempt))
-		}
+	if !bindIdentity {
+		err = b.emitRPCProgressLocked(c, attempt)
 	}
 	if err == nil && attempt == 0 {
 		err = b.emitLocked(ack(c))
@@ -637,6 +690,9 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	case "ping":
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
+		if b.identityLanes != nil {
+			c.seedHex, c.seedBase64 = fields["seedHex"], fields["seedBase64"]
+		}
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
 		tlsOnly := os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC")
 		unready := os.Getenv("NLINK_FIXTURE_UNREADY_RPC")
@@ -659,7 +715,7 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		if b.transportHealth != nil {
 			c.healthSubclients = configuredSubclients(fields)
 		}
-		if b.transportHealth != nil || preflight != nil || tlsOnly != "" || unready != "" {
+		if b.identityLanes != nil || b.transportHealth != nil || preflight != nil || tlsOnly != "" || unready != "" {
 			c.healthRPCs = configuredRPCs(fields["seedRpc"])
 		}
 		if (tlsOnly != "" && len(c.healthRPCs) == 1 && c.healthRPCs[0] == tlsOnly) ||
@@ -769,8 +825,19 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 
 // Run owns the child pipes. Closing stdin or stderr must interrupt a blocked
 // Read or Write, respectively. An incomplete final record is not a command.
-func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) (runErr error) {
-	b := newBridge(out, diagnostics, newLane)
+func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane func(string) Lane) error {
+	return newBridge(out, diagnostics, newLane).run(in)
+}
+
+// RunIdentityFixture binds all three offline lanes to the seed of each connect.
+// The factory must consume the seed synchronously and retain only public identity.
+func RunIdentityFixture(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, lanes func([]byte) (func(string) Lane, error)) error {
+	b := newBridge(out, diagnostics, nil)
+	b.identityLanes = lanes
+	return b.run(in)
+}
+
+func (b *bridge) run(in io.ReadCloser) (runErr error) {
 	b.out.interruptInput = in
 	b.input = &sendInput{source: in}
 	stopControlSummaries := b.startControlSummaryMonitor()
