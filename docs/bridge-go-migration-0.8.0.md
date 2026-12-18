@@ -287,7 +287,7 @@ With `fallbackDelayMs` omitted and preflight enabled, both fixtures kept the rep
 
 **Same-identifier reconnect (offline only):** With `peer` unchanged, both fixtures processed Base64 seeds A → B (bytes 32 through 63) → rejected 33-byte input → A in one process per SDK. Each valid connect produced one matching ACK and one `ready`. All three lane addresses changed to B and returned exactly to A. The rejection produced neither ACK nor `ready`; before the final A, the next health sample showed all lanes unready and ready age `-1`. Neither fixture echoed the tested seed strings in protocol output or diagnostics.
 
-**Delayed bulk callback (offline divergence):** With the same identifier and both bulk callbacks held, A and then B each reached control/media/bulk readiness `1/1/0`. After A closed, the fixture released A’s pending bulk callback, then B’s. Go passed: bulk readiness was `0/0/0/1` across those four checkpoints, with one `ready` only after B’s callback. Node failed: `0/0/1/1`, with its only `ready` after **A’s** callback. It already contained B’s connect ID and all three B addresses. [Node’s handler](../tools/nkn-bridge/index.js#L2503) marks a shared lane flag and reads addresses from the current clients. [Go checks the owning session](../tools/nkn-bridge-go/internal/stdio/bridge.go#L374) first. Keep that check. The opt-in Node regression deliberately rejects premature readiness; the injected callback tests ownership, not the likelihood of a late network event.
+**Delayed bulk callback (offline):** With the same identifier and both bulk callbacks held, A and then B each reached control/media/bulk readiness `1/1/0`. After A closed, the fixture released A’s pending bulk callback, then B’s. Node originally reported `0/0/1/1` for bulk readiness, emitting B’s `ready` after **A’s** callback. [Node now checks the current lane client](../tools/nkn-bridge/index.js#L2535) before marking it ready. [Go checks the owning session](../tools/nkn-bridge-go/internal/stdio/bridge.go#L374). Both reported `0/0/0/1` and emitted exactly one `ready`, with B’s connect ID and all three B addresses, only after B’s callback. The injected callback tests ownership, not the likelihood of a late network event.
 
 **Connect seed loading (offline only):** Both fixtures now take the synthetic seed from each `connect` command. Each matched all 24 addresses with `seedBase64` and again with `seedHex`. Both accepted trimmed uppercase hex and unpadded Base64 with an ignored character when the other field was empty. Seven requests returned matching errors without an ACK or `ready`. The tests checked stdout and stderr for seed echoes.
 
@@ -303,7 +303,7 @@ $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -run '^TestSDKIdentity$' .
 
-# Separate delayed-callback checks. Node currently exits nonzero; run Go independently.
+# Delayed bulk callback: both bridges must wait for B.
 node tools/nkn-bridge-go/testdata/identity/node.cjs --stale-bulk
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -run '^TestSDKIdentityStaleBulk$' .
 ```

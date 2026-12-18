@@ -2533,6 +2533,9 @@ function attachClientHandlers(client, channel) {
   };
 
   const onReady = () => {
+    if (client !== getClientByChannel(channel)) {
+      return;
+    }
     markChannelReady(true);
     maybeEmitReady();
   };
