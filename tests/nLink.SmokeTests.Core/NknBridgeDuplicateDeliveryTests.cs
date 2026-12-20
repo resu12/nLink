@@ -51,6 +51,89 @@ public sealed class NknBridgeDuplicateDeliveryTests : ScreenCaptureAbstractionTe
     }
 
     [Fact]
+    public async Task Control_LostFirstChatAck_RetriesIdenticalEnvelopeOnce_ThenFreshMessageArrives()
+    {
+        var ct = timeout.Token;
+        var sessionId = await CoreSmokeTestsBase.ApproveNknSessionAsync(host, helper, ct);
+        var messages = new ConcurrentQueue<byte[]>();
+        var attempts = new ConcurrentQueue<(string Id, byte[] Bytes)>();
+        var ackAttempts = new ConcurrentQueue<int>();
+        var reAck = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReAck = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receivedAck = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnects = 0;
+        host.Disconnected += (_, _) => Interlocked.Increment(ref disconnects);
+        helper.Disconnected += (_, _) => Interlocked.Increment(ref disconnects);
+        host.ChatMessageReceived += (_, e) => messages.Enqueue(e.Payload);
+
+        // Capture the ID before ingress: the receiver can schedule its ACK immediately.
+        helperClient.BeforeSendCoreAsync = (destination, bytes, lane, _) =>
+        {
+            if (lane == NknBridgeChannel.Control && destination == hostClient.Address &&
+                EnvelopeCodec.TryDeserialize(bytes, out var chat) && chat.Type == MsgType.Chat)
+            {
+                attempts.Enqueue((chat.MessageId, bytes.ToArray()));
+            }
+            return Task.CompletedTask;
+        };
+        hostClient.ShouldDeliverSendAsync = (destination, bytes, _) =>
+        {
+            if (destination != helperClient.Address || !attempts.TryPeek(out var first) ||
+                !EnvelopeCodec.TryDeserialize(bytes, out var ack) || ack.Type != MsgType.Ack || ack.ReplyTo != first.Id)
+            {
+                return Task.FromResult(true);
+            }
+
+            ackAttempts.Enqueue(attempts.Count);
+            if (ackAttempts.Count == 1)
+            {
+                return Task.FromResult(false);
+            }
+            reAck.TrySetResult(ack.MessageId);
+            return releaseReAck.Task;
+        };
+        helperClient.MessageReceived += (_, message) =>
+        {
+            if (message.Channel == NknBridgeChannel.Control && message.Source == hostClient.Address &&
+                attempts.TryPeek(out var first) && EnvelopeCodec.TryDeserialize(message.Payload, out var ack) &&
+                ack.Type == MsgType.Ack && ack.ReplyTo == first.Id)
+            {
+                receivedAck.TrySetResult(ack.MessageId);
+            }
+        };
+
+        var original = "first"u8.ToArray();
+        var send = helper.SendChatMessageAsync(original, ct);
+        try
+        {
+            await reAck.Task.WaitAsync(ct);
+            Assert.False(send.IsCompleted);
+            Assert.False(receivedAck.Task.IsCompleted);
+            var sent = attempts.ToArray();
+            Assert.Equal(2, sent.Length);
+            Assert.Equal(sent[0].Bytes, sent[1].Bytes);
+            Assert.Equal(original, Assert.Single(messages));
+        }
+        finally
+        {
+            releaseReAck.TrySetResult(true);
+        }
+        await send;
+        Assert.Equal(await reAck.Task, await receivedAck.Task.WaitAsync(ct));
+
+        var fresh = "next"u8.ToArray();
+        await helper.SendChatMessageAsync(fresh, ct);
+        Assert.Equal(new[] { 1, 2 }, ackAttempts);
+        var all = attempts.ToArray();
+        Assert.Equal(3, all.Length);
+        Assert.NotEqual(all[0].Id, all[2].Id);
+        Assert.Collection(messages, first => Assert.Equal(original, first), next => Assert.Equal(fresh, next));
+        Assert.Equal(0, Volatile.Read(ref disconnects));
+        Assert.Equal(sessionId, host.CurrentSessionSecurityState.SessionId?.Value);
+        Assert.Equal(sessionId, helper.CurrentSessionSecurityState.SessionId?.Value);
+    }
+
+    [Fact]
     public async Task Media_ReplayedFragmentCompletesOneFrame_ThenFreshFrameArrives()
     {
         var sessionId = await CoreSmokeTestsBase.ApproveNknSessionAsync(host, helper, timeout.Token,
