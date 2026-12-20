@@ -63,9 +63,17 @@ func forceDrop(t *testing.T, lane *drainLane, packet func(byte) []byte, pattern 
 	return d
 }
 
-// A nil wantFrame requires suppression. In either case verify D's ID and
-// bytes after decryption so a missing input cannot masquerade as deduplication.
 func checkD(t *testing.T, lane *drainLane, frame []byte, id byte, src string, data []byte, out *heldStdout, wantFrame []byte) {
+	t.Helper()
+	want := &payloads.Payload{
+		MessageId: []byte{0, 0, 0, 0, 0, 0, 0, id}, NoReply: true, Data: append(bytes.Clone(data), 'D'),
+	}
+	checkRetryDelivery(t, lane, frame, src, want, out, wantFrame)
+}
+
+// A nil wantFrame requires suppression. Verify the ID and bytes after
+// decryption so a missing input cannot masquerade as deduplication.
+func checkRetryDelivery(t *testing.T, lane *drainLane, frame []byte, src string, want *payloads.Payload, out *heldStdout, wantFrame []byte) {
 	t.Helper()
 	inner := lane.mc.GetDefaultClient().OnMessage
 	var decrypted, received []*nkn.Message
@@ -83,20 +91,17 @@ func checkD(t *testing.T, lane *drainLane, frame []byte, id byte, src string, da
 	}
 	synctest.Wait()
 	if len(decrypted) != 1 || len(inner.C) != 0 || len(lane.mc.OnMessage.C) != 0 || len(lane.queue) != 0 {
-		t.Fatalf("D ID=%c: expected one decryption and empty queues, decrypted=%d", id, len(decrypted))
-	}
-	want := &payloads.Payload{
-		MessageId: []byte{0, 0, 0, 0, 0, 0, 0, id}, NoReply: true, Data: append(bytes.Clone(data), 'D'),
+		t.Fatalf("ID=%x: expected one decryption and empty queues, decrypted=%d", want.MessageId, len(decrypted))
 	}
 	checkMessage(t, decrypted[0], src, want)
 	if wantFrame != nil {
 		if len(received) != 1 || !bytes.Equal(out.Bytes(), wantFrame) {
-			t.Fatalf("D ID=%c: expected exactly one matching delivery at drain and stdout", id)
+			t.Fatalf("ID=%x: expected exactly one matching delivery at drain and stdout", want.MessageId)
 		}
 		checkMessage(t, received[0], src, want)
 	} else if len(received) != 0 || out.Len() != 0 {
-		t.Fatalf("D ID=%c: cached ID was not suppressed before the drain", id)
+		t.Fatalf("ID=%x: cached ID was not suppressed before the drain", want.MessageId)
 	}
-	t.Logf("D ID=%c: decrypted=1 delivered=%d", id, len(received))
+	t.Logf("ID=%x: decrypted=1 delivered=%d", want.MessageId, len(received))
 	out.Reset()
 }

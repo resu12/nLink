@@ -270,6 +270,14 @@ func TestSDKSendParity(t *testing.T) {
 	t.Log("Go: control/media/bulk encrypted, exact destinations and bytes, noReply=true, no waiters; wire NoReply=true/true/true")
 }
 
+func controlSendFrame(dst string, data []byte) []byte {
+	frame := make([]byte, 16)
+	frame[1], frame[2] = 2, 1 // Protocol v2, send, control (lane zero).
+	binary.LittleEndian.PutUint16(frame[6:], uint16(len(dst)))
+	binary.LittleEndian.PutUint32(frame[10:], uint32(len(data)))
+	return append(append(frame, dst...), data...)
+}
+
 func TestSDKSendControlRetry(t *testing.T) {
 	v, sender, pub, priv := sdkSendKeys(t)
 	control := readSendVectors(t)[0]
@@ -278,11 +286,7 @@ func TestSDKSendControlRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frame := make([]byte, 16)
-	frame[1], frame[2] = 2, 1 // Protocol v2, send, control (lane zero).
-	binary.LittleEndian.PutUint16(frame[6:], uint16(len(dst)))
-	binary.LittleEndian.PutUint32(frame[10:], uint32(len(data)))
-	frame = append(append(frame, dst...), data...)
+	frame := controlSendFrame(dst, data)
 
 	synctest.Test(t, func(t *testing.T) {
 		lane := newSendLane(t, sender, control.Sender, v.PublicKeyB)
@@ -326,7 +330,7 @@ func TestSDKSendControlRetry(t *testing.T) {
 	})
 }
 
-func decryptOutbound(t *testing.T, data []byte, destination string, pub, priv *[32]byte) *payloads.Payload {
+func outboundEnvelope(t *testing.T, data []byte, destination string) []byte {
 	t.Helper()
 	var frame pb.ClientMessage
 	var outbound pb.OutboundMessage
@@ -335,8 +339,18 @@ func decryptOutbound(t *testing.T, data []byte, destination string, pub, priv *[
 		!slices.Equal(outbound.Dests, []string{destination}) {
 		t.Fatal("wrong destination or frame")
 	}
+	return outbound.Payloads[0]
+}
+
+func decryptOutbound(t *testing.T, data []byte, destination string, pub, priv *[32]byte) *payloads.Payload {
+	t.Helper()
+	return decryptEnvelope(t, outboundEnvelope(t, data, destination), pub, priv)
+}
+
+func decryptEnvelope(t *testing.T, data []byte, pub, priv *[32]byte) *payloads.Payload {
+	t.Helper()
 	var envelope payloads.Message
-	if proto.Unmarshal(outbound.Payloads[0], &envelope) != nil || !envelope.Encrypted || len(envelope.Nonce) != 24 {
+	if proto.Unmarshal(data, &envelope) != nil || !envelope.Encrypted || len(envelope.Nonce) != 24 {
 		t.Fatal("expected encrypted envelope")
 	}
 	clear, ok := box.Open(nil, envelope.Payload, (*[24]byte)(envelope.Nonce), pub, priv)
