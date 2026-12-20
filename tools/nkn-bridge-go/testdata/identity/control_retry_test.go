@@ -44,99 +44,97 @@ func startControlPeer(t *testing.T, id, key string, lane stdio.Lane, out io.Writ
 	return input
 }
 
-func TestSDKControlRetryAfterSaturation(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		loss drainPattern
-	}{{"multiclient", retryMulti}, {"drain", retryDrain}} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { checkControlRetry(t, tc.loss, false) })
-		})
-	}
+// A peer sends and drains on the same MultiClient and WebSocket. The reverse
+// leg is an application ACK, not an SDK reply or a second registration.
+type controlPeer struct {
+	*drainLane
+	sends     *sdkSendLane
+	input     *io.PipeWriter
+	out       heldStdout
+	pub, priv *[32]byte
 }
 
-func checkControlRetry(t *testing.T, loss drainPattern, dotnet bool) {
-	v, sender, senderPub, receiverPriv := sdkSendKeys(t)
-	_, seed := identitySeeds()
-	receiver, err := nkn.NewAccount(seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, ok := ed25519.PublicKeyToCurve25519PublicKey((*[32]byte)(receiver.PubKey()))
-	if !ok {
-		t.Fatal("invalid receiver public key")
-	}
-	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(sender.PrivKey()))
+func (p *controlPeer) BeginSend(dst string, data []byte) (func() error, error) {
+	return p.sends.BeginSend(dst, data)
+}
+
+func controlPair(t *testing.T) (*controlPeer, *controlPeer) {
+	t.Helper()
+	v := readIdentityVectors(t)
+	a, b := identitySeeds()
 	control := readSendVectors(t)[0]
-	data, err := hex.DecodeString(control.Hex)
+	open := func(seed []byte, id, key, nodeKey string) *controlPeer {
+		t.Helper()
+		account, err := nkn.NewAccount(seed)
+		if err != nil || hex.EncodeToString(account.PubKey()) != key {
+			t.Fatal("invalid synthetic control peer")
+		}
+		pub, ok := ed25519.PublicKeyToCurve25519PublicKey((*[32]byte)(account.PubKey()))
+		if !ok {
+			t.Fatal("invalid control public key")
+		}
+		cfg := nkn.GetDefaultClientConfig()
+		cfg.MsgChanLen, cfg.MsgCacheCleanupInterval = 1, -1
+		mc, pipes := openSDKPipes(t, cfg, account, id, nodeKey, 0)
+		if mc.Address() != id+"."+key || cap(mc.OnMessage.C) != 1 {
+			t.Fatal("unexpected SDK peer or receive capacity")
+		}
+		p := &controlPeer{
+			drainLane: &drainLane{identityLane: identityLane{mc.Address()}, t: t, mc: mc, ws: pipes[0], queue: make(chan *nkn.Message, 2)},
+			sends:     captureSDKSendLane(mc, pipes[0]),
+			pub:       pub,
+			priv:      ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(account.PrivKey())),
+		}
+		p.input = startControlPeer(t, id, key, p, &p.out)
+		p.out.Reset() // Discard connect events only.
+		return p
+	}
+	return open(a, control.Sender, v.PublicKey, v.PublicKeyB), open(b, control.Recipient, v.PublicKeyB, v.PublicKey)
+}
+
+// Replace only the node routing wrapper. Both SDKs see the same encrypted payload.
+func (p *controlPeer) sendTo(t *testing.T, dst *controlPeer, wire []byte) ([]byte, *payloads.Payload) {
+	t.Helper()
+	if _, err := p.input.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	if len(p.sends.packet) != 1 {
+		t.Fatalf("expected one SDK send, got %d", len(p.sends.packet))
+	}
+	envelope := outboundEnvelope(t, <-p.sends.packet, dst.addr)
+	sent := decryptEnvelope(t, envelope, p.pub, dst.priv)
+	if len(sent.MessageId) != nkn.MessageIDSize || sent.Type != payloads.PayloadType_BINARY ||
+		!sent.NoReply || !bytes.Equal(wire, controlSendFrame(dst.addr, sent.Data)) {
+		t.Fatal("invalid control send")
+	}
+	in, err := proto.Marshal(&pb.InboundMessage{Src: p.addr, Payload: envelope})
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, dst := control.Sender+"."+v.PublicKey, control.Recipient+"."+v.PublicKeyB
-	tx := newSendLane(t, sender, control.Sender, v.PublicKeyB)
-	cfg := nkn.GetDefaultClientConfig()
-	cfg.MsgChanLen, cfg.MsgCacheCleanupInterval = 1, -1
-	mc, pipes := openSDKPipes(t, cfg, receiver, control.Recipient, v.PublicKey, 0)
-	rx := &drainLane{identityLane: identityLane{mc.Address()}, t: t, mc: mc, ws: pipes[0], queue: make(chan *nkn.Message, 2)}
-	if tx.client.Address() != src || mc.Address() != dst || cap(mc.OnMessage.C) != 1 {
-		t.Fatal("unexpected SDK peers or receive capacity")
+	frame, err := proto.Marshal(&pb.ClientMessage{MessageType: pb.ClientMessageType_INBOUND_MESSAGE, Message: in})
+	if err != nil {
+		t.Fatal(err)
 	}
-	input := startControlPeer(t, control.Sender, v.PublicKey, tx, io.Discard)
+	return frame, sent
+}
+
+func (p *controlPeer) loseToSaturation(t *testing.T, from *controlPeer, frame []byte, first *payloads.Payload, loss drainPattern) {
+	t.Helper()
+	rx, out, mc, src := p.drainLane, &p.out, p.mc, from.addr
 	release := make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	defer resume()
-	out := &heldStdout{release: release}
-	startControlPeer(t, control.Recipient, v.PublicKeyB, rx, out)
-	out.Reset() // Discard connect events only.
-	if dotnet {
-		writeChatResult(t, map[string]string{"Source": src, "Destination": dst})
-	}
-
-	// Replace only the node routing wrapper. Forward the SDK's encrypted
-	// payload verbatim, including its independently generated message ID.
-	send := func(body []byte) ([]byte, *payloads.Payload) {
-		t.Helper()
-		wire := controlSendFrame(dst, body)
-		if dotnet {
-			// Block for the actual transport write, including the ACK-timeout retry.
-			wire = readChatSend(t, dst)
-			body = wire[16+len(dst):]
-		}
-		if _, err := input.Write(wire); err != nil {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		if len(tx.packet) != 1 {
-			t.Fatalf("expected one SDK send, got %d", len(tx.packet))
-		}
-		envelope := outboundEnvelope(t, <-tx.packet, dst)
-		sent := decryptEnvelope(t, envelope, senderPub, receiverPriv)
-		if len(sent.MessageId) != nkn.MessageIDSize || sent.Type != payloads.PayloadType_BINARY ||
-			!sent.NoReply || !bytes.Equal(sent.Data, body) {
-			t.Fatal("invalid control send")
-		}
-		in, err := proto.Marshal(&pb.InboundMessage{Src: tx.client.Address(), Payload: envelope})
-		if err != nil {
-			t.Fatal(err)
-		}
-		frame, err := proto.Marshal(&pb.ClientMessage{MessageType: pb.ClientMessageType_INBOUND_MESSAGE, Message: in})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return frame, sent
-	}
-	var first *payloads.Payload
+	out.release = release
 	// Only the background pressure (A/B/C) uses synthetic SDK IDs.
 	packet := func(tag byte) []byte {
 		if tag == 'D' {
-			frame, sent := send(data)
-			first = sent
 			return frame
 		}
 		return encryptedInbound(t, src, &payloads.Payload{
 			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, 0, tag},
 			NoReply: true, Data: []byte{tag},
-		}, pub, priv)
+		}, p.pub, from.priv)
 	}
 	if err := rx.ws.WriteMessage(websocket.BinaryMessage, packet('A')); err != nil {
 		t.Fatal(err)
@@ -175,33 +173,43 @@ func checkControlRetry(t *testing.T, loss drainPattern, dotnet bool) {
 		t.Fatal("expected only A/B/C after releasing stdout")
 	}
 	out.Reset()
-	if dotnet {
-		writeChatResult(t, chatResult{SDKID: first.MessageId})
-	}
+}
 
-	// Only the standalone case simulates the resend. Both use SDK-generated IDs.
-	retry, second := send(data)
+func TestSDKControlRetryAfterSaturation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		loss drainPattern
+	}{{"multiclient", retryMulti}, {"drain", retryDrain}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkControlRetry(t, tc.loss) })
+		})
+	}
+}
+
+func checkControlRetry(t *testing.T, loss drainPattern) {
+	tx, rx := controlPair(t)
+	data, err := hex.DecodeString(readSendVectors(t)[0].Hex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := controlSendFrame(rx.addr, data)
+	initial, first := tx.sendTo(t, rx, wire)
+	rx.loseToSaturation(t, tx, initial, first, loss)
+	lost := rx.overflow
+	retry, second := tx.sendTo(t, rx, wire)
 	if !bytes.Equal(first.Data, second.Data) || bytes.Equal(first.MessageId, second.MessageId) {
 		t.Fatal("expected identical resend bytes with a fresh SDK ID")
 	}
-	delivered := checkRetryDelivery(t, rx, retry, src, second, out, drainFrame(0, src, first.Data))
-	if dotnet {
-		writeChatResult(t, chatResult{SDKID: second.MessageId, Frame: delivered})
-	} else {
-		checkRetryDelivery(t, rx, retry, src, second, out, nil)
-	}
+	checkRetryDelivery(t, rx.drainLane, retry, tx.addr, second, &rx.out, drainFrame(0, tx.addr, data))
+	checkRetryDelivery(t, rx.drainLane, retry, tx.addr, second, &rx.out, nil)
 	fresh := append(bytes.Clone(data), 'E')
-	frame, third := send(fresh)
+	frame, third := tx.sendTo(t, rx, controlSendFrame(rx.addr, fresh))
 	if bytes.Equal(first.Data, third.Data) || bytes.Equal(third.MessageId, second.MessageId) || bytes.Equal(third.MessageId, first.MessageId) {
 		t.Fatal("fresh message reused a previous ID or payload")
 	}
-	delivered = checkRetryDelivery(t, rx, frame, src, third, out, drainFrame(0, src, third.Data))
-	if rx.overflow != lost || len(tx.packet) != 0 {
+	checkRetryDelivery(t, rx.drainLane, frame, tx.addr, third, &rx.out, drainFrame(0, tx.addr, fresh))
+	if rx.overflow != lost || len(tx.sends.packet) != 0 || len(rx.sends.packet) != 0 {
 		t.Fatal("unexpected extra drop or send")
 	}
-	if dotnet {
-		writeChatResult(t, chatResult{SDKID: third.MessageId, Frame: delivered})
-	} else {
-		t.Log("first lost, fresh-ID resend delivered once, duplicate suppressed, fresh payload delivered once")
-	}
+	t.Log("first lost, fresh-ID resend delivered once, duplicate suppressed, fresh payload delivered once")
 }

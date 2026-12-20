@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 )
@@ -13,9 +14,12 @@ import (
 // Driven only by GoSdkChatRetryTests. One process and SDK pair per session.
 func TestSDKDotNetChatRetry(t *testing.T) {
 	var loss drainPattern
-	switch os.Getenv("NLINK_FIXTURE_CHAT_LOSS") {
-	case "":
+	boundary := os.Getenv("NLINK_FIXTURE_CHAT_LOSS")
+	if boundary == "" {
 		t.Skip("requires the .NET chat sender")
+	}
+	queue, loseACK := strings.CutPrefix(boundary, "ack-")
+	switch queue {
 	case "multiclient":
 		loss = retryMulti
 	case "drain":
@@ -23,7 +27,49 @@ func TestSDKDotNetChatRetry(t *testing.T) {
 	default:
 		t.Fatal("unknown chat loss boundary")
 	}
-	synctest.Test(t, func(t *testing.T) { checkControlRetry(t, loss, true) })
+	synctest.Test(t, func(t *testing.T) {
+		helper, host := controlPair(t)
+		writeChatResult(t, map[string]string{"Source": helper.addr, "Destination": host.addr})
+
+		// Each leg waits for a new .NET write. Never synthesize an ACK or retry.
+		ids := make(map[string]bool)
+		relay := func(from, to *controlPeer, drop bool) []byte {
+			t.Helper()
+			frame, sent := from.sendTo(t, to, readChatSend(t, to.addr))
+			if ids[string(sent.MessageId)] {
+				t.Fatal("SDK reused a message ID")
+			}
+			ids[string(sent.MessageId)] = true
+			result := chatResult{SDKID: sent.MessageId}
+			if drop {
+				to.loseToSaturation(t, from, frame, sent, loss)
+			} else {
+				before := to.overflow
+				result.Frame = checkRetryDelivery(t, to.drainLane, frame, from.addr, sent, &to.out, drainFrame(0, from.addr, sent.Data))
+				if to.overflow != before {
+					t.Fatal("unexpected receive overflow")
+				}
+			}
+			if len(from.sends.packet) != 0 || len(to.sends.packet) != 0 {
+				t.Fatal("unexpected extra SDK write")
+			}
+			writeChatResult(t, result)
+			return sent.Data
+		}
+
+		first := relay(helper, host, !loseACK)
+		if loseACK {
+			relay(host, helper, true)
+		}
+		if !bytes.Equal(first, relay(helper, host, false)) {
+			t.Fatal("chat retry changed the envelope")
+		}
+		relay(host, helper, false)
+		if bytes.Equal(first, relay(helper, host, false)) {
+			t.Fatal("expected a fresh chat envelope")
+		}
+		relay(host, helper, false)
+	})
 }
 
 // The parent supplies protocol-v2 binary control frames, not a script of

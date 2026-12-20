@@ -159,7 +159,10 @@ func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSen
 	cfg := nkn.GetDefaultClientConfig()
 	cfg.MsgCacheCleanupInterval = -1 // No background janitor outliving the synctest.
 	mc, pipes := openSDKPipes(t, cfg, account, id, nodeKey, 0)
-	ws := pipes[0]
+	return captureSDKSendLane(mc, pipes[0])
+}
+
+func captureSDKSendLane(mc *nkn.MultiClient, ws *websocket.Conn) *sdkSendLane {
 	lane := &sdkSendLane{identityLane{mc.Address()}, mc, make(chan []byte, 2)}
 	go func() {
 		defer close(lane.packet)

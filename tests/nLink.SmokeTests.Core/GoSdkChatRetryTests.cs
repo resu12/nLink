@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Threading.Channels;
 using NLink.Infra.Nkn;
 
 namespace NLink.SmokeTests;
@@ -24,6 +25,8 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
     [GoSdkChatTheory]
     [InlineData("multiclient")]
     [InlineData("drain")]
+    [InlineData("ack-multiclient")]
+    [InlineData("ack-drain")]
     public async Task Control_Saturation_RealRetryDeliversOnce_ThenFreshChat(string loss)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -42,7 +45,7 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         FakeNknClient.ResetNetwork();
         try
         {
-            await CheckChatAsync(child, ct);
+            await CheckChatAsync(child, loss.StartsWith("ack-", StringComparison.Ordinal), ct);
             child.StandardInput.Close();
             var tail = await child.StandardOutput.ReadToEndAsync(ct);
             await child.WaitForExitAsync(ct);
@@ -58,7 +61,7 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         }
     }
 
-    private static async Task CheckChatAsync(Process child, CancellationToken ct)
+    private static async Task CheckChatAsync(Process child, bool loseAck, CancellationToken ct)
     {
         async Task<T> ReadAsync<T>() where T : class
         {
@@ -70,22 +73,30 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         var peers = await ReadAsync<Peers>();
         using var hostClient = new FakeNknClient(peers.Destination);
         using var helperClient = new FakeNknClient(peers.Source);
-        var attempts = new ConcurrentQueue<(string Id, byte[] Bytes)>();
+        var chatIds = new ConcurrentDictionary<string, byte>();
         var sdkIds = new HashSet<string>();
         var messages = new ConcurrentQueue<byte[]>();
-        var acks = new ConcurrentQueue<string>();
+        var arrivals = new ConcurrentQueue<string>();
+        var acks = new ConcurrentQueue<(string Id, string ReplyTo)>();
+        hostClient.MessageReceived += (_, message) =>
+        {
+            if (message.Channel == NknBridgeChannel.Control && message.Source == peers.Source &&
+                EnvelopeCodec.TryDeserialize(message.Payload, out var chat) && chat.Type == MsgType.Chat)
+                arrivals.Enqueue(chat.MessageId);
+        };
         // Observe the actual return ACK before the sender can complete its pending wait.
         helperClient.MessageReceived += (_, message) =>
         {
             if (message.Channel == NknBridgeChannel.Control && message.Source == peers.Destination &&
                 EnvelopeCodec.TryDeserialize(message.Payload, out var ack) && ack.Type == MsgType.Ack &&
-                ack.ReplyTo is { } id && attempts.Any(x => x.Id == id))
-                acks.Enqueue(id);
+                ack.ReplyTo is { } id && chatIds.ContainsKey(id))
+                acks.Enqueue((ack.MessageId, id));
         };
         var options = NknTransportOptions.Load();
         var receiver = new NknIdentity("receiver", peers.Destination);
         using var host = new NknSignalingTransport(hostClient, options, receiver);
-        using var helper = new NknSignalingTransport(helperClient, options, new NknIdentity("peer", peers.Source));
+        var sender = new NknIdentity("peer", peers.Source);
+        using var helper = new NknSignalingTransport(helperClient, options, sender);
         var session = await ApproveNknSessionAsync(host, helper, ct);
         var connects = (hostClient.ConnectCount, helperClient.ConnectCount);
         var disconnects = 0;
@@ -93,42 +104,51 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         helper.Disconnected += (_, _) => Interlocked.Increment(ref disconnects);
         host.ChatMessageReceived += (_, e) => messages.Enqueue(e.Payload);
 
-        // Receive-only adapter: its supervisor is never started. Only a decoded
-        // Go stdout frame can deliver chat. Setup and the ACK use the fake link.
-        using var adapter = new RealNknClientAdapter(receiver, options);
-        adapter.MessageReceived += (_, message) => hostClient.Receive(message);
-        helperClient.BeforeSendCoreAsync = (destination, bytes, lane, _) =>
+        // Intercept only chat and its matching ACKs after approval. Queue local
+        // writes without waiting for delivery: the real .NET ACK timer owns retry.
+        var outbound = Channel.CreateUnbounded<(string Source, string Destination, NknBridgeChannel Lane, byte[] Bytes)>();
+        void Route(FakeNknClient client, Func<Envelope, bool> matches)
         {
-            if (EnvelopeCodec.TryDeserialize(bytes, out var chat) && chat.Type == MsgType.Chat)
+            bool Routed(byte[] bytes) => EnvelopeCodec.TryDeserialize(bytes, out var env) && matches(env);
+            client.BeforeSendCoreAsync = (destination, bytes, lane, _) =>
             {
-                Assert.Equal(peers.Destination, destination);
-                Assert.Equal(NknBridgeChannel.Control, lane);
-                attempts.Enqueue((chat.MessageId, bytes.ToArray()));
-            }
-            return Task.CompletedTask;
-        };
-        helperClient.ShouldDeliverSendAsync = async (destination, bytes, _) =>
-        {
-            if (!EnvelopeCodec.TryDeserialize(bytes, out var chat) || chat.Type != MsgType.Chat)
-                return true;
+                if (Routed(bytes))
+                    outbound.Writer.TryWrite((client.Address, destination, lane, bytes.ToArray()));
+                return Task.CompletedTask;
+            };
+            client.ShouldDeliverSendAsync = (_, bytes, _) => Task.FromResult(!Routed(bytes));
+        }
+        Route(helperClient, env => env.Type == MsgType.Chat);
+        Route(hostClient, env => env.Type == MsgType.Ack && env.ReplyTo is { } id && chatIds.ContainsKey(id));
 
-            var wire = BridgeBinaryProtocol.BuildSendFrame(destination, bytes, NknBridgeChannel.Control);
+        // Neither adapter starts its supervisor. Only real Go receive frames
+        // reach the two transports, including the replacement ACK.
+        using var hostAdapter = new RealNknClientAdapter(receiver, options);
+        using var helperAdapter = new RealNknClientAdapter(sender, options);
+        hostAdapter.MessageReceived += (_, message) => hostClient.Receive(message);
+        helperAdapter.MessageReceived += (_, message) => helperClient.Receive(message);
+
+        async Task<(Envelope Envelope, byte[] Bytes)> RelayAsync(MsgType type, bool drop = false)
+        {
+            var item = await outbound.Reader.ReadAsync(ct);
+            var chat = type == MsgType.Chat;
+            Assert.Equal(chat ? peers.Source : peers.Destination, item.Source);
+            Assert.Equal(chat ? peers.Destination : peers.Source, item.Destination);
+            Assert.Equal(NknBridgeChannel.Control, item.Lane);
+            Assert.True(EnvelopeCodec.TryDeserialize(item.Bytes, out var env));
+            Assert.Equal(type, env.Type);
+            if (chat) chatIds.TryAdd(env.MessageId, 0);
+
+            var wire = BridgeBinaryProtocol.BuildSendFrame(item.Destination, item.Bytes, item.Lane);
             await child.StandardInput.BaseStream.WriteAsync(wire, ct);
             await child.StandardInput.BaseStream.FlushAsync(ct);
             var result = await ReadAsync<Result>();
             Assert.Equal(8, result.SDKID.Length);
             Assert.True(sdkIds.Add(Convert.ToHexString(result.SDKID)), "SDK reused a message ID.");
-            if (attempts.Count == 1)
+            if (drop)
             {
                 Assert.Null(result.Frame);
-                return false;
-            }
-            if (attempts.Count == 2)
-            {
-                Assert.Empty(messages);
-                Assert.Empty(acks);
-                Assert.Equal(attempts.First().Id, chat.MessageId);
-                Assert.Equal(attempts.First().Bytes, bytes);
+                return (env, item.Bytes);
             }
             Assert.NotNull(result.Frame);
             var frames = new List<BridgeBinaryFrame>();
@@ -140,27 +160,56 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
             Assert.Equal(BridgeBinaryFrameKind.Message, received.Kind);
             Assert.Equal(NknBridgeChannel.Control, received.Channel);
             Assert.False(received.IsTopic);
-            Assert.Equal(peers.Source, received.PrimaryText);
-            Assert.Equal(bytes, received.Payload);
-            adapter.HandleBinaryBridgeFrameForTests(received);
-            return false; // Never also deliver the original fake-client buffer.
-        };
+            Assert.Equal(item.Source, received.PrimaryText);
+            Assert.Equal(item.Bytes, received.Payload);
+            (chat ? hostAdapter : helperAdapter).HandleBinaryBridgeFrameForTests(received);
+            return (env, item.Bytes);
+        }
 
         var original = "first"u8.ToArray();
-        await helper.SendChatMessageAsync(original, ct);
-        Assert.Equal(2, attempts.Count);
-        Assert.Equal(2, sdkIds.Count);
+        var send = helper.SendChatMessageAsync(original, ct);
+        var first = await RelayAsync(MsgType.Chat, drop: !loseAck);
+        var firstId = first.Envelope.MessageId;
+        string? droppedAckId = null;
+        if (loseAck)
+        {
+            Assert.Equal(firstId, Assert.Single(arrivals));
+            Assert.Equal(original, Assert.Single(messages));
+            var lost = await RelayAsync(MsgType.Ack, drop: true);
+            Assert.Equal(firstId, lost.Envelope.ReplyTo);
+            droppedAckId = lost.Envelope.MessageId;
+        }
+        else
+        {
+            Assert.Empty(arrivals);
+            Assert.Empty(messages);
+        }
+
+        var retry = await RelayAsync(MsgType.Chat);
+        Assert.Equal(firstId, retry.Envelope.MessageId);
+        Assert.Equal(first.Bytes, retry.Bytes);
+        Assert.Equal(loseAck ? new[] { firstId, firstId } : new[] { firstId }, arrivals);
         Assert.Equal(original, Assert.Single(messages));
-        var firstId = attempts.First().Id;
-        Assert.Equal(firstId, Assert.Single(acks));
+        Assert.False(send.IsCompleted);
+        Assert.Empty(acks);
+        var accepted = await RelayAsync(MsgType.Ack);
+        Assert.Equal(firstId, accepted.Envelope.ReplyTo);
+        Assert.NotEqual(droppedAckId, accepted.Envelope.MessageId);
+        await send.WaitAsync(ct);
+        Assert.Equal((accepted.Envelope.MessageId, firstId), Assert.Single(acks));
 
         var fresh = "next"u8.ToArray();
-        await helper.SendChatMessageAsync(fresh, ct);
-        Assert.Equal(3, attempts.Count);
-        Assert.Equal(3, sdkIds.Count);
-        Assert.NotEqual(firstId, attempts.Last().Id);
-        Assert.Equal(new[] { firstId, attempts.Last().Id }, acks);
+        var next = helper.SendChatMessageAsync(fresh, ct);
+        var nextId = (await RelayAsync(MsgType.Chat)).Envelope.MessageId;
+        Assert.NotEqual(firstId, nextId);
+        var freshAck = (await RelayAsync(MsgType.Ack)).Envelope;
+        Assert.Equal(nextId, freshAck.ReplyTo);
+        await next.WaitAsync(ct);
+        Assert.Equal(new[] { (accepted.Envelope.MessageId, firstId), (freshAck.MessageId, nextId) }, acks);
+        Assert.Equal(loseAck ? new[] { firstId, firstId, nextId } : new[] { firstId, nextId }, arrivals);
         Assert.Collection(messages, a => Assert.Equal(original, a), b => Assert.Equal(fresh, b));
+        Assert.Equal(loseAck ? 6 : 5, sdkIds.Count);
+        Assert.False(outbound.Reader.TryPeek(out _), "Unexpected extra chat or ACK.");
         Assert.Equal(0, Volatile.Read(ref disconnects));
         Assert.Equal(connects, (hostClient.ConnectCount, helperClient.ConnectCount));
         Assert.Equal(session, host.CurrentSessionSecurityState.SessionId?.Value);
