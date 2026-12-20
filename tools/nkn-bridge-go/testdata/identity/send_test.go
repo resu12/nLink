@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/protobuf/proto"
@@ -43,6 +45,12 @@ type sdkSendLane struct {
 	identityLane
 	client *nkn.MultiClient
 	packet chan []byte
+}
+
+// Binary BeginSend has no options parameter. This offline SDK adapter uses
+// Node's no-reply policy and lets the SDK choose the ID on each call.
+func (l *sdkSendLane) BeginSend(dst string, data []byte) (func() error, error) {
+	return l.BeginDirectSend(dst, data, true)
 }
 
 func (l *sdkSendLane) BeginDirectSend(dst string, data []byte, noReply bool) (func() error, error) {
@@ -148,13 +156,18 @@ func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id,
 
 func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSendLane {
 	t.Helper()
-	mc, pipes := openSDKPipes(t, nkn.GetDefaultClientConfig(), account, id, nodeKey, 0)
+	cfg := nkn.GetDefaultClientConfig()
+	cfg.MsgCacheCleanupInterval = -1 // No background janitor outliving the synctest.
+	mc, pipes := openSDKPipes(t, cfg, account, id, nodeKey, 0)
 	ws := pipes[0]
-	lane := &sdkSendLane{identityLane{mc.Address()}, mc, make(chan []byte, 1)}
+	lane := &sdkSendLane{identityLane{mc.Address()}, mc, make(chan []byte, 2)}
 	go func() {
 		defer close(lane.packet)
-		kind, data, err := ws.ReadMessage()
-		if err == nil && kind == websocket.BinaryMessage {
+		for {
+			kind, data, err := ws.ReadMessage()
+			if err != nil || kind != websocket.BinaryMessage {
+				return
+			}
 			lane.packet <- data
 		}
 	}()
@@ -174,7 +187,8 @@ func readSendVectors(t *testing.T) []sendVector {
 	return sends
 }
 
-func TestSDKSendParity(t *testing.T) {
+func sdkSendKeys(t *testing.T) (identityVectors, *nkn.Account, *[32]byte, *[32]byte) {
+	t.Helper()
 	v := readIdentityVectors(t)
 	a, b := identitySeeds()
 	sender, err := nkn.NewAccount(a)
@@ -190,6 +204,27 @@ func TestSDKSendParity(t *testing.T) {
 		t.Fatal("invalid sender public key")
 	}
 	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(receiver.PrivKey()))
+	return v, sender, pub, priv
+}
+
+func (lane *sdkSendLane) checkSend(t *testing.T, send sendVector, destination string, pub, priv *[32]byte) []byte {
+	t.Helper()
+	// v1.4.8 registers waiters before writing. Inspect the idle original
+	// client's cache after success, with no inbound response or expiry.
+	cache := reflect.ValueOf(lane.client.GetDefaultClient()).Elem().FieldByName("responseChannels")
+	if cache.Elem().FieldByName("items").Len() != 0 {
+		t.Fatalf("%s registered a reply waiter", send.Channel)
+	}
+	payload := decryptOutbound(t, <-lane.packet, destination, pub, priv)
+	if payload.Type != payloads.PayloadType_BINARY ||
+		!payload.NoReply || hex.EncodeToString(payload.Data) != send.Hex {
+		t.Fatalf("%s: invalid decrypted payload or missing NoReply", send.Channel)
+	}
+	return payload.MessageId
+}
+
+func TestSDKSendParity(t *testing.T) {
+	v, sender, pub, priv := sdkSendKeys(t)
 	sends := readSendVectors(t)
 
 	lanes := make(map[string]*sdkSendLane)
@@ -230,20 +265,65 @@ func TestSDKSendParity(t *testing.T) {
 		t.Fatal("expected exactly one send ACK per lane")
 	}
 	for _, send := range sends {
-		lane := lanes[send.Sender]
-		// v1.4.8 registers waiters before writing. Inspect the idle original
-		// client's cache after success, with no inbound response or expiry.
-		cache := reflect.ValueOf(lane.client.GetDefaultClient()).Elem().FieldByName("responseChannels")
-		if cache.Elem().FieldByName("items").Len() != 0 {
-			t.Fatalf("%s registered a reply waiter", send.Channel)
-		}
-		payload := decryptOutbound(t, <-lane.packet, send.Recipient+"."+v.PublicKeyB, pub, priv)
-		if payload.Type != payloads.PayloadType_BINARY ||
-			!payload.NoReply || hex.EncodeToString(payload.Data) != send.Hex {
-			t.Fatalf("%s: invalid decrypted payload or missing NoReply", send.Channel)
-		}
+		lanes[send.Sender].checkSend(t, send, send.Recipient+"."+v.PublicKeyB, pub, priv)
 	}
 	t.Log("Go: control/media/bulk encrypted, exact destinations and bytes, noReply=true, no waiters; wire NoReply=true/true/true")
+}
+
+func TestSDKSendControlRetry(t *testing.T) {
+	v, sender, pub, priv := sdkSendKeys(t)
+	control := readSendVectors(t)[0]
+	dst := control.Recipient + "." + v.PublicKeyB
+	data, err := hex.DecodeString(control.Hex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, 16)
+	frame[1], frame[2] = 2, 1 // Protocol v2, send, control (lane zero).
+	binary.LittleEndian.PutUint16(frame[6:], uint16(len(dst)))
+	binary.LittleEndian.PutUint32(frame[10:], uint32(len(data)))
+	frame = append(append(frame, dst...), data...)
+
+	synctest.Test(t, func(t *testing.T) {
+		lane := newSendLane(t, sender, control.Sender, v.PublicKeyB)
+		reader, input := io.Pipe()
+		defer input.Close()
+		var diag diagnostics
+		done := make(chan error, 1)
+		go func() {
+			done <- stdio.Run(reader, io.Discard, &diag, func(id string) stdio.Lane {
+				if id == control.Sender {
+					return lane
+				}
+				return identityLane{id + "." + v.PublicKey}
+			})
+		}()
+		if _, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n"); err != nil {
+			t.Fatal(err)
+		}
+		var ids [2][]byte
+		for i := range ids {
+			if _, err := input.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if len(lane.packet) != 1 || diag.Len() != 0 {
+				t.Fatalf("attempt %d: expected one SDK packet and no diagnostics", i+1)
+			}
+			ids[i] = lane.checkSend(t, control, dst, pub, priv)
+			if len(ids[i]) != nkn.MessageIDSize {
+				t.Fatalf("attempt %d: missing or invalid SDK ID", i+1)
+			}
+		}
+		if bytes.Equal(ids[0], ids[1]) {
+			t.Fatal("identical control frames reused an SDK message ID")
+		}
+		input.Close()
+		if err := <-done; err != nil || len(lane.packet) != 0 || diag.Len() != 0 {
+			t.Fatal("unexpected bridge error or additional send at shutdown")
+		}
+		t.Log("Go: identical binary control frames, two distinct SDK IDs, encrypted, exact destination and bytes, noReply=true, no waiters; wire NoReply=true/true")
+	})
 }
 
 func decryptOutbound(t *testing.T, data []byte, destination string, pub, priv *[32]byte) *payloads.Payload {

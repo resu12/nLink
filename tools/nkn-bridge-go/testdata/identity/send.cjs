@@ -31,7 +31,7 @@ if (require.main !== module) {
       assert.equal(options.noReply, true);
       assert.equal(await Client.prototype.send.call(this, dest, data, options), null);
       assert.equal(packets.length, 1);
-      const frame = pb.messages.ClientMessage.deserializeBinary(packets[0]);
+      const frame = pb.messages.ClientMessage.deserializeBinary(packets.shift());
       assert.equal(frame.getMessageType(), pb.messages.ClientMessageType.OUTBOUND_MESSAGE);
       const outbound = pb.messages.OutboundMessage.deserializeBinary(frame.getMessage_asU8());
       assert.deepEqual(outbound.getDestsList(), [expected.recipient + '.' + publicKeyB]);
@@ -44,7 +44,8 @@ if (require.main !== module) {
       assert.equal(payload.getType(), pb.payloads.PayloadType.BINARY);
       assert.equal(Buffer.from(payload.getData_asU8()).toString('hex'), expected.hex);
       // The serialized flag is separate from the sender's noReply option.
-      process.send({ channel: expected.channel, wireNoReply: payload.getNoReply() });
+      process.send({ channel: expected.channel, wireNoReply: payload.getNoReply(),
+        messageId: Buffer.from(payload.getMessageId_asU8()).toString('hex') });
       return null;
     };
     setImmediate(() => {
@@ -60,7 +61,20 @@ if (require.main !== module) {
   });
 }
 
+function controlFrame() {
+  const control = sends.find(v => v.channel === 'control');
+  const destination = Buffer.from(control.recipient + '.' + publicKeyB);
+  const data = Buffer.from(control.hex, 'hex');
+  const header = Buffer.alloc(16);
+  header[1] = 2; // Protocol v2, send, control (lane zero).
+  header[2] = 1;
+  header.writeUInt16LE(destination.length, 6);
+  header.writeUInt32LE(data.length, 10);
+  return Buffer.concat([header, destination, data]);
+}
+
 async function check() {
+  const controlRetry = process.argv.includes('--control-retry');
   const { spawn } = require('node:child_process');
   const { once } = require('node:events');
   const { createInterface } = require('node:readline');
@@ -71,7 +85,11 @@ async function check() {
   const exit = once(child, 'close');
   const lines = createInterface({ input: child.stdout });
   const packets = [], acks = [];
-  child.on('message', record => packets.push(record));
+  child.on('message', record => {
+    packets.push(record);
+    // Binary sends have no JSON ACK. Wait for both decrypted SDK packets.
+    if (controlRetry && packets.length === 2) child.stdin.end('{"cmd":"shutdown"}\n');
+  });
   let diagnostics = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
   const write = cmd => child.stdin.write(JSON.stringify(cmd) + '\n');
@@ -82,6 +100,11 @@ async function check() {
       const r = JSON.parse(line);
       assert.notEqual(r.event, 'error');
       if (r.event === 'ready') {
+        if (controlRetry) {
+          const frame = controlFrame();
+          child.stdin.write(Buffer.concat([frame, frame]));
+          continue;
+        }
         for (const v of sends) {
           write({ cmd: 'send', id: v.channel, channel: v.channel, destination: v.recipient + '.' + publicKeyB,
             payloadBase64: Buffer.from(v.hex, 'hex').toString('base64') });
@@ -93,6 +116,15 @@ async function check() {
     }
     assert.equal((await exit)[0], 0);
     assert.ok(!diagnostics.includes(seed.toString('hex')));
+    if (controlRetry) {
+      assert.deepEqual(acks, []);
+      assert.deepEqual(packets.map(p => p.channel), ['control', 'control']);
+      assert.deepEqual(packets.map(p => p.wireNoReply), [false, false]);
+      for (const packet of packets) assert.match(packet.messageId, /^[0-9a-f]{16}$/);
+      assert.notEqual(packets[0].messageId, packets[1].messageId);
+      console.log('Node: identical binary control frames, two distinct SDK IDs, encrypted, exact destination and bytes, noReply=true, no waiters; wire NoReply=false/false');
+      return;
+    }
     const channels = ['control', 'media', 'bulk'];
     assert.deepEqual(acks, channels);
     assert.deepEqual(packets.map(p => p.channel), channels);
