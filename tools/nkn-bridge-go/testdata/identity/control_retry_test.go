@@ -50,12 +50,12 @@ func TestSDKControlRetryAfterSaturation(t *testing.T) {
 		loss drainPattern
 	}{{"multiclient", retryMulti}, {"drain", retryDrain}} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { checkControlRetry(t, tc.loss) })
+			synctest.Test(t, func(t *testing.T) { checkControlRetry(t, tc.loss, false) })
 		})
 	}
 }
 
-func checkControlRetry(t *testing.T, loss drainPattern) {
+func checkControlRetry(t *testing.T, loss drainPattern, dotnet bool) {
 	v, sender, senderPub, receiverPriv := sdkSendKeys(t)
 	_, seed := identitySeeds()
 	receiver, err := nkn.NewAccount(seed)
@@ -88,12 +88,21 @@ func checkControlRetry(t *testing.T, loss drainPattern) {
 	out := &heldStdout{release: release}
 	startControlPeer(t, control.Recipient, v.PublicKeyB, rx, out)
 	out.Reset() // Discard connect events only.
+	if dotnet {
+		writeChatResult(t, map[string]string{"Source": src, "Destination": dst})
+	}
 
 	// Replace only the node routing wrapper. Forward the SDK's encrypted
 	// payload verbatim, including its independently generated message ID.
 	send := func(body []byte) ([]byte, *payloads.Payload) {
 		t.Helper()
-		if _, err := input.Write(controlSendFrame(dst, body)); err != nil {
+		wire := controlSendFrame(dst, body)
+		if dotnet {
+			// Block for the actual transport write, including the ACK-timeout retry.
+			wire = readChatSend(t, dst)
+			body = wire[16+len(dst):]
+		}
+		if _, err := input.Write(wire); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -151,7 +160,7 @@ func checkControlRetry(t *testing.T, loss drainPattern) {
 	checkMessage(t, decrypted[2], src, first)
 	var lost drainOverflow
 	if loss == retryDrain {
-		lost = drainOverflow{count: 1, bytes: len(data), lastID: [nkn.MessageIDSize]byte(first.MessageId)}
+		lost = drainOverflow{count: 1, bytes: len(first.Data), lastID: [nkn.MessageIDSize]byte(first.MessageId)}
 	}
 	if len(drained) != 2+lost.count || rx.overflow != lost || len(rx.queue) != 2 {
 		t.Fatal("first control payload did not hit the selected saturated queue")
@@ -166,23 +175,33 @@ func checkControlRetry(t *testing.T, loss drainPattern) {
 		t.Fatal("expected only A/B/C after releasing stdout")
 	}
 	out.Reset()
-
-	// Simulate nLink requesting a resend; the SDK chooses the new ID. Replay the
-	// same retry packet once more without another send to test deduplication.
-	retry, second := send(data)
-	if bytes.Equal(first.MessageId, second.MessageId) {
-		t.Fatal("resend reused the lost message's ID")
+	if dotnet {
+		writeChatResult(t, chatResult{SDKID: first.MessageId})
 	}
-	checkRetryDelivery(t, rx, retry, src, second, out, drainFrame(0, src, data))
-	checkRetryDelivery(t, rx, retry, src, second, out, nil)
+
+	// Only the standalone case simulates the resend. Both use SDK-generated IDs.
+	retry, second := send(data)
+	if !bytes.Equal(first.Data, second.Data) || bytes.Equal(first.MessageId, second.MessageId) {
+		t.Fatal("expected identical resend bytes with a fresh SDK ID")
+	}
+	delivered := checkRetryDelivery(t, rx, retry, src, second, out, drainFrame(0, src, first.Data))
+	if dotnet {
+		writeChatResult(t, chatResult{SDKID: second.MessageId, Frame: delivered})
+	} else {
+		checkRetryDelivery(t, rx, retry, src, second, out, nil)
+	}
 	fresh := append(bytes.Clone(data), 'E')
 	frame, third := send(fresh)
-	if bytes.Equal(third.MessageId, second.MessageId) || bytes.Equal(third.MessageId, first.MessageId) {
-		t.Fatal("fresh message reused a previous ID")
+	if bytes.Equal(first.Data, third.Data) || bytes.Equal(third.MessageId, second.MessageId) || bytes.Equal(third.MessageId, first.MessageId) {
+		t.Fatal("fresh message reused a previous ID or payload")
 	}
-	checkRetryDelivery(t, rx, frame, src, third, out, drainFrame(0, src, fresh))
+	delivered = checkRetryDelivery(t, rx, frame, src, third, out, drainFrame(0, src, third.Data))
 	if rx.overflow != lost || len(tx.packet) != 0 {
 		t.Fatal("unexpected extra drop or send")
 	}
-	t.Log("first lost, fresh-ID resend delivered once, duplicate suppressed, fresh payload delivered once")
+	if dotnet {
+		writeChatResult(t, chatResult{SDKID: third.MessageId, Frame: delivered})
+	} else {
+		t.Log("first lost, fresh-ID resend delivered once, duplicate suppressed, fresh payload delivered once")
+	}
 }

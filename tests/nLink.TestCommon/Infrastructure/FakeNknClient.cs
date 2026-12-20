@@ -54,6 +54,8 @@ internal class FakeNknClient : INknClient, IAuthoritativeConnectedAddressSource,
 
     public string ConnectedAddress => connectedAddress;
 
+    internal int ConnectCount { get; private set; }
+
     public string MediaAddress
     {
         get
@@ -114,6 +116,7 @@ internal class FakeNknClient : INknClient, IAuthoritativeConnectedAddressSource,
             ClientsByAddress[connectedMediaAddress] = this;
             ClientsByAddress[connectedBulkAddress] = this;
             connected = true;
+            ConnectCount++;
         }
 
         return Task.CompletedTask;
@@ -332,7 +335,7 @@ internal class FakeNknClient : INknClient, IAuthoritativeConnectedAddressSource,
         _ = DisconnectAsync();
     }
 
-    private void Receive(NknIncomingMessage message)
+    internal void Receive(NknIncomingMessage message)
     {
         if (disposed)
         {

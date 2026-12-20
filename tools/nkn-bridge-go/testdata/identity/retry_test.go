@@ -73,7 +73,7 @@ func checkD(t *testing.T, lane *drainLane, frame []byte, id byte, src string, da
 
 // A nil wantFrame requires suppression. Verify the ID and bytes after
 // decryption so a missing input cannot masquerade as deduplication.
-func checkRetryDelivery(t *testing.T, lane *drainLane, frame []byte, src string, want *payloads.Payload, out *heldStdout, wantFrame []byte) {
+func checkRetryDelivery(t *testing.T, lane *drainLane, frame []byte, src string, want *payloads.Payload, out *heldStdout, wantFrame []byte) []byte {
 	t.Helper()
 	inner := lane.mc.GetDefaultClient().OnMessage
 	var decrypted, received []*nkn.Message
@@ -103,5 +103,7 @@ func checkRetryDelivery(t *testing.T, lane *drainLane, frame []byte, src string,
 		t.Fatalf("ID=%x: cached ID was not suppressed before the drain", want.MessageId)
 	}
 	t.Logf("ID=%x: decrypted=1 delivered=%d", want.MessageId, len(received))
+	delivered := bytes.Clone(out.Bytes())
 	out.Reset()
+	return delivered
 }
