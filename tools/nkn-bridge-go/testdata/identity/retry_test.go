@@ -49,10 +49,11 @@ func forceDrop(t *testing.T, lane *drainLane, packet func(byte) []byte, pattern 
 		}
 		synctest.Wait()
 	}
+	before := lane.overflow
 	write(packet('B'))
 	write(packet('C'))
 	depths := func() [3]int { return [3]int{len(inner.C), len(outer.C), len(lane.queue)} }
-	if got := depths(); got != want || lane.overflow.count != 0 {
+	if got := depths(); got != want || lane.overflow != before {
 		t.Fatalf("before D: depths=%v want %v, overflow=%d", got, want, lane.overflow.count)
 	}
 	d := packet('D')

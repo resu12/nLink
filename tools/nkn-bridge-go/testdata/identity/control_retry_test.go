@@ -52,6 +52,7 @@ type controlPeer struct {
 	input     *io.PipeWriter
 	out       heldStdout
 	pub, priv *[32]byte
+	round     byte
 }
 
 func (p *controlPeer) BeginSend(dst string, data []byte) (func() error, error) {
@@ -126,13 +127,15 @@ func (p *controlPeer) loseToSaturation(t *testing.T, from *controlPeer, frame []
 	resume := sync.OnceFunc(func() { close(release) })
 	defer resume()
 	out.release = release
-	// Only the background pressure (A/B/C) uses synthetic SDK IDs.
+	// Give A/B/C fresh IDs each round so MultiClient cannot deduplicate
+	// the pressure. D always retains the actual sender's SDK ID.
+	p.round++
 	packet := func(tag byte) []byte {
 		if tag == 'D' {
 			return frame
 		}
 		return encryptedInbound(t, src, &payloads.Payload{
-			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, 0, tag},
+			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, p.round, tag},
 			NoReply: true, Data: []byte{tag},
 		}, p.pub, from.priv)
 	}
@@ -150,18 +153,21 @@ func (p *controlPeer) loseToSaturation(t *testing.T, from *controlPeer, frame []
 		inner.C <- msg
 	})
 	rx.observe = func(msg *nkn.Message) { drained = append(drained, msg) }
+	before := rx.overflow
 	forceDrop(t, rx, packet, loss)
 	inner.Callback, rx.observe = nil, nil
 	if len(decrypted) != 3 || len(inner.C) != 0 || len(mc.OnMessage.C) != 0 {
 		t.Fatal("expected B, C and the original control payload at the inner client with no SDK backlog")
 	}
 	checkMessage(t, decrypted[2], src, first)
-	var lost drainOverflow
+	want := before
 	if loss == retryDrain {
-		lost = drainOverflow{count: 1, bytes: len(first.Data), lastID: [nkn.MessageIDSize]byte(first.MessageId)}
+		want.count++
+		want.bytes += len(first.Data)
+		want.lastID = [nkn.MessageIDSize]byte(first.MessageId)
 	}
-	if len(drained) != 2+lost.count || rx.overflow != lost || len(rx.queue) != 2 {
-		t.Fatal("first control payload did not hit the selected saturated queue")
+	if len(drained) != 2+(want.count-before.count) || rx.overflow != want || len(rx.queue) != 2 {
+		t.Fatalf("round %d: control payload did not hit the selected saturated queue", p.round)
 	}
 	resume()
 	synctest.Wait()

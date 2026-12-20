@@ -19,6 +19,10 @@ func TestSDKDotNetChatRetry(t *testing.T) {
 		t.Skip("requires the .NET chat sender")
 	}
 	queue, loseACK := strings.CutPrefix(boundary, "ack-")
+	var loseAllACKs bool
+	if loseACK {
+		queue, loseAllACKs = strings.CutPrefix(queue, "all-")
+	}
 	switch queue {
 	case "multiclient":
 		loss = retryMulti
@@ -61,10 +65,16 @@ func TestSDKDotNetChatRetry(t *testing.T) {
 		if loseACK {
 			relay(host, helper, true)
 		}
-		if !bytes.Equal(first, relay(helper, host, false)) {
-			t.Fatal("chat retry changed the envelope")
+		retries := 1
+		if loseAllACKs {
+			retries = 3
 		}
-		relay(host, helper, false)
+		for range retries {
+			if !bytes.Equal(first, relay(helper, host, false)) {
+				t.Fatal("chat retry changed the envelope")
+			}
+			relay(host, helper, loseAllACKs)
+		}
 		if bytes.Equal(first, relay(helper, host, false)) {
 			t.Fatal("expected a fresh chat envelope")
 		}

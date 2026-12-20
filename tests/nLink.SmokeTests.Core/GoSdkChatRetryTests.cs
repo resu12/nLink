@@ -27,7 +27,15 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
     [InlineData("drain")]
     [InlineData("ack-multiclient")]
     [InlineData("ack-drain")]
-    public async Task Control_Saturation_RealRetryDeliversOnce_ThenFreshChat(string loss)
+    public Task Control_Saturation_RealRetryDeliversOnce_ThenFreshChat(string loss) => RunChatAsync(loss);
+
+    [GoSdkChatTheory]
+    [InlineData("multiclient")]
+    [InlineData("drain")]
+    public Task Control_AllChatAcksLost_TimesOutAfterFourAttempts_ThenFreshChat(string queue) =>
+        RunChatAsync($"ack-all-{queue}");
+
+    private static async Task RunChatAsync(string loss)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
@@ -45,7 +53,7 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         FakeNknClient.ResetNetwork();
         try
         {
-            await CheckChatAsync(child, loss.StartsWith("ack-", StringComparison.Ordinal), ct);
+            await CheckChatAsync(child, loss, ct);
             child.StandardInput.Close();
             var tail = await child.StandardOutput.ReadToEndAsync(ct);
             await child.WaitForExitAsync(ct);
@@ -61,7 +69,7 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         }
     }
 
-    private static async Task CheckChatAsync(Process child, bool loseAck, CancellationToken ct)
+    private static async Task CheckChatAsync(Process child, string loss, CancellationToken ct)
     {
         async Task<T> ReadAsync<T>() where T : class
         {
@@ -167,6 +175,10 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         }
 
         var original = "first"u8.ToArray();
+        var loseAck = loss.StartsWith("ack-", StringComparison.Ordinal);
+        var loseAllAcks = loss.StartsWith("ack-all-", StringComparison.Ordinal);
+        var attempts = loseAllAcks ? 4 : 2;
+        var expectedAcks = new List<(string Id, string ReplyTo)>();
         var send = helper.SendChatMessageAsync(original, ct);
         var first = await RelayAsync(MsgType.Chat, drop: !loseAck);
         var firstId = first.Envelope.MessageId;
@@ -185,18 +197,34 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
             Assert.Empty(messages);
         }
 
-        var retry = await RelayAsync(MsgType.Chat);
-        Assert.Equal(firstId, retry.Envelope.MessageId);
-        Assert.Equal(first.Bytes, retry.Bytes);
-        Assert.Equal(loseAck ? new[] { firstId, firstId } : new[] { firstId }, arrivals);
-        Assert.Equal(original, Assert.Single(messages));
-        Assert.False(send.IsCompleted);
-        Assert.Empty(acks);
-        var accepted = await RelayAsync(MsgType.Ack);
-        Assert.Equal(firstId, accepted.Envelope.ReplyTo);
-        Assert.NotEqual(droppedAckId, accepted.Envelope.MessageId);
-        await send.WaitAsync(ct);
-        Assert.Equal((accepted.Envelope.MessageId, firstId), Assert.Single(acks));
+        for (var attempt = 2; attempt <= attempts; attempt++)
+        {
+            var retry = await RelayAsync(MsgType.Chat);
+            Assert.Equal(firstId, retry.Envelope.MessageId);
+            Assert.Equal(first.Bytes, retry.Bytes);
+            Assert.Equal(Enumerable.Repeat(firstId, loseAck ? attempt : 1), arrivals);
+            Assert.Equal(original, Assert.Single(messages));
+            Assert.False(send.IsCompleted);
+            Assert.Empty(acks);
+            var ack = await RelayAsync(MsgType.Ack, drop: loseAllAcks);
+            Assert.Equal(firstId, ack.Envelope.ReplyTo);
+            Assert.NotEqual(droppedAckId, ack.Envelope.MessageId);
+            if (!loseAllAcks)
+                expectedAcks.Add((ack.Envelope.MessageId, firstId));
+        }
+
+        if (loseAllAcks)
+        {
+            // WaitAsync uses cancellation only: the timeout must come from the sender.
+            var error = await Assert.ThrowsAsync<TimeoutException>(() => send.WaitAsync(ct));
+            Assert.Equal("Ack was not received.", error.Message);
+            Assert.False(outbound.Reader.TryPeek(out _), "Unexpected send after ACK exhaustion.");
+        }
+        else
+        {
+            await send.WaitAsync(ct);
+        }
+        Assert.Equal(expectedAcks, acks);
 
         var fresh = "next"u8.ToArray();
         var next = helper.SendChatMessageAsync(fresh, ct);
@@ -205,10 +233,11 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         var freshAck = (await RelayAsync(MsgType.Ack)).Envelope;
         Assert.Equal(nextId, freshAck.ReplyTo);
         await next.WaitAsync(ct);
-        Assert.Equal(new[] { (accepted.Envelope.MessageId, firstId), (freshAck.MessageId, nextId) }, acks);
-        Assert.Equal(loseAck ? new[] { firstId, firstId, nextId } : new[] { firstId, nextId }, arrivals);
+        expectedAcks.Add((freshAck.MessageId, nextId));
+        Assert.Equal(expectedAcks, acks);
+        Assert.Equal(Enumerable.Repeat(firstId, loseAck ? attempts : 1).Append(nextId), arrivals);
         Assert.Collection(messages, a => Assert.Equal(original, a), b => Assert.Equal(fresh, b));
-        Assert.Equal(loseAck ? 6 : 5, sdkIds.Count);
+        Assert.Equal(loseAllAcks ? 10 : loseAck ? 6 : 5, sdkIds.Count);
         Assert.False(outbound.Reader.TryPeek(out _), "Unexpected extra chat or ACK.");
         Assert.Equal(0, Volatile.Read(ref disconnects));
         Assert.Equal(connects, (hostClient.ConnectCount, helperClient.ConnectCount));
