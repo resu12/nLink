@@ -118,19 +118,31 @@ const (
 	retryDrain
 )
 
-func TestSDKReceiveDrain(t *testing.T) { testDrain(t, pacedBC) }
-
-func TestSDKReceiveOverflow(t *testing.T) { testDrain(t, pacedBCD) }
-
-func TestSDKReceiveBurst(t *testing.T) { testDrain(t, burstBCD) }
-
-func TestSDKReceiveRetry(t *testing.T) {
-	t.Run("inner", func(t *testing.T) { testDrain(t, retryInner) })
-	t.Run("multiclient", func(t *testing.T) { testDrain(t, retryMulti) })
-	t.Run("drain", func(t *testing.T) { testDrain(t, retryDrain) })
+func TestSDKReceiveDrain(t *testing.T) {
+	testDrain(t, pacedBC, "drain", "reconnect", "shutdown")
 }
 
-func testDrain(t *testing.T, pattern drainPattern) {
+func TestSDKReceiveOverflow(t *testing.T) {
+	testDrain(t, pacedBCD, "drain", "reconnect", "shutdown", "disconnect", "close")
+}
+
+func TestSDKReceiveBurst(t *testing.T) {
+	testDrain(t, burstBCD, "drain", "reconnect", "shutdown", "disconnect", "close")
+}
+
+func TestSDKReceiveRetry(t *testing.T) {
+	t.Run("inner", func(t *testing.T) { testDrain(t, retryInner, "drain") })
+	t.Run("multiclient", func(t *testing.T) { testDrain(t, retryMulti, "drain") })
+	t.Run("drain", func(t *testing.T) { testDrain(t, retryDrain, "drain") })
+}
+
+func TestSDKReceiveFreshID(t *testing.T) {
+	t.Run("multiclient", func(t *testing.T) { testDrain(t, retryMulti, "fresh-id") })
+	t.Run("drain", func(t *testing.T) { testDrain(t, retryDrain, "fresh-id") })
+	t.Run("delivered", func(t *testing.T) { testDrain(t, pacedBC, "fresh-id") })
+}
+
+func testDrain(t *testing.T, pattern drainPattern, actions ...string) {
 	v := readIdentityVectors(t)
 	a, b := identitySeeds()
 	sender, err := nkn.NewAccount(a)
@@ -146,13 +158,6 @@ func testDrain(t *testing.T, pattern drainPattern) {
 		t.Fatal("invalid receiver public key")
 	}
 	priv := ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(sender.PrivKey()))
-	actions := []string{"drain", "reconnect", "shutdown"}
-	switch pattern {
-	case pacedBCD, burstBCD:
-		actions = append(actions, "disconnect", "close")
-	case retryInner, retryMulti, retryDrain:
-		actions = []string{"drain"}
-	}
 	for i, lane := range readSendVectors(t) {
 		for _, action := range actions {
 			t.Run(lane.Channel+"/"+action, func(t *testing.T) {
@@ -232,12 +237,13 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 	command("connect", "first")
 	connected("first")
 
-	packet := func(tag byte) []byte {
+	packetWithID := func(tag, id byte) []byte {
 		return encryptedInbound(t, src, &payloads.Payload{
-			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, 0, tag},
+			Type: payloads.PayloadType_BINARY, MessageId: []byte{0, 0, 0, 0, 0, 0, 0, id},
 			NoReply: true, Data: append(bytes.Clone(data), tag),
 		}, pub, priv)
 	}
+	packet := func(tag byte) []byte { return packetWithID(tag, tag) }
 	// Exact stdout record, including lane and media metadata.
 	wantFrame := func(tag byte) []byte {
 		return drainFrame(index, src, append(bytes.Clone(data), tag))
@@ -296,15 +302,28 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 		t.Fatal("incomplete or altered A")
 	}
 	switch action {
-	case "drain", "disconnect", "close":
+	case "drain", "disconnect", "close", "fresh-id":
 		if !bytes.Equal(out.Bytes(), append(b, c...)) || len(current.queue) != 0 {
 			t.Fatal("expected exactly B then C after A")
 		}
 		out.Reset()
-		switch pattern {
-		case retryInner, retryMulti, retryDrain:
-			checkRetry(t, current, retry, pattern, src, data, out, wantFrame('D'))
-			out.Reset()
+		switch {
+		case action == "fresh-id":
+			if pattern == pacedBC {
+				// No loss: prove the original D was delivered before changing its ID.
+				checkD(t, current, packet('D'), 'D', src, data, out, wantFrame('D'))
+			}
+			// Same D bytes, new ID F. Rule out suppression by identical ciphertext.
+			fresh, repeat := packetWithID('D', 'F'), packetWithID('D', 'F')
+			if bytes.Equal(fresh, repeat) {
+				t.Fatal("expected independently encrypted copies of D with ID F")
+			}
+			checkD(t, current, fresh, 'F', src, data, out, wantFrame('D'))
+			checkD(t, current, repeat, 'F', src, data, out, nil)
+		case pattern == retryInner:
+			checkD(t, current, retry, 'D', src, data, out, wantFrame('D'))
+		case pattern == retryMulti || pattern == retryDrain:
+			checkD(t, current, retry, 'D', src, data, out, nil)
 		}
 	case "reconnect":
 		connected("replacement")
@@ -320,10 +339,10 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 			}
 		}
 	}
-	if action != "shutdown" && (pattern != pacedBC || action == "reconnect") {
-		tag := byte('D')
-		if pattern != pacedBC {
-			tag = 'E'
+	if action != "shutdown" && (pattern != pacedBC || action == "reconnect" || action == "fresh-id") {
+		tag := byte('E')
+		if pattern == pacedBC && action == "reconnect" {
+			tag = 'D'
 		}
 		want := inject(tag)
 		if !bytes.Equal(out.Bytes(), want) || len(current.queue) != 0 || diag.Len() != 0 {

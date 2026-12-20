@@ -63,10 +63,9 @@ func forceDrop(t *testing.T, lane *drainLane, packet func(byte) []byte, pattern 
 	return d
 }
 
-// Replay the identical encrypted packet only after stdout has delivered ABC.
-// Observe decryption before the real MultiClient deduplicator: silence alone
-// cannot distinguish suppression from a retry that never reached the SDK.
-func checkRetry(t *testing.T, lane *drainLane, frame []byte, pattern drainPattern, src string, data []byte, out *heldStdout, wantFrame []byte) {
+// A nil wantFrame requires suppression. In either case verify D's ID and
+// bytes after decryption so a missing input cannot masquerade as deduplication.
+func checkD(t *testing.T, lane *drainLane, frame []byte, id byte, src string, data []byte, out *heldStdout, wantFrame []byte) {
 	t.Helper()
 	inner := lane.mc.GetDefaultClient().OnMessage
 	var decrypted, received []*nkn.Message
@@ -84,19 +83,20 @@ func checkRetry(t *testing.T, lane *drainLane, frame []byte, pattern drainPatter
 	}
 	synctest.Wait()
 	if len(decrypted) != 1 || len(inner.C) != 0 || len(lane.mc.OnMessage.C) != 0 || len(lane.queue) != 0 {
-		t.Fatalf("expected one decrypted retry and empty queues, decrypted=%d", len(decrypted))
+		t.Fatalf("D ID=%c: expected one decryption and empty queues, decrypted=%d", id, len(decrypted))
 	}
 	want := &payloads.Payload{
-		MessageId: []byte{0, 0, 0, 0, 0, 0, 0, 'D'}, NoReply: true, Data: append(bytes.Clone(data), 'D'),
+		MessageId: []byte{0, 0, 0, 0, 0, 0, 0, id}, NoReply: true, Data: append(bytes.Clone(data), 'D'),
 	}
 	checkMessage(t, decrypted[0], src, want)
-	if pattern == retryInner {
+	if wantFrame != nil {
 		if len(received) != 1 || !bytes.Equal(out.Bytes(), wantFrame) {
-			t.Fatal("expected exactly one D at drain and stdout after inner loss")
+			t.Fatalf("D ID=%c: expected exactly one matching delivery at drain and stdout", id)
 		}
 		checkMessage(t, received[0], src, want)
 	} else if len(received) != 0 || out.Len() != 0 {
-		t.Fatal("cached D was not suppressed before the drain")
+		t.Fatalf("D ID=%c: cached ID was not suppressed before the drain", id)
 	}
-	t.Logf("D retry: decrypted=1 delivered=%d", len(received))
+	t.Logf("D ID=%c: decrypted=1 delivered=%d", id, len(received))
+	out.Reset()
 }

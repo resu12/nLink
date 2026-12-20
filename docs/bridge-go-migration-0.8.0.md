@@ -342,13 +342,15 @@ Normal release produced A → B → C, then fresh E with exact source and bytes.
 
 **Go [same-ID retry after drain](../tools/nkn-bridge-go/testdata/identity/retry_test.go) (fixture only):** Nine separate cases forced each loss point on control, media and bulk. After A → B → C reached stdout and the queues emptied, the fixture replayed the identical encrypted D on the same connection. The SDK decrypted the retry once in every case. After inner-client loss, D reached stdout exactly once. After MultiClient or drain loss, the SDK had already cached D's ID and suppressed the retry before the drain. A fresh E arrived once in every case. The fixture checked source and binary bytes throughout. This covers an immediate retry while cached IDs remain valid, not automatic recovery.
 
+**Go [fresh-ID resend](../tools/nkn-bridge-go/testdata/identity/drain_test.go) (fixture only):** On control, media and bulk, D's unchanged payload reached stdout once under a fresh ID F after either MultiClient or drain loss. When the original D had already arrived, F delivered the same payload again. In all nine cases the SDK decrypted a separately encrypted repeat of F but suppressed it before the drain. Fresh E then arrived once with the expected source and bytes. Changing the SDK ID can therefore duplicate a logical message at the bridge boundary. These tests do not establish how the application handles duplicates or enable automatic retries.
+
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
 $env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
-go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst|Retry)$' .
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst|Retry|FreshID)$' .
 ```
 
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
