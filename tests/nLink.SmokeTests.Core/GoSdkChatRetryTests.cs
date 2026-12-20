@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Text.Json;
 using System.Threading.Channels;
 using NLink.Infra.Nkn;
 
@@ -19,9 +17,6 @@ internal sealed class GoSdkChatTheoryAttribute : TheoryAttribute
 [Trait("Area", "Core")]
 public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
 {
-    private sealed record Peers(string Source, string Destination);
-    private sealed record Result(byte[] SDKID, byte[]? Frame);
-
     [GoSdkChatTheory]
     [InlineData("multiclient")]
     [InlineData("drain")]
@@ -35,54 +30,15 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
     public Task Control_AllChatAcksLost_TimesOutAfterFourAttempts_ThenFreshChat(string queue) =>
         RunChatAsync($"ack-all-{queue}");
 
-    private static async Task RunChatAsync(string loss)
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var ct = timeout.Token;
-        var start = new ProcessStartInfo(ResolvePathFromRepoRoot("artifacts/bridge-go/sdk-chat.test.exe"))
-        {
-            WorkingDirectory = ResolvePathFromRepoRoot("tools/nkn-bridge-go/testdata/identity"),
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-        };
-        start.ArgumentList.Add("-test.run=^TestSDKDotNetChatRetry$");
-        start.ArgumentList.Add("-test.timeout=20s");
-        start.Environment["NLINK_FIXTURE_CHAT_LOSS"] = loss;
-        using var child = Process.Start(start) ?? throw new InvalidOperationException("Go SDK fixture did not start.");
-        var stderr = child.StandardError.ReadToEndAsync();
-        FakeNknClient.ResetNetwork();
-        try
-        {
-            await CheckChatAsync(child, loss, ct);
-            child.StandardInput.Close();
-            var tail = await child.StandardOutput.ReadToEndAsync(ct);
-            await child.WaitForExitAsync(ct);
-            Assert.Equal(0, child.ExitCode);
-            Assert.Equal("PASS", tail.Trim());
-        }
-        finally
-        {
-            if (!child.HasExited) child.Kill(entireProcessTree: true);
-            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
-            await stderr;
-            FakeNknClient.ResetNetwork();
-        }
-    }
+    private static Task RunChatAsync(string loss) =>
+        GoSdkTestRelay.RunAsync("chat", "TestSDKDotNetChatRetry", loss,
+            (relay, peers, ct) => CheckChatAsync(relay, peers, loss, ct));
 
-    private static async Task CheckChatAsync(Process child, string loss, CancellationToken ct)
+    private static async Task CheckChatAsync(GoSdkTestRelay relay, GoSdkTestRelay.Peers peers, string loss, CancellationToken ct)
     {
-        async Task<T> ReadAsync<T>() where T : class
-        {
-            var line = await child.StandardOutput.ReadLineAsync(ct);
-            Assert.NotNull(line);
-            return Assert.IsType<T>(JsonSerializer.Deserialize<T>(line));
-        }
-
-        var peers = await ReadAsync<Peers>();
         using var hostClient = new FakeNknClient(peers.Destination);
         using var helperClient = new FakeNknClient(peers.Source);
         var chatIds = new ConcurrentDictionary<string, byte>();
-        var sdkIds = new HashSet<string>();
         var messages = new ConcurrentQueue<byte[]>();
         var arrivals = new ConcurrentQueue<string>();
         var acks = new ConcurrentQueue<(string Id, string ReplyTo)>();
@@ -147,30 +103,8 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
             Assert.Equal(type, env.Type);
             if (chat) chatIds.TryAdd(env.MessageId, 0);
 
-            var wire = BridgeBinaryProtocol.BuildSendFrame(item.Destination, item.Bytes, item.Lane);
-            await child.StandardInput.BaseStream.WriteAsync(wire, ct);
-            await child.StandardInput.BaseStream.FlushAsync(ct);
-            var result = await ReadAsync<Result>();
-            Assert.Equal(8, result.SDKID.Length);
-            Assert.True(sdkIds.Add(Convert.ToHexString(result.SDKID)), "SDK reused a message ID.");
-            if (drop)
-            {
-                Assert.Null(result.Frame);
-                return (env, item.Bytes);
-            }
-            Assert.NotNull(result.Frame);
-            var frames = new List<BridgeBinaryFrame>();
-            using var output = new MemoryStream(result.Frame);
-            await new BridgeMixedStreamReader().ReadAsync(output,
-                (_, _) => throw new InvalidDataException("Unexpected JSON on the control receive path."),
-                (frame, _) => { frames.Add(frame); return Task.CompletedTask; }, ct);
-            var received = Assert.Single(frames);
-            Assert.Equal(BridgeBinaryFrameKind.Message, received.Kind);
-            Assert.Equal(NknBridgeChannel.Control, received.Channel);
-            Assert.False(received.IsTopic);
-            Assert.Equal(item.Source, received.PrimaryText);
-            Assert.Equal(item.Bytes, received.Payload);
-            (chat ? hostAdapter : helperAdapter).HandleBinaryBridgeFrameForTests(received);
+            await relay.SendAsync(item.Source, item.Destination, item.Lane, item.Bytes,
+                chat ? hostAdapter : helperAdapter, drop);
             return (env, item.Bytes);
         }
 
@@ -237,7 +171,7 @@ public sealed class GoSdkChatRetryTests : CoreSmokeTestsBase
         Assert.Equal(expectedAcks, acks);
         Assert.Equal(Enumerable.Repeat(firstId, loseAck ? attempts : 1).Append(nextId), arrivals);
         Assert.Collection(messages, a => Assert.Equal(original, a), b => Assert.Equal(fresh, b));
-        Assert.Equal(loseAllAcks ? 10 : loseAck ? 6 : 5, sdkIds.Count);
+        Assert.Equal(loseAllAcks ? 10 : loseAck ? 6 : 5, relay.SendCount);
         Assert.False(outbound.Reader.TryPeek(out _), "Unexpected extra chat or ACK.");
         Assert.Equal(0, Volatile.Read(ref disconnects));
         Assert.Equal(connects, (hostClient.ConnectCount, helperClient.ConnectCount));

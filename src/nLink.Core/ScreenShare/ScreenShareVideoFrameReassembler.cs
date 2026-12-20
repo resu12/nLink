@@ -202,7 +202,7 @@ public sealed class ScreenShareVideoFrameReassembler
             EnterGapStateIfNeeded(sessionId, session, expectedNextFrameId, fragment.FrameId);
         }
 
-        if (session.GapActive && fragment.FrameId >= session.GapExpectedFrameId)
+        if (session.GapActive && !session.AwaitingHeadFragments && fragment.FrameId >= session.GapExpectedFrameId)
         {
             if (fragment.IsKeyFrame)
             {
@@ -234,12 +234,11 @@ public sealed class ScreenShareVideoFrameReassembler
                 fragment.IsKeyFrame,
                 fragment.FragmentCount);
             session.InFlightFrames.Add(fragment.FrameId, assembly);
-        if (session.GapActive &&
-            fragment.IsKeyFrame &&
-            fragment.FrameId > session.GapExpectedFrameId)
-        {
-            TrackBufferedRecoveryKeyframe(sessionId, session, fragment.StreamEpoch, fragment.FrameId);
-        }
+            if (session.GapActive && !session.AwaitingHeadFragments &&
+                fragment.IsKeyFrame && fragment.FrameId > session.GapExpectedFrameId)
+            {
+                TrackBufferedRecoveryKeyframe(sessionId, session, fragment.StreamEpoch, fragment.FrameId);
+            }
         }
         else if (!assembly.Matches(fragment))
         {
@@ -496,6 +495,14 @@ public sealed class ScreenShareVideoFrameReassembler
                 return true;
             }
 
+            // Interleaved fragments are normal. Only a complete frame waiting
+            // behind an unfinished head warrants a recovery request.
+            if (!session.GapActive && session.ReadyFrames.Count > 0 &&
+                session.InFlightFrames.ContainsKey(expectedNextFrameId))
+            {
+                EnterGapStateIfNeeded(sessionId, session, expectedNextFrameId, session.ReadyFrames.First().Key);
+            }
+
             if (!session.GapActive ||
                 session.BufferedRecoveryKeyframeFrameId < 0 ||
                 !session.ReadyFrames.TryGetValue(session.BufferedRecoveryKeyframeFrameId, out var recoveryKeyframe) ||
@@ -540,6 +547,7 @@ public sealed class ScreenShareVideoFrameReassembler
 
         session.GapActive = true;
         session.GapExpectedFrameId = Math.Max(0, expectedNextFrameId);
+        session.AwaitingHeadFragments = session.InFlightFrames.ContainsKey(expectedNextFrameId);
         session.GapDetectedUtc = nowProvider();
         session.BufferedRecoveryKeyframeFrameId = FindNewestBufferedRecoveryKeyframeFrameId(session);
         ScreenShareFrameLossAttributionRegistry.ObserveEpochContinuityEvent(
@@ -688,7 +696,9 @@ public sealed class ScreenShareVideoFrameReassembler
                 }
             }
 
-            if (session.GapActive)
+            // Keep the bounded reorder buffer until the head finishes or a
+            // complete keyframe supersedes it. A missing head still prunes.
+            if (session.GapActive && !session.AwaitingHeadFragments)
             {
                 if (session.BufferedRecoveryKeyframeFrameId >= 0)
                 {
@@ -1051,8 +1061,21 @@ public sealed class ScreenShareVideoFrameReassembler
 
     private void PurgeFramesForResync(string sessionId, SessionAssemblyState session, long recoveryKeyframeFrameId)
     {
+        // Only the completed keyframe can resync. Keep contiguous data already
+        // buffered behind it during fragment reordering for normal delivery.
+        var lastContiguousFrameId = recoveryKeyframeFrameId;
+        while (session.AwaitingHeadFragments &&
+               lastContiguousFrameId < long.MaxValue &&
+               (session.ReadyFrames.ContainsKey(lastContiguousFrameId + 1) ||
+                session.InFlightFrames.ContainsKey(lastContiguousFrameId + 1)))
+        {
+            lastContiguousFrameId++;
+        }
+
+        bool ShouldPurge(long frameId) => frameId < recoveryKeyframeFrameId || frameId > lastContiguousFrameId;
+
         var staleInFlightFrameIds = session.InFlightFrames.Keys
-            .Where(frameId => frameId != recoveryKeyframeFrameId)
+            .Where(ShouldPurge)
             .ToArray();
         foreach (var staleFrameId in staleInFlightFrameIds)
         {
@@ -1066,7 +1089,7 @@ public sealed class ScreenShareVideoFrameReassembler
         }
 
         var staleReadyFrameIds = session.ReadyFrames.Keys
-            .Where(frameId => frameId != recoveryKeyframeFrameId)
+            .Where(ShouldPurge)
             .ToArray();
         foreach (var staleFrameId in staleReadyFrameIds)
         {
@@ -1215,6 +1238,7 @@ public sealed class ScreenShareVideoFrameReassembler
     private void ResetGapState(SessionAssemblyState session)
     {
         session.GapActive = false;
+        session.AwaitingHeadFragments = false;
         session.GapExpectedFrameId = -1;
         session.GapDetectedUtc = default;
         session.BufferedRecoveryKeyframeFrameId = -1;
@@ -1278,6 +1302,11 @@ public sealed class ScreenShareVideoFrameReassembler
             .Select(frame => frame.FrameId)
             .DefaultIfEmpty(-1)
             .Max();
+        if (session.AwaitingHeadFragments)
+        {
+            return readyRecoveryKeyframe;
+        }
+
         var inFlightRecoveryKeyframe = session.InFlightFrames.Values
             .Where(frame => frame.IsKeyFrame)
             .Select(frame => frame.FrameId)
@@ -1564,6 +1593,7 @@ public sealed class ScreenShareVideoFrameReassembler
         public long LastKeyframeRequestStreamEpoch { get; set; }
         public DateTimeOffset LastKeyframeRequestUtc { get; set; }
         public bool GapActive { get; set; }
+        public bool AwaitingHeadFragments { get; set; }
         public long GapExpectedFrameId { get; set; } = -1;
         public DateTimeOffset GapDetectedUtc { get; set; }
         public long BufferedRecoveryKeyframeFrameId { get; set; } = -1;

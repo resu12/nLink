@@ -273,9 +273,9 @@ func TestSDKSendParity(t *testing.T) {
 	t.Log("Go: control/media/bulk encrypted, exact destinations and bytes, noReply=true, no waiters; wire NoReply=true/true/true")
 }
 
-func controlSendFrame(dst string, data []byte) []byte {
+func sdkSendFrame(channel int, dst string, data []byte) []byte {
 	frame := make([]byte, 16)
-	frame[1], frame[2] = 2, 1 // Protocol v2, send, control (lane zero).
+	frame[1], frame[2], frame[3] = 2, 1, byte(channel) // Protocol v2, send.
 	binary.LittleEndian.PutUint16(frame[6:], uint16(len(dst)))
 	binary.LittleEndian.PutUint32(frame[10:], uint32(len(data)))
 	return append(append(frame, dst...), data...)
@@ -289,7 +289,7 @@ func TestSDKSendControlRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frame := controlSendFrame(dst, data)
+	frame := sdkSendFrame(0, dst, data)
 
 	synctest.Test(t, func(t *testing.T) {
 		lane := newSendLane(t, sender, control.Sender, v.PublicKeyB)

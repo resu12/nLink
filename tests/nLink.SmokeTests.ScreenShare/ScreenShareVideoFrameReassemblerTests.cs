@@ -135,6 +135,112 @@ public sealed class ScreenShareVideoFrameReassemblerTests : ScreenShareViewerVie
         Assert.Equal(0, reassembler.GetMetricsSnapshot().FramesRejectedOversize);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IncompleteHead_LateFragmentKeepsContiguousFramesInOrder(bool keyframeStartedBeforeGap)
+    {
+        var session = Guid.NewGuid().ToString("N");
+        var reassembler = new ScreenShareVideoFrameReassembler();
+        var frames = new List<ScreenShareVideoFrameReadyEventArgs>();
+        var requests = new List<ScreenShareVideoKeyframeRequestV1>();
+        reassembler.FrameReady += (_, e) => frames.Add(e);
+        reassembler.KeyframeRequested += (_, e) => requests.Add(e);
+        reassembler.OnStreamConfig(new ScreenShareVideoStreamConfigV1
+        {
+            SessionId = session, StreamEpoch = 1, Encoding = "h264", CodecProfile = "baseline", DecoderConfigData = [1, 2, 3],
+        });
+
+        CompleteFrame(reassembler, session, 1, 0, true);
+        reassembler.OnFragment(CreateFragment(session, 1, 1, 1, false));
+        if (keyframeStartedBeforeGap)
+            reassembler.OnFragment(CreateFragment(session, 1, 4, 0, true));
+        reassembler.OnFragment(CreateFragment(session, 1, 2, 0, false));
+        Assert.Empty(requests); // Interleaving fragments alone is not a gap.
+        reassembler.OnFragment(CreateFragment(session, 1, 2, 1, false));
+        if (!keyframeStartedBeforeGap)
+            reassembler.OnFragment(CreateFragment(session, 1, 4, 0, true));
+        CompleteFrame(reassembler, session, 1, 3, false);
+        Assert.Equal(0, Assert.Single(frames).FrameId);
+
+        reassembler.OnFragment(CreateFragment(session, 1, 1, 0, false));
+        Assert.Equal(new long[] { 0, 1, 2, 3 }, frames.Select(f => f.FrameId));
+        Assert.Equal(new byte[] { 1, 0, 1, 1 }, frames[1].EncodedFrameBytes);
+        reassembler.OnFragment(CreateFragment(session, 1, 4, 1, true));
+        Assert.Equal(new long[] { 0, 1, 2, 3, 4 }, frames.Select(f => f.FrameId));
+        Assert.All(frames, f => Assert.Equal(ScreenShareRecoveryDeliveryClass.Normal, f.RecoveryDeliveryClass));
+        Assert.Equal(0, reassembler.GetMetricsSnapshot().FramesDropped);
+        Assert.False(ScreenShareFrameLossAttributionRegistry.GetSnapshot(session).GapActive);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IncompleteHead_ReorderedFollowerWaitsForCompleteRecoveryKeyframe(bool followerCompleteBeforeKeyframe)
+    {
+        var session = Guid.NewGuid().ToString("N");
+        var reassembler = new ScreenShareVideoFrameReassembler();
+        var frames = new List<ScreenShareVideoFrameReadyEventArgs>();
+        reassembler.FrameReady += (_, e) => frames.Add(e);
+        reassembler.OnStreamConfig(new ScreenShareVideoStreamConfigV1
+        {
+            SessionId = session, StreamEpoch = 1, Encoding = "h264", CodecProfile = "baseline", DecoderConfigData = [1, 2, 3],
+        });
+
+        CompleteFrame(reassembler, session, 1, 0, true);
+        reassembler.OnFragment(CreateFragment(session, 1, 1, 0, false));
+        reassembler.OnFragment(CreateFragment(session, 1, 2, 0, true));
+        reassembler.OnFragment(CreateFragment(session, 1, 3, 1, false));
+        if (followerCompleteBeforeKeyframe)
+            reassembler.OnFragment(CreateFragment(session, 1, 3, 0, false));
+        Assert.Equal(0, Assert.Single(frames).FrameId);
+
+        reassembler.OnFragment(CreateFragment(session, 1, 2, 1, true));
+        if (!followerCompleteBeforeKeyframe)
+        {
+            Assert.Equal(new long[] { 0, 2 }, frames.Select(f => f.FrameId));
+            reassembler.OnFragment(CreateFragment(session, 1, 3, 0, false));
+        }
+        Assert.Equal(new long[] { 0, 2, 3 }, frames.Select(f => f.FrameId));
+        Assert.Equal(ScreenShareRecoveryDeliveryClass.RecoveryOwner, frames[1].RecoveryDeliveryClass);
+        Assert.Equal(ScreenShareRecoveryDeliveryClass.Normal, frames[2].RecoveryDeliveryClass);
+        Assert.Equal(new byte[] { 3, 0, 3, 1 }, frames[2].EncodedFrameBytes);
+
+        CompleteFrame(reassembler, session, 1, 4, false);
+        Assert.Equal(new long[] { 0, 2, 3, 4 }, frames.Select(f => f.FrameId));
+        var snapshot = ScreenShareFrameLossAttributionRegistry.GetSnapshot(session);
+        Assert.Equal(1, snapshot.RecoveryKeyframeResyncCount);
+        Assert.False(snapshot.GapActive);
+    }
+
+    [Fact]
+    public void IncompleteHead_OnlyCompleteKeyframeCanSupersedeIt_AndLateFragmentCannotReviveIt()
+    {
+        var session = Guid.NewGuid().ToString("N");
+        var reassembler = new ScreenShareVideoFrameReassembler();
+        var frames = new List<ScreenShareVideoFrameReadyEventArgs>();
+        reassembler.FrameReady += (_, e) => frames.Add(e);
+        reassembler.OnStreamConfig(new ScreenShareVideoStreamConfigV1
+        {
+            SessionId = session, StreamEpoch = 1, Encoding = "h264", CodecProfile = "baseline", DecoderConfigData = [1, 2, 3],
+        });
+
+        CompleteFrame(reassembler, session, 1, 0, true);
+        reassembler.OnFragment(CreateFragment(session, 1, 1, 0, false));
+        reassembler.OnFragment(CreateFragment(session, 1, 2, 1, true));
+        Assert.Equal(0, Assert.Single(frames).FrameId);
+        reassembler.OnFragment(CreateFragment(session, 1, 2, 0, true));
+        Assert.Equal(new long[] { 0, 2 }, frames.Select(f => f.FrameId));
+        Assert.Equal(ScreenShareRecoveryDeliveryClass.RecoveryOwner, frames[1].RecoveryDeliveryClass);
+        Assert.Equal(new byte[] { 2, 0, 2, 1 }, frames[1].EncodedFrameBytes);
+
+        reassembler.OnFragment(CreateFragment(session, 1, 1, 1, false));
+        CompleteFrame(reassembler, session, 1, 3, false);
+        Assert.Equal(new long[] { 0, 2, 3 }, frames.Select(f => f.FrameId));
+        Assert.Equal(ScreenShareRecoveryDeliveryClass.Normal, frames[2].RecoveryDeliveryClass);
+        Assert.Equal(1, ScreenShareFrameLossAttributionRegistry.GetSnapshot(session).RecoveryKeyframeResyncCount);
+    }
+
 [Fact]
     [Trait("Category", "Smoke")]
     public void ScreenShareVideoFrameReassembler_DropsLateMissingHeadWhileGapIsActive()
