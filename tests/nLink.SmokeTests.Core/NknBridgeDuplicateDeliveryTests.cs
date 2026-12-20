@@ -51,6 +51,99 @@ public sealed class NknBridgeDuplicateDeliveryTests : ScreenCaptureAbstractionTe
     }
 
     [Fact]
+    public async Task Control_LostFirstChatEnvelope_RetriesIdenticalBytesOnce_ThenFreshMessageArrives()
+    {
+        var ct = timeout.Token;
+        var sessionId = await CoreSmokeTestsBase.ApproveNknSessionAsync(host, helper, ct);
+        var attempts = new ConcurrentQueue<(string Id, byte[] Bytes)>();
+        var arrivals = new ConcurrentQueue<string>();
+        var messages = new ConcurrentQueue<byte[]>();
+        var acks = new ConcurrentQueue<string>();
+        var retryWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRetry = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnects = 0;
+        host.Disconnected += (_, _) => Interlocked.Increment(ref disconnects);
+        helper.Disconnected += (_, _) => Interlocked.Increment(ref disconnects);
+        host.ChatMessageReceived += (_, e) => messages.Enqueue(e.Payload);
+        hostClient.MessageReceived += (_, message) =>
+        {
+            if (message.Channel == NknBridgeChannel.Control && message.Source == helperClient.Address &&
+                EnvelopeCodec.TryDeserialize(message.Payload, out var chat) && chat.Type == MsgType.Chat)
+            {
+                arrivals.Enqueue(chat.MessageId);
+            }
+        };
+        hostClient.BeforeSendCoreAsync = (destination, bytes, lane, _) =>
+        {
+            if (lane == NknBridgeChannel.Control && destination == helperClient.Address &&
+                EnvelopeCodec.TryDeserialize(bytes, out var ack) && ack.Type == MsgType.Ack &&
+                ack.ReplyTo is { } id && attempts.Any(attempt => attempt.Id == id))
+            {
+                acks.Enqueue(id);
+            }
+            return Task.CompletedTask;
+        };
+
+        // Lose the first envelope after local acceptance. Hold the transport's own
+        // retry before ingress so it cannot produce an ACK during the loss checks.
+        helperClient.ShouldDeliverSendAsync = (destination, bytes, _) =>
+        {
+            if (destination != hostClient.Address || !EnvelopeCodec.TryDeserialize(bytes, out var chat) ||
+                chat.Type != MsgType.Chat)
+            {
+                return Task.FromResult(true);
+            }
+
+            attempts.Enqueue((chat.MessageId, bytes.ToArray()));
+            if (attempts.Count == 1)
+            {
+                return Task.FromResult(false);
+            }
+            if (attempts.Count == 2)
+            {
+                retryWaiting.TrySetResult();
+                return releaseRetry.Task;
+            }
+            return Task.FromResult(true);
+        };
+
+        var original = "first"u8.ToArray();
+        var send = helper.SendChatMessageAsync(original, ct);
+        try
+        {
+            await retryWaiting.Task.WaitAsync(ct);
+            Assert.False(send.IsCompleted);
+            Assert.Empty(arrivals);
+            Assert.Empty(messages);
+            Assert.Empty(acks);
+            var sent = attempts.ToArray();
+            Assert.Equal(2, sent.Length);
+            Assert.Equal(sent[0].Bytes, sent[1].Bytes);
+        }
+        finally
+        {
+            releaseRetry.TrySetResult(true);
+        }
+        await send;
+        var originalId = attempts.First().Id;
+        Assert.Equal(originalId, Assert.Single(arrivals));
+        Assert.Equal(original, Assert.Single(messages));
+        Assert.Equal(originalId, Assert.Single(acks));
+
+        var fresh = "next"u8.ToArray();
+        await helper.SendChatMessageAsync(fresh, ct);
+        var all = attempts.ToArray();
+        Assert.Equal(3, all.Length);
+        Assert.NotEqual(originalId, all[2].Id);
+        Assert.Equal(new[] { originalId, all[2].Id }, arrivals);
+        Assert.Equal(new[] { originalId, all[2].Id }, acks);
+        Assert.Collection(messages, first => Assert.Equal(original, first), next => Assert.Equal(fresh, next));
+        Assert.Equal(0, Volatile.Read(ref disconnects));
+        Assert.Equal(sessionId, host.CurrentSessionSecurityState.SessionId?.Value);
+        Assert.Equal(sessionId, helper.CurrentSessionSecurityState.SessionId?.Value);
+    }
+
+    [Fact]
     public async Task Control_LostFirstChatAck_RetriesIdenticalEnvelopeOnce_ThenFreshMessageArrives()
     {
         var ct = timeout.Token;
