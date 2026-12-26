@@ -64,6 +64,12 @@ func (l *sdkSendLane) BeginDirectSend(dst string, data []byte, noReply bool) (fu
 
 func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string, subClients int) (*nkn.MultiClient, []*websocket.Conn) {
 	t.Helper()
+	return openSDKPipesWithSubscribers(t, cfg, account, id, nodeKey, subClients, nil)
+}
+
+func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string, subClients int,
+	subscribers func(json.RawMessage) any) (*nkn.MultiClient, []*websocket.Conn) {
+	t.Helper()
 	cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
 	cfg.ConnectRetries, cfg.RPCConcurrency = 1, 1
 	cfg.HttpDialContext = func(context.Context, string, string) (net.Conn, error) {
@@ -75,8 +81,20 @@ func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id,
 				return
 			}
 			defer req.Body.Close()
-			var rpc struct{ Method string }
-			if json.NewDecoder(req.Body).Decode(&rpc) != nil || rpc.Method != "getwsaddr" {
+			var rpc struct {
+				Method string
+				Params json.RawMessage
+			}
+			if json.NewDecoder(req.Body).Decode(&rpc) != nil {
+				return
+			}
+			if rpc.Method == "getsubscribers" && subscribers != nil {
+				result := subscribers(rpc.Params)
+				fmt.Fprint(server, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+				json.NewEncoder(server).Encode(map[string]any{"result": result})
+				return
+			}
+			if rpc.Method != "getwsaddr" {
 				return
 			}
 			fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+`{"result":{"addr":"127.0.0.1:2","pubkey":"%s"}}`, nodeKey)
