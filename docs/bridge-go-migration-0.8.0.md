@@ -365,6 +365,8 @@ go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout
 
 **.NET recovery through the Go SDK (offline):** The [test relay](../tests/nLink.SmokeTests.Core/GoSdkTestRelay.cs) passes real nLink binary frames through synthetic SDK peers. Each scenario injects loss at either the SDK MultiClient queue or the bounded receive drain. The two peers keep their original session. Signaling uses the fake network; this is not a packaged bridge or live peer test.
 
+**Three-lane SDK session (Go, offline):** In the [joined session](../tools/nkn-bridge-go/testdata/identity/session_test.go), each of two stdio runners owns one original SDK client per lane on local pipes. Each direction submits three binary frames in one write. All three encrypted sends must exist before forwarding any packet, without imposing a cross-lane send order. Each receiver verifies source, lane and bytes at decryption and stdout. Both queues drain without media drops or bulk clears; both runners close their receive workers and disconnect once. This checks six deliveries, not live routing or a packaged process.
+
 | Lane | What the joined tests check |
 | --- | --- |
 | [Control](../tests/nLink.SmokeTests.Core/GoSdkChatRetryTests.cs) | Lose the first chat envelope, the first application ACK or all four ACKs. Retries reuse the authenticated bytes with fresh SDK IDs. The message appears once; only ACK exhaustion times out. A fresh message then succeeds. |

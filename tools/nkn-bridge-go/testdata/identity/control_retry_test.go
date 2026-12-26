@@ -63,6 +63,11 @@ func (p *sdkPeer) BeginSend(dst string, data []byte) (func() error, error) {
 
 func sdkPair(t *testing.T, channel int) (*sdkPeer, *sdkPeer) {
 	t.Helper()
+	return openSDKPair(t, channel, true)
+}
+
+func openSDKPair(t *testing.T, channel int, standalone bool) (*sdkPeer, *sdkPeer) {
+	t.Helper()
 	v := readIdentityVectors(t)
 	a, b := identitySeeds()
 	vectors := readSendVectors(t)
@@ -90,8 +95,10 @@ func sdkPair(t *testing.T, channel int) (*sdkPeer, *sdkPeer) {
 			pub:       pub,
 			priv:      ed25519.PrivateKeyToCurve25519PrivateKey((*[64]byte)(account.PrivKey())),
 		}
-		p.input = startSDKPeer(t, base, id, key, p, &p.out)
-		p.out.Reset() // Discard connect events only.
+		if standalone {
+			p.input = startSDKPeer(t, base, id, key, p, &p.out)
+			p.out.Reset() // Discard connect events only.
+		}
 		return p
 	}
 	return open(a, base.Sender, lane.Sender, v.PublicKey, v.PublicKeyB), open(b, base.Recipient, lane.Recipient, v.PublicKeyB, v.PublicKey)
@@ -104,6 +111,11 @@ func (p *sdkPeer) sendTo(t *testing.T, dst *sdkPeer, wire []byte) ([]byte, *payl
 		t.Fatal(err)
 	}
 	synctest.Wait()
+	return p.routedPacket(t, dst, wire)
+}
+
+func (p *sdkPeer) routedPacket(t *testing.T, dst *sdkPeer, wire []byte) ([]byte, *payloads.Payload) {
+	t.Helper()
 	if len(p.sends.packet) != 1 {
 		t.Fatalf("expected one SDK send, got %d", len(p.sends.packet))
 	}
