@@ -11,7 +11,8 @@ param(
     [ValidateSet("DownloadSize", "InstalledSize")]
     [string]$OptimizeFor = "DownloadSize",
     [switch]$CopyHelperAlias,
-    [switch]$LocalOnly
+    [switch]$LocalOnly,
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node'
 )
 
 Set-StrictMode -Version Latest
@@ -98,53 +99,7 @@ function Resolve-IsccPath {
     return $null
 }
 
-function Assert-BridgeBundleRuntime {
-    param(
-        [Parameter(Mandatory = $true)][string]$BridgeDir,
-        [string]$ExpectedAppVersion = ""
-    )
-
-    if (-not (Test-Path $BridgeDir)) {
-        throw "Bridge runtime not found. Run the bridge bundle build step first."
-    }
-
-    $items = @(Get-ChildItem -Path $BridgeDir -Force -ErrorAction SilentlyContinue)
-    if (-not $items -or $items.Count -eq 0) {
-        throw "Bridge runtime not found. Run the bridge bundle build step first."
-    }
-
-    $indexJs = Join-Path $BridgeDir "index.js"
-    $bridgeExe = Join-Path $BridgeDir "nkn-bridge.exe"
-    if (-not (Test-Path $indexJs) -and -not (Test-Path $bridgeExe)) {
-        throw "Bridge runtime not found. Run the bridge bundle build step first."
-    }
-
-    if (Test-Path $indexJs) {
-        $nodeExe = Join-Path $BridgeDir "node.exe"
-        if (-not (Test-Path $nodeExe)) {
-            throw "Bridge runtime not found. Run the bridge bundle build step first."
-        }
-
-        foreach ($requiredFile in @("package.json", "package-lock.json", "bridge-manifest.json", "bridge-dependencies.json")) {
-            if (-not (Test-Path (Join-Path $BridgeDir $requiredFile))) {
-                throw "Bridge runtime not found. Run the bridge bundle build step first."
-            }
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($ExpectedAppVersion)) {
-            $manifestPath = Join-Path $BridgeDir "bridge-manifest.json"
-            $manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
-            $actualAppVersion = [string]$manifest.appVersion
-            if ($actualAppVersion -ne $ExpectedAppVersion) {
-                throw "Bridge runtime version mismatch: expected bridge-manifest.json appVersion '$ExpectedAppVersion', got '$actualAppVersion'. Rebuild the bridge bundle after changing VERSION: $manifestPath"
-            }
-        }
-
-        if (Test-Path (Join-Path $BridgeDir "node_modules")) {
-            throw "Bridge runtime must not ship node_modules. Rebuild the bridge bundle."
-        }
-    }
-}
+. (Join-Path $PSScriptRoot '../build/BridgeBundle.ps1')
 
 function Assert-NoDebugOnlyPayload {
     param(
@@ -188,7 +143,7 @@ function Assert-InstallerStagePayload {
         throw "Installer staging appsettings.json not found: $appSettings"
     }
 
-    Assert-BridgeBundleRuntime -BridgeDir (Join-Path (Join-Path $StageDir "bridge") $Runtime) -ExpectedAppVersion $ExpectedAppVersion
+    Assert-BridgeBundleRuntime -BridgeDir (Join-Path (Join-Path $StageDir "bridge") $Runtime) -ExpectedAppVersion $ExpectedAppVersion @bridgeSelection
     $tunaDir = Join-Path (Join-Path $StageDir "tuna") $Runtime
     if (-not (Test-Path (Join-Path $tunaDir "nlink-tuna-sidecar.exe")) -or
         -not (Test-Path (Join-Path $tunaDir "tuna-sidecar-manifest.json"))) {
@@ -412,6 +367,15 @@ function Publish-ReleaseAssets {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $resolvedVersion = Get-ReleaseVersion -RepoRoot $repoRoot -OverrideVersion $AppVersion
 $AppVersion = $resolvedVersion
+$bridgeSelection = @{ BridgeEngine = $BridgeEngine; ExpectedGoBridgeSha256 = '' }
+if ($BridgeEngine -eq 'Go') {
+    if (!$LocalOnly -or $Runtime -ne 'win-x64') { throw 'Go installers require -LocalOnly and win-x64.' }
+    if (!$PSBoundParameters.ContainsKey('CanonicalPortableOutDir')) { $CanonicalPortableOutDir = 'artifacts/go-candidate/portable/nLink/win-x64' }
+    if (!$PSBoundParameters.ContainsKey('HelperPortableOutDir')) { $HelperPortableOutDir = 'artifacts/go-candidate/portable/helper/win-x64' }
+    if (!$PSBoundParameters.ContainsKey('BridgeBundleDir')) { $BridgeBundleDir = 'artifacts/bridge-go/bundle/win-x64' }
+    if (!$PSBoundParameters.ContainsKey('InstallerOutDir')) { $InstallerOutDir = 'artifacts/go-candidate/installer' }
+    if (!$PortableZipPath) { $PortableZipPath = "artifacts/go-candidate/portable/nLink-Portable-$Runtime-$resolvedVersion.zip" }
+}
 if ([string]::IsNullOrWhiteSpace($PortableZipPath)) {
     $PortableZipPath = "artifacts/portable/nLink-Portable-$Runtime-$resolvedVersion.zip"
 }
@@ -425,6 +389,7 @@ $issPath = Join-Path $PSScriptRoot "nLink.iss"
 $portableScriptPath = Join-Path $PSScriptRoot "Build-Portable.ps1"
 $verifyPackageManifestPath = Join-Path $repoRoot "build\verify-package-manifest.ps1"
 $packageManifestPath = Join-Path $repoRoot ("installer\package-manifest.{0}.txt" -f $Runtime)
+if ($BridgeEngine -eq 'Go') { $packageManifestPath = Join-Path $repoRoot 'installer/package-manifest.go.win-x64.txt' }
 
 New-Item -ItemType Directory -Force -Path $canonicalPortableOutAbs | Out-Null
 New-Item -ItemType Directory -Force -Path $installerOutAbs | Out-Null
@@ -439,6 +404,8 @@ $singleFileCompressionEnabled = [string]::Equals($OptimizeFor, "InstalledSize", 
 
 Write-Host "[nLink] Building canonical portable app output + ZIP..." -ForegroundColor Cyan
 & $portableScriptPath `
+    -BridgeEngine $BridgeEngine `
+    -BridgeBundleDir $BridgeBundleDir `
     -Configuration $Configuration `
     -Runtime $Runtime `
     -CanonicalOutDir $CanonicalPortableOutDir `
@@ -452,11 +419,16 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-Assert-BridgeBundleRuntime -BridgeDir $bridgeBundleAbs -ExpectedAppVersion $resolvedVersion
+if ($BridgeEngine -eq 'Go') {
+    $bridgeSelection.ExpectedGoBridgeSha256 = Get-GoBridgeHash (Join-Path $bridgeBundleAbs 'nkn-bridge.exe')
+    & (Join-Path $repoRoot 'build/test-go-bridge-portable.ps1') -StageDir $canonicalPortableOutAbs `
+        -ZipPath $portableZipAbs -ExpectedAppVersion $resolvedVersion -ExpectedGoBridgeSha256 $bridgeSelection.ExpectedGoBridgeSha256
+}
+Assert-BridgeBundleRuntime -BridgeDir $bridgeBundleAbs -ExpectedAppVersion $resolvedVersion @bridgeSelection
 
 $installerStageAbs = $canonicalPortableOutAbs
 Assert-InstallerStagePayload -StageDir $installerStageAbs -Runtime $Runtime -ExpectedAppVersion $resolvedVersion
-& $verifyPackageManifestPath -StageDir $installerStageAbs -ManifestPath $packageManifestPath -ExpectedAppVersion $resolvedVersion
+& $verifyPackageManifestPath -StageDir $installerStageAbs -ManifestPath $packageManifestPath -ExpectedAppVersion $resolvedVersion @bridgeSelection
 
 $isccPath = Resolve-IsccPath
 if (-not $isccPath) {
@@ -475,7 +447,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Packaging validation step: inspect staging folder used for installer packaging.
-Assert-BridgeBundleRuntime -BridgeDir (Join-Path (Join-Path $installerStageAbs "bridge") $Runtime) -ExpectedAppVersion $resolvedVersion
+Assert-BridgeBundleRuntime -BridgeDir (Join-Path (Join-Path $installerStageAbs "bridge") $Runtime) -ExpectedAppVersion $resolvedVersion @bridgeSelection
 $installerExeAbs = Join-Path $installerOutAbs ("nLink-Setup-win-x64-{0}.exe" -f $resolvedVersion)
 if ($LocalOnly) {
     $releasePublish = $null
@@ -519,8 +491,12 @@ Write-Host ("  optimize for: {0}" -f $OptimizeFor)
 Write-Host ("  single-file compression: {0}" -f ($(if ($singleFileCompressionEnabled) { 1 } else { 0 })))
 Write-Host ("  total output size: {0} ({1} bytes)" -f (Format-Size $totalSizeBytes), $totalSizeBytes)
 Write-Host ("  bridge folder size: {0} ({1} bytes)" -f (Format-Size $bridgeSizeBytes), $bridgeSizeBytes)
-Write-Host ("  bridge/{0}/index.js size: {1} ({2} bytes)" -f $Runtime, (Format-Size $bridgeScriptSizeBytes), $bridgeScriptSizeBytes)
-Write-Host ("  bridge/{0}/node.exe size: {1} ({2} bytes)" -f $Runtime, (Format-Size $bridgeNodeSizeBytes), $bridgeNodeSizeBytes)
+if ($BridgeEngine -eq 'Go') {
+    Write-Host "  bridge/$Runtime/nkn-bridge.exe SHA-256: $($bridgeSelection.ExpectedGoBridgeSha256)"
+} else {
+    Write-Host ("  bridge/{0}/index.js size: {1} ({2} bytes)" -f $Runtime, (Format-Size $bridgeScriptSizeBytes), $bridgeScriptSizeBytes)
+    Write-Host ("  bridge/{0}/node.exe size: {1} ({2} bytes)" -f $Runtime, (Format-Size $bridgeNodeSizeBytes), $bridgeNodeSizeBytes)
+}
 Write-Host ("  bridge/{0}/node_modules shipped: 0" -f $Runtime)
 
 $packageSizeSummaryPath = Join-Path $installerOutAbs "package-size-summary.txt"

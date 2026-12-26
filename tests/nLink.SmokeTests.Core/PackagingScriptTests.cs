@@ -62,6 +62,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             var bridgeDir = Path.Combine(stageDir, "bridge", "win-x64");
             Directory.CreateDirectory(bridgeDir);
 
+            File.WriteAllText(Path.Combine(bridgeDir, "node.exe"), "mock");
             File.WriteAllText(
                 Path.Combine(bridgeDir, "index.js"),
                 "const bulkClient = true; const bulkAddress = ''; const SUPPORTED_CHANNELS = ['bulk'];");
@@ -105,6 +106,12 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
 
             Assert.Equal(0, current.ExitCode);
             Assert.Contains("Package manifest verified", current.Stdout, StringComparison.Ordinal);
+
+            File.WriteAllText(Path.Combine(bridgeDir, "nkn-bridge.exe"), "unexpected second engine");
+            var mixed = await RunPowerShellAsync(scriptPath, "-StageDir", stageDir,
+                "-ManifestPath", manifestPath, "-ExpectedAppVersion", "1.2.3");
+            Assert.NotEqual(0, mixed.ExitCode);
+            Assert.Contains("mixed", mixed.Stdout + mixed.Stderr, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
@@ -130,6 +137,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             Directory.CreateDirectory(bridgeDir);
             Directory.CreateDirectory(tunaDir);
 
+            File.WriteAllText(Path.Combine(bridgeDir, "node.exe"), "mock");
             File.WriteAllText(
                 Path.Combine(bridgeDir, "index.js"),
                 "const bulkClient = true; const bulkAddress = ''; const SUPPORTED_CHANNELS = ['bulk'];");

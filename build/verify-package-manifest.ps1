@@ -291,12 +291,15 @@ if (Test-Path -Path $bridgeRoot -PathType Container) {
 
     foreach ($runtime in $actualBridgeRuntimes) {
         $bridgeRuntimeDir = Join-Path $bridgeRoot $runtime
-        Assert-BridgeBundleRuntime -BridgeDir $bridgeRuntimeDir -ExpectedAppVersion $ExpectedAppVersion -BridgeEngine $BridgeEngine -ExpectedGoBridgeSha256 $ExpectedGoBridgeSha256
-        if ($BridgeEngine -eq 'Go') { continue }
+        if ($BridgeEngine -eq 'Go') {
+            Assert-GoBridgeBundle $bridgeRuntimeDir $ExpectedAppVersion $ExpectedGoBridgeSha256
+            continue
+        }
         $stagedBridgePath = Join-Path $bridgeRuntimeDir 'index.js'
 
         Assert-BridgeSupportsBulkChannel -BridgeScriptPath $stagedBridgePath
         Assert-BridgeManifestMatchesBundle -BridgeDir $bridgeRuntimeDir -Runtime $runtime -ExpectedAppVersion $ExpectedAppVersion
+        Assert-BridgeBundleRuntime -BridgeDir $bridgeRuntimeDir
 
         $nodeModulesPath = Join-Path $bridgeRuntimeDir 'node_modules'
         if (Test-Path -Path $nodeModulesPath) {

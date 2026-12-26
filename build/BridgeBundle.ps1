@@ -24,7 +24,10 @@ function Assert-BridgeBundleRuntime {
 
     $indexJs = Join-Path $BridgeDir "index.js"
     $bridgeExe = Join-Path $BridgeDir "nkn-bridge.exe"
-    if (-not (Test-Path $indexJs) -or (Test-Path $bridgeExe)) {
+    if (Test-Path $bridgeExe) {
+        throw "Unexpected Go executable in Node bridge: mixed runtimes are not allowed."
+    }
+    if (-not (Test-Path $indexJs)) {
         throw "Bridge runtime not found. Run the bridge bundle build step first."
     }
 
