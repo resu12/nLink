@@ -319,6 +319,15 @@ function Get-RouteAcceptanceEvidenceHarnessAggregateSha256 {
     return Get-RouteAcceptanceEvidenceTextSha256 -Value ($lines -join "`n")
 }
 
+function Get-RouteAcceptanceBridgeLayout([string]$Engine) {
+    if ($Engine -ceq 'go') {
+        return @{ File = 'nkn-bridge.exe'; Path = 'executablePath'; Exists = 'executableExists'
+            Declared = 'declaredExecutableSha256'; Manifest = 'bridgeExecutableSha256' }
+    }
+    return @{ File = 'index.js'; Path = 'indexPath'; Exists = 'indexExists'
+        Declared = 'declaredIndexSha256'; Manifest = 'bridgeScriptSha256' }
+}
+
 function New-RouteAcceptanceEvidenceSnapshot {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
@@ -342,18 +351,24 @@ function New-RouteAcceptanceEvidenceSnapshot {
     )
 
     $resolvedBridgeDir = [System.IO.Path]::GetFullPath($BridgeDir)
-    $indexPath = Join-Path $resolvedBridgeDir 'index.js'
+    $engine = 'node'
+    if ((Test-Path -LiteralPath (Join-Path $resolvedBridgeDir 'nkn-bridge.exe')) -or $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256) {
+        . (Join-Path $PSScriptRoot 'PackagedNknRuntime.ps1')
+        if (-not (Test-VerifiedPackagedGoBridge -BridgeDir $resolvedBridgeDir)) { throw 'Expected a pinned Go bridge.' }
+        $engine = 'go'
+    }
+    $layout = Get-RouteAcceptanceBridgeLayout $engine
     $manifestPath = Join-Path $resolvedBridgeDir 'bridge-manifest.json'
-    $bridgeIndex = Get-RouteAcceptanceEvidenceFileSnapshot -RepoRoot $resolvedRoot -Path $indexPath
+    $entry = Get-RouteAcceptanceEvidenceFileSnapshot -RepoRoot $resolvedRoot -Path (Join-Path $resolvedBridgeDir $layout.File)
     $bridgeManifest = Get-RouteAcceptanceEvidenceFileSnapshot -RepoRoot $resolvedRoot -Path $manifestPath
-    $declaredIndexSha256 = ''
+    $declaredHash = ''
     if ($bridgeManifest.exists) {
         try {
             $manifestObject = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-            $declaredIndexSha256 = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $manifestObject -Name 'bridgeScriptSha256' -DefaultValue '')).Trim().ToLowerInvariant()
+            $declaredHash = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $manifestObject -Name $layout.Manifest -DefaultValue '')).Trim().ToLowerInvariant()
         }
         catch {
-            $declaredIndexSha256 = ''
+            $declaredHash = ''
         }
     }
 
@@ -370,15 +385,16 @@ function New-RouteAcceptanceEvidenceSnapshot {
             aggregateSha256 = Get-RouteAcceptanceEvidenceHarnessAggregateSha256 -Files $harnessSnapshots
         }
         bridge = [pscustomobject][ordered]@{
+            engine = $engine
             bundlePath = $resolvedBridgeDir
-            indexPath = $bridgeIndex.path
+            ($layout.Path) = $entry.path
             manifestPath = $bridgeManifest.path
-            indexExists = $bridgeIndex.exists
+            ($layout.Exists) = $entry.exists
             manifestExists = $bridgeManifest.exists
-            sha256 = $bridgeIndex.sha256
+            sha256 = $entry.sha256
             manifestSha256 = $bridgeManifest.sha256
-            declaredIndexSha256 = $declaredIndexSha256
-            declaredHashMatches = (Test-RouteAcceptanceEvidenceSha256Value -Value $declaredIndexSha256) -and [string]::Equals($bridgeIndex.sha256, $declaredIndexSha256, [System.StringComparison]::OrdinalIgnoreCase)
+            ($layout.Declared) = $declaredHash
+            declaredHashMatches = (Test-RouteAcceptanceEvidenceSha256Value -Value $declaredHash) -and [string]::Equals($entry.sha256, $declaredHash, [System.StringComparison]::OrdinalIgnoreCase)
         }
     }
 }
@@ -1863,9 +1879,14 @@ function Merge-RouteAcceptanceEvidenceSnapshots {
     $finalBridge = Get-RouteAcceptanceEvidencePropertyValue -Object $FinalSnapshot -Name 'bridge' -DefaultValue $null
     $initialBridgeSha = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $initialBridge -Name 'sha256' -DefaultValue '')).ToLowerInvariant()
     $finalBridgeSha = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'sha256' -DefaultValue '')).ToLowerInvariant()
-    $finalDeclaredHash = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'declaredIndexSha256' -DefaultValue '')).ToLowerInvariant()
+    $engine = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'engine' -DefaultValue 'node')
+    if ($engine -cne (Get-RouteAcceptanceEvidencePropertyValue -Object $initialBridge -Name 'engine' -DefaultValue 'node')) {
+        throw 'Bridge engine changed between evidence snapshots.'
+    }
+    $layout = Get-RouteAcceptanceBridgeLayout $engine
+    $finalDeclaredHash = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name $layout.Declared -DefaultValue '')).ToLowerInvariant()
 
-    return [pscustomobject][ordered]@{
+    $merged = [pscustomobject][ordered]@{
         source = [pscustomobject][ordered]@{
             initialGitCommitSha = $initialHead
             finalGitCommitSha = $finalHead
@@ -1891,17 +1912,27 @@ function Merge-RouteAcceptanceEvidenceSnapshots {
             hashStable = (Test-RouteAcceptanceEvidenceSha256Value -Value $initialHarnessAggregate) -and [string]::Equals($initialHarnessAggregate, $finalHarnessAggregate, [System.StringComparison]::OrdinalIgnoreCase) -and @($mergedHarnessFiles | Where-Object { -not $_.hashStable }).Count -eq 0
         }
         bridge = [pscustomobject][ordered]@{
+            engine = $engine
             bundlePath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'bundlePath' -DefaultValue '')
-            indexPath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'indexPath' -DefaultValue '')
+            ($layout.Path) = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name $layout.Path -DefaultValue '')
             manifestPath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'manifestPath' -DefaultValue '')
             initialSha256 = $initialBridgeSha
             finalSha256 = $finalBridgeSha
             sha256 = if ([string]::Equals($initialBridgeSha, $finalBridgeSha, [System.StringComparison]::OrdinalIgnoreCase)) { $finalBridgeSha } else { '' }
             hashStable = (Test-RouteAcceptanceEvidenceSha256Value -Value $initialBridgeSha) -and [string]::Equals($initialBridgeSha, $finalBridgeSha, [System.StringComparison]::OrdinalIgnoreCase)
-            declaredIndexSha256 = $finalDeclaredHash
+            ($layout.Declared) = $finalDeclaredHash
             declaredHashMatches = (ConvertTo-RouteAcceptanceEvidenceBoolean -Value (Get-RouteAcceptanceEvidencePropertyValue -Object $initialBridge -Name 'declaredHashMatches' -DefaultValue $false)) -and (ConvertTo-RouteAcceptanceEvidenceBoolean -Value (Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'declaredHashMatches' -DefaultValue $false)) -and [string]::Equals($finalBridgeSha, $finalDeclaredHash, [System.StringComparison]::OrdinalIgnoreCase)
         }
     }
+    if ($engine -ceq 'go') {
+        $manifestHash = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $finalBridge -Name 'manifestSha256')
+        if (-not (Test-RouteAcceptanceEvidenceSha256Value -Value $manifestHash) -or
+            $manifestHash -ne (Get-RouteAcceptanceEvidencePropertyValue -Object $initialBridge -Name 'manifestSha256')) {
+            throw 'Go bridge manifest changed between evidence snapshots.'
+        }
+        $merged.bridge | Add-Member -NotePropertyName manifestSha256 -NotePropertyValue $manifestHash
+    }
+    return $merged
 }
 
 function Get-RouteAcceptanceEvidenceMergedHarnessAggregateSha256 {
@@ -2200,7 +2231,9 @@ function Get-RouteAcceptanceEvidenceManifestValidation {
     if (-not (Test-RouteAcceptanceEvidenceSha256Value -Value $claimedBridgeSha)) {
         $provenanceReasons.Add('bridge_sha256_missing') | Out-Null
     }
-    $declaredBridgeSha = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'declaredIndexSha256' -DefaultValue '')).Trim().ToLowerInvariant()
+    $engine = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'engine' -DefaultValue 'node')
+    $layout = Get-RouteAcceptanceBridgeLayout $engine
+    $declaredBridgeSha = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name $layout.Declared -DefaultValue '')).Trim().ToLowerInvariant()
     $expectedDeclaredBridgeMatch = $expectedBridgeStable -and
         (Test-RouteAcceptanceEvidenceSha256Value -Value $declaredBridgeSha) -and
         [string]::Equals($finalBridgeSha, $declaredBridgeSha, [System.StringComparison]::OrdinalIgnoreCase)
@@ -2211,21 +2244,42 @@ function Get-RouteAcceptanceEvidenceManifestValidation {
     if (-not $expectedDeclaredBridgeMatch) {
         $provenanceReasons.Add('bridge_manifest_sha256_mismatch') | Out-Null
     }
-    $bridgeIndexPath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'indexPath' -DefaultValue '')
-    if ([string]::IsNullOrWhiteSpace($bridgeIndexPath) -or -not (Test-Path -LiteralPath $bridgeIndexPath -PathType Leaf)) {
-        $provenanceReasons.Add('bridge_index_missing') | Out-Null
+    $bridgeEntryPath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name $layout.Path -DefaultValue '')
+    $bridgeManifestPath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'manifestPath' -DefaultValue '')
+    if ($engine -ceq 'go') {
+        try {
+            . (Join-Path $PSScriptRoot 'PackagedNknRuntime.ps1')
+            $bridgeDir = Join-Path (Split-Path -Parent $runtimePath) 'bridge\win-x64'
+            if ($bridgeDir -ne (Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'bundlePath') -or
+                $bridgeEntryPath -ne (Join-Path $bridgeDir $layout.File) -or
+                $bridgeManifestPath -ne (Join-Path $bridgeDir 'bridge-manifest.json') -or
+                -not (Test-VerifiedPackagedGoBridge -BridgeDir $bridgeDir) -or
+                (Get-RouteAcceptanceEvidenceSha256 -Path $bridgeManifestPath) -ne (Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'manifestSha256') -or
+                $finalBridgeSha -ne $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256) {
+                $provenanceReasons.Add('go_bridge_identity_mismatch') | Out-Null
+            }
+        }
+        catch {
+            $provenanceReasons.Add('go_bridge_verification_failed') | Out-Null
+        }
     }
-    elseif (-not [string]::Equals((Get-RouteAcceptanceEvidenceSha256 -Path $bridgeIndexPath), $finalBridgeSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+    elseif ($engine -cne 'node' -or $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256) {
+        $provenanceReasons.Add('bridge_engine_mismatch') | Out-Null
+    }
+    if ([string]::IsNullOrWhiteSpace($bridgeEntryPath) -or -not (Test-Path -LiteralPath $bridgeEntryPath -PathType Leaf)) {
+        $reason = if ($engine -ceq 'go') { 'bridge_executable_missing' } else { 'bridge_index_missing' }
+        $provenanceReasons.Add($reason) | Out-Null
+    }
+    elseif (-not [string]::Equals((Get-RouteAcceptanceEvidenceSha256 -Path $bridgeEntryPath), $finalBridgeSha, [System.StringComparison]::OrdinalIgnoreCase)) {
         $provenanceReasons.Add('bridge_current_sha256_mismatch') | Out-Null
     }
-    $bridgeManifestPath = [string](Get-RouteAcceptanceEvidencePropertyValue -Object $bridge -Name 'manifestPath' -DefaultValue '')
     if ([string]::IsNullOrWhiteSpace($bridgeManifestPath) -or -not (Test-Path -LiteralPath $bridgeManifestPath -PathType Leaf)) {
         $provenanceReasons.Add('bridge_manifest_missing') | Out-Null
     }
     else {
         try {
             $currentBridgeManifest = Get-Content -LiteralPath $bridgeManifestPath -Raw | ConvertFrom-Json
-            $currentDeclaredBridgeSha = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $currentBridgeManifest -Name 'bridgeScriptSha256' -DefaultValue '')).Trim().ToLowerInvariant()
+            $currentDeclaredBridgeSha = ([string](Get-RouteAcceptanceEvidencePropertyValue -Object $currentBridgeManifest -Name $layout.Manifest -DefaultValue '')).Trim().ToLowerInvariant()
             if (-not [string]::Equals($currentDeclaredBridgeSha, $declaredBridgeSha, [System.StringComparison]::OrdinalIgnoreCase) -or
                 -not [string]::Equals($currentDeclaredBridgeSha, $finalBridgeSha, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $provenanceReasons.Add('bridge_manifest_current_declaration_mismatch') | Out-Null

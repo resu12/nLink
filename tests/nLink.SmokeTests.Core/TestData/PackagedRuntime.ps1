@@ -100,8 +100,44 @@ if ($Lane -eq 'Go') {
     $bridge = Ensure-RouteAcceptancePackagedBridgeRuntime $fixtureRepo $exe (Join-Path $OutputRoot 'go-parent')
     Check ($bridge -eq $dir) 'Wrong Go bridge directory'
     Check ((Inventory $app) -ceq $before) 'Go package changed'
+
+    . (Join-Path $RepoRoot 'tools/FileTransferRouteAcceptanceEvidence.ps1')
+    $argsSnapshot = @{
+        RepoRoot = $fixtureRepo; PortableExecutablePath = $exe; BridgeDir = $dir
+        GitState = @{ gitCommitSha = 'a' * 40; dirty = $false; normalizedStatusSha256 = 'f' * 64 }
+        HarnessFiles = Get-RouteAcceptanceEvidenceHarnessFiles $fixtureRepo
+    }
+    foreach ($path in $argsSnapshot.HarnessFiles) { Write-File $path }
+    $start = New-RouteAcceptanceEvidenceSnapshot @argsSnapshot
+    $end = New-RouteAcceptanceEvidenceSnapshot @argsSnapshot
+    $evidence = New-RouteAcceptanceEvidenceManifest -RunId ([guid]::NewGuid().ToString('N')) -MatrixMode 'phase5-analyzer-gui-acceptance' `
+        -ExecutionMode evidence_dry_run -ArtifactRoot $OutputRoot -StartedUtc ([datetime]::UtcNow) -FinalizedUtc ([datetime]::UtcNow) `
+        -ScenarioNames @('fixture') -InitialSnapshot $start -FinalSnapshot $end -ScenarioAttempts @()
+    $validation = Get-RouteAcceptanceEvidenceManifestValidation $evidence
+    Check ($validation.provenanceVerdict -eq 'PASS' -and !$validation.currentRuntimeProof) "Package-only proof: $($validation.reasons)"
+    Check ($evidence.bridge.engine -ceq 'go' -and $evidence.bridge.executablePath -eq $image -and
+        $evidence.bridge.declaredExecutableSha256 -eq $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256 -and
+        !$evidence.bridge.PSObject.Properties['indexPath']) 'Go executable recorded as Node'
+    $end.bridge.engine = 'node'
+    Expect-Failure { Merge-RouteAcceptanceEvidenceSnapshots $start $end } '*engine changed*'
+    $end.bridge.engine = 'go'
+    $end.bridge.manifestSha256 = 'f' * 64
+    Expect-Failure { Merge-RouteAcceptanceEvidenceSnapshots $start $end } '*manifest changed*'
+    $evidence.bridge.executablePath = $exe
+    Check ((Get-RouteAcceptanceEvidenceManifestValidation $evidence).provenanceReasons -contains 'go_bridge_identity_mismatch') 'Accepted an unrelated path'
+    $evidence.bridge.executablePath = $image
+    $manifestPath = $evidence.bridge.manifestPath
+    $original = [IO.File]::ReadAllText($manifestPath)
+    Write-File $manifestPath ($original + ' ')
+    Check ((Get-RouteAcceptanceEvidenceManifestValidation $evidence).provenanceReasons -contains 'go_bridge_identity_mismatch') 'Accepted manifest drift'
+    Write-File $image 'replacement'
+    Write-File $manifestPath ($original.Replace($env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256, (Get-GoBridgeHash $image)))
+    Check ((Get-RouteAcceptanceEvidenceManifestValidation $evidence).provenanceReasons -contains 'go_bridge_verification_failed') 'Accepted a replaced image and manifest'
+    Write-File $image 'test Go bridge'
+    Write-File $manifestPath $original
     Write-File (Join-Path $dir 'node.exe')
     Expect-Failure { Assert-PackagedNknBridgeRuntime $dir } '*Unexpected Go bridge entry*'
+    Check ((Get-RouteAcceptanceEvidenceManifestValidation $evidence).provenanceReasons -contains 'go_bridge_verification_failed') 'Accepted a mixed runtime'
     Check ($script:buildCalls -eq 0) 'Go preparation attempted build'
 }
 elseif ($Lane -eq 'Preparation') {
