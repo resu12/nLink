@@ -40,16 +40,15 @@ func TestSDKSubscriptionPayloads(t *testing.T) {
 	}
 	const topic = "offline.subscribe"
 	cfg := &nkn.TransactionConfig{Nonce: 17, FixNonce: true}
-	digest := sha256.New()
+	p := &subscriptionProbe{key: key}
 	for i, c := range v.Cases {
 		id := c.Lanes[0]
-		p := &subscriptionProbe{key: key}
 		_, sub := nkn.Subscribe(p, id, topic, 1440, "", cfg)
 		_, unsub := nkn.Unsubscribe(p, id, topic, cfg)
-		if sub != errUnsigned || unsub != errUnsigned || len(p.txs) != 2 {
+		if sub != errUnsigned || unsub != errUnsigned || len(p.txs) != 2*(i+1) {
 			t.Fatalf("case %d: unexpected SDK outcome before signing", i)
 		}
-		for j, tx := range p.txs {
+		for j, tx := range p.txs[2*i:] {
 			var body proto.Message = &pb.Unsubscribe{}
 			var expected proto.Message = &pb.Unsubscribe{Subscriber: key, Identifier: id, Topic: topic}
 			kind := pb.PayloadType_UNSUBSCRIBE_TYPE
@@ -62,12 +61,20 @@ func TestSDKSubscriptionPayloads(t *testing.T) {
 				proto.Unmarshal(tx.Payload.Data, body) != nil || !proto.Equal(body, expected) {
 				t.Fatalf("case %d: unexpected %s fields", i, kind)
 			}
-			raw, err := proto.Marshal(tx.Payload)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fmt.Fprintf(digest, "%x\n", raw)
 		}
+	}
+	checkSubscriptionDigest(t, p.txs)
+}
+
+func checkSubscriptionDigest(t *testing.T, txs []*pb.UnsignedTx) {
+	t.Helper()
+	digest := sha256.New()
+	for _, tx := range txs {
+		raw, err := proto.Marshal(tx.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(digest, "%x\n", raw)
 	}
 	// Match subscription.cjs: lowercase payload hex plus LF in vector order.
 	want, err := os.ReadFile("subscription.sha256")
