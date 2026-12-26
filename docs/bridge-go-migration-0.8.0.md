@@ -353,6 +353,32 @@ go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst|Retry|FreshID)$' .
 ```
 
+**.NET recovery through the Go SDK (offline):** The [test relay](../tests/nLink.SmokeTests.Core/GoSdkTestRelay.cs) passes real nLink binary frames through synthetic SDK peers. Each scenario injects loss at either the SDK MultiClient queue or the bounded receive drain. The two peers keep their original session. Signaling uses the fake network; this is not a packaged bridge or live peer test.
+
+| Lane | What the joined tests check |
+| --- | --- |
+| [Control](../tests/nLink.SmokeTests.Core/GoSdkChatRetryTests.cs) | Lose the first chat envelope, the first application ACK or all four ACKs. Retries reuse the authenticated bytes with fresh SDK IDs. The message appears once; only ACK exhaustion times out. A fresh message then succeeds. |
+| [Media](../tests/nLink.SmokeTests.Core/GoSdkMediaRecoveryTests.cs) | Lose a whole frame or its last fragment. No partial frame or dependent frame is delivered. A supplied recovery keyframe and the next ordinary frame arrive intact. This does not test a live encoder. |
+| [Bulk](../tests/nLink.SmokeTests.Core/GoSdkBulkRecoveryTests.cs) | Drop chunk 2 or the default batch of chunks 6–8. Verify the gap before regular NKN V4 repair, relay the bulk repair and any redundant control copy, then check one write per offset, exact bytes, matching SHA-256 and completion on both peers. The coordinator decides repair; signaling and receiver feedback stay on the fake network. |
+
+With the Go modules cached and the Core test project built in Release, run the 14 opt-in cases from a fresh PowerShell session at the repository root:
+
+```powershell
+$env:GOPROXY = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
+New-Item -ItemType Directory -Force artifacts/bridge-go | Out-Null
+go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -c -o ../../../../artifacts/bridge-go/sdk-chat.test.exe .
+if ($LASTEXITCODE) { throw 'SDK fixture build failed' }
+foreach ($lane in 'media', 'bulk') {
+    Copy-Item artifacts/bridge-go/sdk-chat.test.exe "artifacts/bridge-go/sdk-$lane.test.exe" -ErrorAction Stop
+}
+$env:NLINK_TEST_GO_SDK_CHAT = '1'
+$env:NLINK_TEST_GO_SDK_MEDIA = '1'
+$env:NLINK_TEST_GO_SDK_BULK = '1'
+dotnet test tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release --no-build --no-restore --filter 'FullyQualifiedName~NLink.SmokeTests.GoSdkChatRetryTests|FullyQualifiedName~NLink.SmokeTests.GoSdkMediaRecoveryTests|FullyQualifiedName~NLink.SmokeTests.GoSdkBulkRecoveryTests'
+```
+
 On Go reconnect, a follower already removed from the FIFO is still subject to the old session’s admission check. In the gated regression, retirement won: the old SDK recorded only the head send, and the replacement echoed its own frame once. In the reverse ordering, the follower already inside the old SDK published its inline callback before the replacement acknowledgment.
 
 Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms to enter in order; reconnect gives an already-admitted entry the same grace to finish inline. Neither is a delivery timeout. If entry still blocks, reconnect closes the old control lane and joins its worker before acknowledging the replacement. Close-only fake lanes exercised a blocked head, a blocked follower, and a head blocked during publication. In each case, the trailing frame made zero old SDK calls and the replacement sent once.
