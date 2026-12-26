@@ -24,18 +24,22 @@ public sealed partial class BridgeStdinFramingTests
     [GoBridgeExecutableFact(mixed: true)]
     public Task GoExecutable_ExchangesEncryptedFramesWithNodeOnAllLanes() => ExchangeAsync(mixed: true);
 
-    private static async Task ExchangeAsync(bool mixed)
+    [GoBridgeExecutableFact]
+    public Task GoExecutable_RealAdaptersReconnectAndExchangeOnAllLanes() => ExchangeAsync(mixed: false, supervised: true);
+
+    private static async Task ExchangeAsync(bool mixed, bool supervised = false)
     {
         var bridge = GoSdkTestRelay.Pinned("nkn-bridge.exe", "NLINK_TEST_GO_BRIDGE_SHA256");
         var start = new ProcessStartInfo(GoSdkTestRelay.Pinned("sdk-node.test.exe", "NLINK_TEST_GO_NODE_SHA256"))
         {
             WorkingDirectory = ResolvePathFromRepoRoot("tools/nkn-bridge-go/testdata/identity"),
             UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = supervised,
             RedirectStandardOutput = true, RedirectStandardError = true,
         };
         start.ArgumentList.Add("-test.run=^TestDotNetLocalNode$");
         start.ArgumentList.Add("-test.timeout=20s");
-        start.Environment["NLINK_TEST_LOCAL_NODE"] = mixed ? "node-go" : "1";
+        start.Environment["NLINK_TEST_LOCAL_NODE"] = supervised ? "supervisor" : mixed ? "node-go" : "1";
         using var relay = Process.Start(start) ?? throw new InvalidOperationException("Local SDK node did not start.");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
@@ -49,6 +53,22 @@ public sealed partial class BridgeStdinFramingTests
             Assert.Equal("http", rpc.Scheme);
             Assert.Contains(rpc.Host, new[] { "127.0.0.1", "[::1]" });
             Assert.Equal($"http://{rpc.Host}:{rpc.Port}/", rpc.AbsoluteUri);
+
+            async Task CheckRelayAsync()
+            {
+                var tail = await relay.StandardOutput.ReadToEndAsync(ct);
+                await relay.WaitForExitAsync(ct);
+                Assert.True(tail.Trim() == "PASS", tail.Trim());
+                Assert.Equal(0, relay.ExitCode);
+                Assert.Empty(await stderr);
+            }
+
+            if (supervised)
+            {
+                await ExerciseAdaptersAsync(bridge, node, rpc, relay.StandardInput, ct);
+                await CheckRelayAsync();
+                return;
+            }
 
             var firstChild = mixed ? NodeReference() : new ProcessStartInfo(bridge);
             if (mixed)
@@ -116,11 +136,7 @@ public sealed partial class BridgeStdinFramingTests
 
             // Report the relay's first failed wire assertion before any
             // consequential disconnect caused by closing the other sockets.
-            var tail = await relay.StandardOutput.ReadToEndAsync(ct);
-            await relay.WaitForExitAsync(ct);
-            Assert.True(tail.Trim() == "PASS", tail.Trim());
-            Assert.Equal(0, relay.ExitCode);
-            Assert.Empty(await stderr);
+            await CheckRelayAsync();
             foreach (var child in children)
             {
                 Assert.Equal(3, child.Transcript.Count(e => e.Frame is not null));

@@ -40,7 +40,21 @@ internal sealed class GoBridgeTestBundle : IDisposable
             capabilities = new { ownerPidWatchdog = watchdog, killOnCloseJob = job },
         }));
 
-    public void Dispose() => dir.Delete(recursive: true);
+    public void Dispose()
+    {
+        // Windows can briefly retain the image mapping after the child has exited.
+        // Wait only on our copy, and surface any persistent cleanup failure.
+        if (OperatingSystem.IsWindows())
+        {
+            SpinWait.SpinUntil(() =>
+            {
+                try { File.Delete(Image); return true; }
+                catch (UnauthorizedAccessException) { return false; }
+                catch (IOException) { return false; }
+            }, TimeSpan.FromSeconds(2));
+        }
+        dir.Delete(recursive: true);
+    }
 }
 
 [Trait("Area", "Core")]

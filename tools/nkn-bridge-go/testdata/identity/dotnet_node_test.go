@@ -1,9 +1,11 @@
 package identity
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/golang/protobuf/proto"
 	"github.com/gorilla/websocket"
@@ -14,7 +16,7 @@ import (
 // encrypted SDK envelopes; the relay doesn't receive either seed.
 func TestDotNetLocalNode(t *testing.T) {
 	mode := os.Getenv("NLINK_TEST_LOCAL_NODE")
-	if mode != "1" && mode != "node-go" {
+	if mode != "1" && mode != "node-go" && mode != "supervisor" {
 		t.Skip("requires .NET framing test")
 	}
 	v := readIdentityVectors(t)
@@ -49,7 +51,27 @@ func TestDotNetLocalNode(t *testing.T) {
 		}
 		return peer
 	}
-	a, b := join("first", v.PublicKey), join("second", v.PublicKeyB)
+	a := join("first", v.PublicKey)
+	if mode == "supervisor" {
+		in := bufio.NewScanner(os.Stdin)
+		if !in.Scan() || in.Text() != "drop-control" {
+			t.Fatal("expected control disconnect request")
+		}
+		node.discoveryOff.Store(true)
+		for _, ws := range a.lanes[0] {
+			msg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
+			if err := ws.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !in.Scan() || in.Text() != "reconnect" {
+			t.Fatal("expected explicit reconnect")
+		}
+		node.discoveryOff.Store(false)
+		assertRetired(t, a.lanes)
+		a = join("first", v.PublicKey)
+	}
+	b := join("second", v.PublicKeyB)
 	forward := func(from, to host, i int) {
 		t.Helper()
 		kind, raw, err := from.lanes[i][0].ReadMessage()

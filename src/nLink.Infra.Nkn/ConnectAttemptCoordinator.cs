@@ -84,6 +84,9 @@ internal sealed class ConnectAttemptCoordinator
         lock (gate)
         {
             pendingReady?.TrySetException(new System.InvalidOperationException(reason));
+            // A completed ready task cannot be faulted. Retire it too, or a
+            // still-running child will short-circuit the next explicit connect.
+            pendingReady = null;
             pendingReadyConnectId = null;
         }
     }
