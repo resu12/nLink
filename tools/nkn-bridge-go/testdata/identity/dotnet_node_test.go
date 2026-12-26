@@ -51,9 +51,13 @@ func TestDotNetLocalNode(t *testing.T) {
 		}
 		return peer
 	}
+	in := bufio.NewScanner(os.Stdin)
+	// Startup of the two framing children is not part of the SDK accept deadline.
+	if mode != "supervisor" && (!in.Scan() || in.Text() != "connect") {
+		t.Fatal("expected connect after child startup")
+	}
 	a := join("first", v.PublicKey)
 	if mode == "supervisor" {
-		in := bufio.NewScanner(os.Stdin)
 		if !in.Scan() || in.Text() != "drop-control" {
 			t.Fatal("expected control disconnect request")
 		}

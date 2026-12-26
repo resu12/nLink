@@ -33,9 +33,11 @@ public sealed partial class BridgeStdinFramingTests
         var start = new ProcessStartInfo(GoSdkTestRelay.Pinned("sdk-node.test.exe", "NLINK_TEST_GO_NODE_SHA256"))
         {
             WorkingDirectory = ResolvePathFromRepoRoot("tools/nkn-bridge-go/testdata/identity"),
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = supervised,
-            RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
         };
         start.ArgumentList.Add("-test.run=^TestDotNetLocalNode$");
         start.ArgumentList.Add("-test.timeout=20s");
@@ -107,6 +109,8 @@ public sealed partial class BridgeStdinFramingTests
                 return addresses;
             }
 
+            // Both children have completed hello/ping; only now can the first SDK socket open.
+            await relay.StandardInput.WriteLineAsync("connect");
             var first = await ConnectAsync(a, "first", "a", 0);
             var second = await ConnectAsync(b, "second", "b", 32);
             foreach (var lane in new[] { NknBridgeChannel.Control, NknBridgeChannel.Media, NknBridgeChannel.Bulk })
