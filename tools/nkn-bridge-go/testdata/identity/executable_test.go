@@ -86,6 +86,16 @@ func (p *bridgeChild) command(t *testing.T, fields map[string]any) {
 func (p *bridgeChild) event(t *testing.T, want string) map[string]any {
 	t.Helper()
 	for {
+		start, err := p.out.Peek(1)
+		if err != nil {
+			t.Fatalf("waiting for %s: %v", want, err)
+		}
+		if start[0] == 0 {
+			if want == "binary" {
+				return nil
+			}
+			t.Fatalf("unexpected binary record while waiting for %s", want)
+		}
 		raw, err := p.out.ReadBytes('\n')
 		if err != nil {
 			t.Fatalf("reading %s: %v", want, err)
@@ -98,7 +108,7 @@ func (p *bridgeChild) event(t *testing.T, want string) map[string]any {
 		if kind == "" {
 			kind, _ = r["type"].(string)
 		}
-		if kind == want {
+		if kind == want && want != "binary" {
 			return r
 		}
 		switch kind {

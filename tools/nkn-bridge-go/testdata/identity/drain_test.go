@@ -401,9 +401,13 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 }
 
 func drainFrame(index int, src string, payload []byte) []byte {
+	return drainFrameAt(index, src, payload, time.Now().UnixMilli())
+}
+
+func drainFrameAt(index int, src string, payload []byte, observed int64) []byte {
 	secondary := ""
 	if index == 1 {
-		secondary = fmt.Sprintf("ver=4;b=%d", time.Now().UnixMilli())
+		secondary = fmt.Sprintf("ver=4;b=%d", observed)
 	}
 	want := make([]byte, 16)
 	want[1], want[2], want[3] = 2, 2, byte(index)
