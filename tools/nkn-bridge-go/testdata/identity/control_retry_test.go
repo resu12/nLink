@@ -125,7 +125,12 @@ func (p *sdkPeer) routedPacket(t *testing.T, dst *sdkPeer, wire []byte) ([]byte,
 		!sent.NoReply || !bytes.Equal(wire, sdkSendFrame(p.channel, dst.addr, sent.Data)) {
 		t.Fatal("invalid SDK send")
 	}
-	in, err := proto.Marshal(&pb.InboundMessage{Src: p.addr, Payload: envelope})
+	return inboundPacket(t, p.addr, envelope), sent
+}
+
+func inboundPacket(t *testing.T, src string, envelope []byte) []byte {
+	t.Helper()
+	in, err := proto.Marshal(&pb.InboundMessage{Src: src, Payload: envelope})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +138,7 @@ func (p *sdkPeer) routedPacket(t *testing.T, dst *sdkPeer, wire []byte) ([]byte,
 	if err != nil {
 		t.Fatal(err)
 	}
-	return frame, sent
+	return frame
 }
 
 func (p *sdkPeer) loseToSaturation(t *testing.T, from *sdkPeer, frame []byte, first *payloads.Payload, loss drainPattern) {

@@ -1,0 +1,73 @@
+package identity
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/golang/protobuf/proto"
+	"github.com/gorilla/websocket"
+	"github.com/nknorg/nkn-sdk-go/payloads"
+)
+
+// The .NET test launches two production children. Forward only their
+// encrypted SDK envelopes; the relay doesn't receive either seed.
+func TestDotNetLocalNode(t *testing.T) {
+	if os.Getenv("NLINK_TEST_LOCAL_NODE") != "1" {
+		t.Skip("requires .NET framing test")
+	}
+	v := readIdentityVectors(t)
+	node := newLocalNode(t, v.PublicKeyB)
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]string{"rpc": node.rpc, "a": v.PublicKey, "b": v.PublicKeyB}); err != nil {
+		t.Fatal(err)
+	}
+	type host struct {
+		addr  [3]string
+		lanes [3][2]*websocket.Conn
+	}
+	join := func(id, key string) host {
+		t.Helper()
+		var peer host
+		sockets := map[string]*websocket.Conn{}
+		for range 6 {
+			ws := node.accept(t)
+			sockets[readRegistration(t, ws)] = ws
+		}
+		for i, suffix := range []string{"", "-media", "-bulk"} {
+			addr := id + suffix + "." + key
+			peer.addr[i] = addr
+			original, numbered := sockets[addr], sockets["__0__."+addr]
+			if original == nil || numbered == nil {
+				t.Fatal("missing SDK registration")
+			}
+			peer.lanes[i] = [2]*websocket.Conn{original, numbered}
+			// Only the original registers; the pending sibling must stay silent.
+			if err := original.WriteJSON(map[string]any{"Action": "setClient", "Error": 0, "Result": struct{}{}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return peer
+	}
+	a, b := join("first", v.PublicKey), join("second", v.PublicKeyB)
+	forward := func(from, to host, i int) {
+		t.Helper()
+		kind, raw, err := from.lanes[i][0].ReadMessage()
+		if err != nil || kind != websocket.BinaryMessage {
+			t.Fatal("missing SDK packet")
+		}
+		envelope := outboundEnvelope(t, raw, to.addr[i])
+		var msg payloads.Message
+		if proto.Unmarshal(envelope, &msg) != nil || !msg.Encrypted {
+			t.Fatal("expected encrypted payload")
+		}
+		if err := to.lanes[i][0].WriteMessage(websocket.BinaryMessage, inboundPacket(t, from.addr[i], envelope)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 3 {
+		forward(a, b, i)
+		forward(b, a, i)
+	}
+	assertRetired(t, a.lanes)
+	assertRetired(t, b.lanes)
+}

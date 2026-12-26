@@ -9,7 +9,7 @@ namespace NLink.SmokeTests;
 
 [Trait("FileTransferInfraSuite", "BridgeStdinFraming")]
 [Trait("Area", "Core")]
-public sealed class BridgeStdinFramingTests : CoreSmokeTestsBase
+public sealed partial class BridgeStdinFramingTests : CoreSmokeTestsBase
 {
     public static IEnumerable<object[]> TranscriptChildren()
     {
