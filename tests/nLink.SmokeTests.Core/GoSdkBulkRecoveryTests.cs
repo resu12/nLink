@@ -32,7 +32,8 @@ public sealed class GoSdkBulkRecoveryTests : CoreSmokeTestsBase
         try
         {
             Environment.SetEnvironmentVariable(limit, "1");
-            await GoSdkTestRelay.RunAsync("bulk", "TestSDKDotNetBulkRecovery", queue, CheckRecoveryAsync);
+            await GoSdkTestRelay.RunAsync("bulk", "TestSDKDotNetBulkRecovery", queue,
+                (relay, peers, ct) => CheckRecoveryAsync(relay, peers, ct, chunksPerBatch: 1));
         }
         finally
         {
@@ -40,10 +41,21 @@ public sealed class GoSdkBulkRecoveryTests : CoreSmokeTestsBase
         }
     }
 
-    private static async Task CheckRecoveryAsync(GoSdkTestRelay relay, GoSdkTestRelay.Peers peers, CancellationToken ct)
+    [GoSdkBulkTheory]
+    [InlineData("multiclient")]
+    [InlineData("drain")]
+    public Task Bulk_LostDefaultBatch_IsRepairedAndCommittedOnce(string queue) =>
+        GoSdkTestRelay.RunAsync("bulk", "TestSDKDotNetBulkRecovery", queue,
+            (relay, peers, ct) => CheckRecoveryAsync(relay, peers, ct, chunksPerBatch: 3));
+
+    private static async Task CheckRecoveryAsync(GoSdkTestRelay relay, GoSdkTestRelay.Peers peers, CancellationToken ct,
+        int chunksPerBatch)
     {
-        const int chunkSize = 4096;
-        var payload = Enumerable.Range(0, 4 * chunkSize + 137).Select(i => (byte)(i % 251)).ToArray();
+        int? requestedChunkSize = chunksPerBatch == 1 ? 4096 : null;
+        var chunkSize = requestedChunkSize ?? 21 * 1024;
+        var chunkCount = 5 * chunksPerBatch;
+        var batchBytes = chunksPerBatch * chunkSize;
+        var payload = Enumerable.Range(0, (chunkCount - 1) * chunkSize + 137).Select(i => (byte)(i % 251)).ToArray();
         var transfer = Guid.NewGuid().ToString("N");
         using var destination = new RecordingDestination();
         using var tx = new FakeNknClient(peers.Source);
@@ -81,47 +93,56 @@ public sealed class GoSdkBulkRecoveryTests : CoreSmokeTestsBase
         tx.ShouldDeliverSendAsync = (_, bytes, _) =>
             Task.FromResult(!metadata.ContainsKey(Convert.ToHexString(SHA256.HashData(bytes))));
 
-        Assert.NotNull(await sender.TryStartSendAsync(new("bulk.bin", payload.Length, transfer, chunkSize),
+        Assert.NotNull(await sender.TryStartSendAsync(new("bulk.bin", payload.Length, transfer, requestedChunkSize),
             _ => Task.FromResult<Stream>(new MemoryStream(payload, writable: false)), ct));
         await WaitUntilAsync(() => receiver.Snapshot.InboundState == FileTransferTransferState.PendingDecision, TimeSpan.FromSeconds(3));
         Assert.NotNull(await receiver.AcceptIncomingTransferAsync(transfer, (_, _) => Task.FromResult<Stream>(destination), ct));
 
-        async Task DeliverAsync(int index, bool drop = false)
+        async Task<bool> DeliverAsync(int batchIndex, bool drop = false, bool allowControlCopy = false)
         {
             var item = await outbound.Reader.ReadAsync(ct);
-            Assert.Equal((session, transfer, index, 1), (item.Info.SessionId, item.Info.TransferId, item.Info.StartChunkIndex, item.Info.ChunkCount));
-            Assert.Equal((rx.BulkAddress, NknBridgeChannel.Bulk), (item.Destination, item.Lane));
+            var control = allowControlCopy && item.Lane == NknBridgeChannel.Control;
+            Assert.Equal((session, transfer, batchIndex * chunksPerBatch, chunksPerBatch),
+                (item.Info.SessionId, item.Info.TransferId, item.Info.StartChunkIndex, item.Info.ChunkCount));
+            Assert.Equal(control ? (peers.Destination, NknBridgeChannel.Control) : (rx.BulkAddress, NknBridgeChannel.Bulk),
+                (item.Destination, item.Lane));
             Assert.Equal(item.Info.EnvelopeLength, item.Bytes.Length);
-            await relay.SendAsync(tx.BulkAddress, item.Destination, item.Lane, item.Bytes, rxAdapter, drop);
+            await relay.SendAsync(control ? peers.Source : tx.BulkAddress, item.Destination, item.Lane, item.Bytes, rxAdapter, drop);
+            return control;
         }
 
         for (var index = 0; index < 5; index++)
             await DeliverAsync(index, drop: index == 2);
 
         // The tail was written, but only the prefix may be committed until repair.
-        await WaitUntilAsync(() => receiver.Snapshot.Inbound!.ProgressBytes >= payload.Length - chunkSize, TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => receiver.Snapshot.Inbound!.ProgressBytes >= payload.Length - batchBytes, TimeSpan.FromSeconds(3));
         var gap = receiver.Snapshot.Inbound!;
-        Assert.Equal(payload.Length - chunkSize, gap.ProgressBytes);
-        Assert.Equal(2, gap.ChunksTransferred);
-        Assert.Equal(2 * chunkSize, gap.BytesTransferred);
-        Assert.DoesNotContain(2L * chunkSize, destination.Offsets);
-        await DeliverAsync(2);
+        Assert.Equal(payload.Length - batchBytes, gap.ProgressBytes);
+        Assert.Equal(2 * chunksPerBatch, gap.ChunksTransferred);
+        Assert.Equal(2 * batchBytes, gap.BytesTransferred);
+        Assert.DoesNotContain(destination.Offsets, offset => offset >= 2 * batchBytes && offset < 3 * batchBytes);
+        // The sender can escalate a repair to control + bulk. In either
+        // mode require the exact missing range on bulk, with no extra copies.
+        var controlCopy = await DeliverAsync(2, allowControlCopy: true);
+        if (controlCopy)
+            await DeliverAsync(2);
         await WaitUntilAsync(() => sender.Snapshot.Outbound!.IsTerminal && receiver.Snapshot.Inbound!.IsTerminal, TimeSpan.FromSeconds(5));
 
         var hash = SHA256.HashData(payload);
         var received = destination.ToArray();
         Assert.Equal(hash, SHA256.HashData(received));
         Assert.Equal(payload, received);
-        Assert.Equal(Enumerable.Range(0, 5).Select(i => (long)i * chunkSize), destination.Offsets.Order());
+        Assert.Equal(Enumerable.Range(0, chunkCount).Select(i => (long)i * chunkSize), destination.Offsets.Order());
         foreach (var result in new[] { sender.Snapshot.Outbound!, receiver.Snapshot.Inbound! })
         {
             Assert.Equal(FileTransferTransferState.Completed, result.State);
             Assert.Equal((session, transfer, "regular_nkn_v4_fast", 4), (result.SessionId, result.TransferId, result.RouteToken, result.ProtocolVersion));
             Assert.Equal(Convert.ToBase64String(hash), result.Sha256Base64);
-            Assert.Equal(5, result.ChunksTransferred);
+            Assert.Equal(chunkSize, result.ChunkSizeBytes);
+            Assert.Equal(chunkCount, result.ChunksTransferred);
             Assert.Equal(payload.Length, result.BytesTransferred);
         }
-        Assert.Equal(6, relay.SendCount);
+        Assert.Equal(controlCopy ? 7 : 6, relay.SendCount);
         Assert.False(outbound.Reader.TryPeek(out _), "Unexpected extra chunk copy.");
         Assert.Equal(0, Volatile.Read(ref disconnects));
         Assert.Equal(connects, (tx.ConnectCount, rx.ConnectCount));

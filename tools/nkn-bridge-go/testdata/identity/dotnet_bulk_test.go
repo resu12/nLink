@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bufio"
 	"os"
 	"testing"
 	"testing/synctest"
@@ -15,9 +16,20 @@ func TestSDKDotNetBulkRecovery(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		tx, rx := sdkPair(t, 2)
-		relay := newDotNetRelay(t, queue, tx, rx)
+		input := bufio.NewReader(os.Stdin)
+		relay := newDotNetRelay(t, input, queue, tx, rx)
 		for index := range 5 {
 			relay(tx, rx, index == 2)
+		}
+		// A redundant control copy can precede the required bulk repair.
+		// Peek only to select the SDK lane; readSDKSend validates the full frame.
+		header, err := input.Peek(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header[3] == 0 {
+			controlTx, controlRx := sdkPair(t, 0)
+			relay(controlTx, controlRx, false)
 		}
 		relay(tx, rx, false)
 	})

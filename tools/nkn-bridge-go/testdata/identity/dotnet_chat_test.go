@@ -24,7 +24,7 @@ func TestSDKDotNetChatRetry(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		helper, host := sdkPair(t, 0)
-		relay := newDotNetRelay(t, queue, helper, host)
+		relay := newDotNetRelay(t, os.Stdin, queue, helper, host)
 
 		first := relay(helper, host, !loseACK)
 		if loseACK {
@@ -56,7 +56,7 @@ func TestSDKDotNetMediaRecovery(t *testing.T) {
 	queue, partial := strings.CutPrefix(boundary, "partial-")
 	synctest.Test(t, func(t *testing.T) {
 		tx, rx := sdkPair(t, 1)
-		relay := newDotNetRelay(t, queue, tx, rx)
+		relay := newDotNetRelay(t, os.Stdin, queue, tx, rx)
 		relay(tx, rx, false) // Initial keyframe.
 		if partial {
 			relay(tx, rx, false) // First fragment of frame 1.
@@ -68,7 +68,7 @@ func TestSDKDotNetMediaRecovery(t *testing.T) {
 	})
 }
 
-func newDotNetRelay(t *testing.T, queue string, sender, receiver *sdkPeer) func(*sdkPeer, *sdkPeer, bool) []byte {
+func newDotNetRelay(t *testing.T, input io.Reader, queue string, sender, receiver *sdkPeer) func(*sdkPeer, *sdkPeer, bool) []byte {
 	t.Helper()
 	var loss drainPattern
 	switch queue {
@@ -85,7 +85,7 @@ func newDotNetRelay(t *testing.T, queue string, sender, receiver *sdkPeer) func(
 	ids := make(map[string]bool)
 	return func(from, to *sdkPeer, drop bool) []byte {
 		t.Helper()
-		frame, sent := from.sendTo(t, to, readSDKSend(t, to))
+		frame, sent := from.sendTo(t, to, readSDKSend(t, input, to))
 		if ids[string(sent.MessageId)] {
 			t.Fatal("SDK reused a message ID")
 		}
@@ -110,11 +110,11 @@ func newDotNetRelay(t *testing.T, queue string, sender, receiver *sdkPeer) func(
 
 // The parent supplies protocol-v2 binary send frames, not a script of
 // expected envelopes. Only the fixed synthetic receiver is valid here.
-func readSDKSend(t *testing.T, to *sdkPeer) []byte {
+func readSDKSend(t *testing.T, input io.Reader, to *sdkPeer) []byte {
 	t.Helper()
 	dst := to.addr
 	var header [16]byte
-	if _, err := io.ReadFull(os.Stdin, header[:]); err != nil {
+	if _, err := io.ReadFull(input, header[:]); err != nil {
 		t.Fatal(err)
 	}
 	size := binary.LittleEndian.Uint32(header[10:])
@@ -123,7 +123,7 @@ func readSDKSend(t *testing.T, to *sdkPeer) []byte {
 	}
 	frame := make([]byte, len(header)+len(dst)+int(size))
 	copy(frame, header[:])
-	if _, err := io.ReadFull(os.Stdin, frame[len(header):]); err != nil {
+	if _, err := io.ReadFull(input, frame[len(header):]); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(frame, sdkSendFrame(to.channel, dst, frame[len(header)+len(dst):])) {
