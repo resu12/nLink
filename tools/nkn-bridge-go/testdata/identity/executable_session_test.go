@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,8 +19,9 @@ import (
 )
 
 type localNode struct {
-	rpc         string
-	connections chan *websocket.Conn
+	rpc          string
+	connections  chan *websocket.Conn
+	discoveryOff atomic.Bool
 }
 
 // Both discovery and the returned WebSocket are on this private loopback
@@ -56,6 +58,10 @@ func newLocalNode(t *testing.T, key string) *localNode {
 		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Method != "getwsaddr" {
 			t.Error("unexpected request to local discovery service")
 			w.WriteHeader(400)
+			return
+		}
+		if node.discoveryOff.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"result": map[string]string{"addr": listener.String(), "pubkey": key}})

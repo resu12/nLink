@@ -28,6 +28,11 @@ type bridgeChild struct {
 
 func startBridge(t *testing.T) *bridgeChild {
 	t.Helper()
+	return startBridgeWithStderr(t, nil)
+}
+
+func startBridgeWithStderr(t *testing.T, stderr io.Writer) *bridgeChild {
+	t.Helper()
 	pin := os.Getenv("NLINK_TEST_GO_BRIDGE_SHA256")
 	if pin == "" {
 		t.Skip("requires the local Go bridge build and its SHA-256")
@@ -44,7 +49,10 @@ func startBridge(t *testing.T) *bridgeChild {
 	t.Cleanup(cancel)
 	p := &bridgeChild{cmd: exec.CommandContext(ctx, path)}
 	p.cmd.Env = append(os.Environ(), "NLINK_NKN_BULK_SEND_MODE=fanout", "NLINK_FIXTURE_TRANSPORT_HEALTH=1", "NLINK_FIXTURE_UNREADY_RPC=ignored")
-	p.cmd.Stderr = &p.stderr
+	if stderr == nil {
+		stderr = &p.stderr
+	}
+	p.cmd.Stderr = stderr
 	p.in, err = p.cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
