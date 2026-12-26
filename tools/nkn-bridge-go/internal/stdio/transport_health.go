@@ -13,7 +13,7 @@ import (
 
 const transportHealthInterval = 2 * time.Second
 
-// Mirror Node's parseRpcCandidates for diagnostics only. No endpoint is contacted.
+// Mirror Node's parseRpcCandidates for both lane setup and diagnostics.
 func configuredRPCs(raw json.RawMessage) []string {
 	var seed string
 	if json.Unmarshal(raw, &seed) != nil || trimJSWhitespace(seed) == "" {

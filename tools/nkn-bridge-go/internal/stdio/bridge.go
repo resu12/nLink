@@ -1,4 +1,4 @@
-// Package stdio implements the first, offline slice of the regular bridge protocol.
+// Package stdio implements the regular bridge protocol.
 package stdio
 
 import (
@@ -20,6 +20,19 @@ import (
 // MessageCallback reports whether an incoming message was written to stdout.
 // A retired session's callback returns (false, nil); this is not a send receipt.
 type MessageCallback func(source, topic string, data []byte) (published bool, err error)
+
+// LaneConfig belongs to one RPC attempt, not the lifetime of the process.
+type LaneConfig struct {
+	Channel, Identifier string
+	Subclients          int
+	RPC                 string
+	TLS                 bool
+}
+
+// An identity is bound once per connect. The factory must consume the seed
+// synchronously; fallback attempts keep the factory, never the seed input.
+type LaneFactory func(LaneConfig) Lane
+type BindIdentity func(seed []byte) (LaneFactory, error)
 
 // Observe ignores retired messages but preserves publication errors.
 func (m MessageCallback) Observe(source, topic string, data []byte) error {
@@ -58,6 +71,7 @@ type session struct {
 	controlIdentifier    string
 	addresses            [3]string
 	readyEmitted         bool
+	superseded           bool // Under publication, before the next RPC attempt is announced.
 	control              controlQueue
 	media                mediaQueue
 	connectBulkSlots     int // Initial limit for this connection, not a request to start the queue.
@@ -75,7 +89,8 @@ type bridge struct {
 	losses               chan string // Only current callbacks enqueue, under publication.
 	lossesDone           chan struct{}
 	newLane              func(identifier string) Lane
-	identityLanes        func([]byte) (func(string) Lane, error)
+	identityLanes        BindIdentity
+	sdkName              string // Empty only for the offline fixtures.
 	input                *sendInput
 	current              *session // Only the command loop replaces it; callbacks check it under publication.
 	rpcCursor            int      // Rotate at RPC selection, before SDK identity validation.
@@ -138,13 +153,14 @@ type command struct {
 	ID                           json.RawMessage `json:"-"`
 	Identifier, ConnectID, Topic string
 	Protocol                     json.RawMessage
+	lanes                        LaneFactory
 	bulkSendConcurrency          json.RawMessage // connect only; read by exact JSON key.
 	healthConnectID              string          // Exact connectId for diagnostics; ConnectID retains legacy ready-event semantics.
-	healthSubclients             [3]int          // Diagnostics only; never used to construct lanes or size queues.
-	healthRPCs                   []string        // Only the opt-in RPC fixtures pass these labels to fake lanes.
-	rpcPreflight                 record          // Opt-in connect progress, independent of health summaries.
-	fixtureFallbackDelay         time.Duration   // Only the explicit offline fallback scenarios.
-	seedHex, seedBase64          json.RawMessage // Only the opt-in SDK identity fixture.
+	subclients                   [3]int
+	rpcs                         []string
+	rpcPreflight                 record // Opt-in connect progress, independent of health summaries.
+	fallbackDelay                time.Duration
+	seedHex, seedBase64          json.RawMessage
 }
 
 type record = map[string]any
@@ -376,7 +392,7 @@ func (b *bridge) lockSessionPublication(s *session) bool {
 		return false
 	}
 	b.lockPublication()
-	if b.current != s || s.control.interrupting.Load() {
+	if b.current != s || s.superseded || s.control.interrupting.Load() {
 		b.unlockPublication()
 		return false
 	}
@@ -397,7 +413,7 @@ func (b *bridge) emitRPCProgressLocked(c command, attempt int) error {
 			return err
 		}
 	}
-	if len(c.healthRPCs) != 0 {
+	if len(c.rpcs) != 0 {
 		return b.emitLocked(c.rpcProgress("rpc_selected", attempt))
 	}
 	return nil
@@ -435,7 +451,7 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 	var seed []byte
 	var seedReason string
 	if bindIdentity {
-		seed, seedReason = decodeFixtureSeed(c.seedHex, c.seedBase64)
+		seed, seedReason = decodeSeed(c.seedHex, c.seedBase64)
 		c.seedHex, c.seedBase64 = nil, nil // A retry only needs the bound lane factory.
 		if seedReason != "" && seedReason != badSeedSize {
 			return rejectBeforeRPC(seedReason)
@@ -448,11 +464,11 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 	}
 	// Match Node's rotated list: try plain then TLS on each RPC. Replacements
 	// keep this connect's order and do not consume the next connect's turn.
-	if n := len(c.healthRPCs); attempt == 0 && n > 1 {
+	if n := len(c.rpcs); attempt == 0 && n > 1 {
 		first := b.rpcCursor % n
 		b.rpcCursor = (first + 1) % n
 		if first != 0 {
-			c.healthRPCs = slices.Concat(c.healthRPCs[first:], c.healthRPCs[:first])
+			c.rpcs = slices.Concat(c.rpcs[first:], c.rpcs[:first])
 		}
 	}
 	rpc, stage, tls := c.rpcCandidate(attempt)
@@ -472,8 +488,8 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 		if seedReason == "" {
 			lanes, bindErr := b.identityLanes(seed)
 			clear(seed)
-			if bindErr == nil {
-				b.newLane = lanes
+			if bindErr == nil && lanes != nil {
+				c.lanes = lanes
 			} else if len(seed) != 0 && len(seed) != 32 {
 				seedReason = badSeedSize
 			} else {
@@ -498,7 +514,11 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 				id += "-" + name
 			}
 		}
-		s.lanes[i] = b.newLane(id)
+		if c.lanes != nil {
+			s.lanes[i] = c.lanes(LaneConfig{Channel: name, Identifier: id, Subclients: c.subclients[i], RPC: rpc, TLS: tls})
+		} else {
+			s.lanes[i] = b.newLane(id)
+		}
 	}
 	sender, _ := s.lanes[2].(bulkSubclientSender)
 	mode := jsLowerForASCIIKeywords(trimJSWhitespace(os.Getenv("NLINK_NKN_BULK_SEND_MODE")))
@@ -520,8 +540,8 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 		if attempt > 0 {
 			w.rpcFallbackAttempts++
 		}
-		if c.healthSubclients != [3]int{} {
-			w.subclients = c.healthSubclients
+		if c.subclients != [3]int{} {
+			w.subclients = c.subclients
 		}
 		w.setBulkPolicyLocked(s.connectBulkSelection, s.connectBulkSlots)
 		w.mu.Unlock()
@@ -538,7 +558,7 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 		return err
 	}
 	for i, lane := range s.lanes {
-		if c.fixtureFallbackDelay > 0 {
+		if b.sdkName == "" && c.fallbackDelay > 0 {
 			client, ok := lane.(interface{ SetFixtureRPC(string, bool) })
 			if !ok {
 				return errors.New("fallback fixture requires RPC-aware lanes")
@@ -618,15 +638,16 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 			return err
 		}
 	}
-	if c.fixtureFallbackDelay > 0 && attempt+1 < 2*len(c.healthRPCs) && b.input != nil {
+	if c.fallbackDelay > 0 && attempt+1 < 2*len(c.rpcs) && b.input != nil {
 		// Only the command loop may replace the session, never a timer goroutine.
-		b.input.rpcFallback = &fixtureRPCFallback{time.NewTimer(c.fixtureFallbackDelay), func() error {
+		b.input.rpcFallback = &rpcFallback{time.NewTimer(c.fallbackDelay), func() error {
 			b.lockPublication()
-			ready := s.readyEmitted
-			b.unlockPublication()
-			if ready {
+			if b.current != s || s.readyEmitted {
+				b.unlockPublication()
 				return nil
 			}
+			s.superseded = true
+			b.unlockPublication()
 			return b.startAttempt(c, attempt+1)
 		}}
 	}
@@ -676,9 +697,17 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 	if operation == "" {
 		return false, reject("Missing cmd.")
 	}
-	// Keep legacy typed validation for commands not parsed by exact key. It cannot
-	// overwrite the exact selector or correlation ID.
-	if operation != "publish" && operation != "send" && json.Unmarshal(line, &c) != nil {
+	// The SDK must not bind an identity or sign a subscription selected by
+	// Go's case-insensitive field matching. Keep legacy fixture transcripts.
+	if b.sdkName != "" {
+		c.Protocol = fields["protocol"]
+		if operation == "connect" {
+			_ = json.Unmarshal(fields["identifier"], &c.Identifier)
+			_ = json.Unmarshal(fields["connectId"], &c.ConnectID)
+		} else if operation == "subscribe" || operation == "unsubscribe" {
+			_ = json.Unmarshal(fields["topic"], &c.Topic)
+		}
+	} else if operation != "publish" && operation != "send" && json.Unmarshal(line, &c) != nil {
 		return false, invalidJSON()
 	}
 	switch operation {
@@ -686,7 +715,11 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 		if string(c.Protocol) != "2" {
 			return false, reject("Unsupported protocol: " + string(c.Protocol))
 		}
-		return false, b.emit(record{"event": "hello_ok", "id": c.ID, "protocol": 2, "channels": channels, "sdk": "go-stdio-fixture"})
+		name := b.sdkName
+		if name == "" {
+			name = "go-stdio-fixture"
+		}
+		return false, b.emit(record{"event": "hello_ok", "id": c.ID, "protocol": 2, "channels": channels, "sdk": name})
 	case "ping":
 		return false, b.emit(record{"type": "pong", "id": c.ID, "ts": time.Now().UnixMilli()})
 	case "connect":
@@ -694,12 +727,15 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 			c.seedHex, c.seedBase64 = fields["seedHex"], fields["seedBase64"]
 		}
 		c.bulkSendConcurrency = fields["bulkSendConcurrency"]
-		tlsOnly := os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC")
-		unready := os.Getenv("NLINK_FIXTURE_UNREADY_RPC")
+		var tlsOnly, unready string
+		if b.sdkName == "" {
+			tlsOnly = os.Getenv("NLINK_FIXTURE_TLS_ONLY_RPC")
+			unready = os.Getenv("NLINK_FIXTURE_UNREADY_RPC")
+		}
 		preflight, _ := truthyJSONValue(fields["preflightRpcEnabled"])
 		if b.transportHealth != nil || preflight != nil {
 			if raw := fields["connectId"]; raw != nil {
-				_ = json.Unmarshal(raw, &c.healthConnectID) // The typed command was already validated above.
+				_ = json.Unmarshal(raw, &c.healthConnectID)
 			}
 		}
 		if preflight != nil {
@@ -712,33 +748,33 @@ func (b *bridge) dispatch(line []byte) (stop bool, err error) {
 				"concurrency": preflightNumber(fields["preflightConcurrency"]),
 				"cacheTtlMs":  preflightNumber(fields["preflightCacheTtlMs"])}
 		}
-		if b.transportHealth != nil {
-			c.healthSubclients = configuredSubclients(fields)
+		if b.sdkName != "" || b.transportHealth != nil {
+			c.subclients = configuredSubclients(fields)
 		}
 		if b.identityLanes != nil || b.transportHealth != nil || preflight != nil || tlsOnly != "" || unready != "" {
-			c.healthRPCs = configuredRPCs(fields["seedRpc"])
+			c.rpcs = configuredRPCs(fields["seedRpc"])
 		}
-		if (tlsOnly != "" && len(c.healthRPCs) == 1 && c.healthRPCs[0] == tlsOnly) ||
-			(unready != "" && len(c.healthRPCs) == 2 && c.healthRPCs[0] == unready) {
+		if b.sdkName != "" || (tlsOnly != "" && len(c.rpcs) == 1 && c.rpcs[0] == tlsOnly) ||
+			(unready != "" && len(c.rpcs) == 2 && c.rpcs[0] == unready) {
 			delay := 12000.0
 			if preflight != nil {
 				delay = rpcNumber(fields["preflightTimeoutMs"], delay)
 			}
 			delay = rpcNumber(fields["fallbackDelayMs"], delay)
-			c.fixtureFallbackDelay = time.Duration(max(1000, min(delay, 12000))) * time.Millisecond
+			c.fallbackDelay = time.Duration(max(1000, min(delay, 12000))) * time.Millisecond
 		}
 		return false, b.connect(c)
 	case "setBulkSendPolicy":
 		var mode string
 		var concurrency int
 		if json.Unmarshal(fields["mode"], &mode) != nil || json.Unmarshal(fields["concurrency"], &concurrency) != nil {
-			return false, reject("Unsupported Go fixture bulk send policy.")
+			return false, reject("Unsupported bulk send policy.")
 		}
-		fanout := mode == "fanout" && (concurrency == 1 || concurrency == 2)
-		roundRobin := mode == "round_robin" && concurrency >= 4 && concurrency <= maxBulkSlots
-		selected := (mode == "single" || mode == "redundant2") && concurrency >= 1 && concurrency <= maxBulkSlots
-		if !fanout && !roundRobin && !selected {
-			return false, reject("Unsupported Go fixture bulk send policy.")
+		fanout := mode == "fanout" && (b.sdkName != "" || concurrency <= 2)
+		roundRobin := mode == "round_robin" && (b.sdkName != "" || concurrency >= 4)
+		selected := mode == "single" || mode == "redundant2"
+		if concurrency < 1 || concurrency > maxBulkSlots || (!fanout && !roundRobin && !selected) {
+			return false, reject("Unsupported bulk send policy.")
 		}
 		if b.current == nil {
 			return false, reject("Not connected.")
@@ -833,7 +869,23 @@ func Run(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, newLane fu
 // The factory must consume the seed synchronously and retain only public identity.
 func RunIdentityFixture(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, lanes func([]byte) (func(string) Lane, error)) error {
 	b := newBridge(out, diagnostics, nil)
-	b.identityLanes = lanes
+	b.identityLanes = func(seed []byte) (LaneFactory, error) {
+		makeLane, err := lanes(seed)
+		if err != nil {
+			return nil, err
+		}
+		return func(c LaneConfig) Lane { return makeLane(c.Identifier) }, nil
+	}
+	return b.run(in)
+}
+
+// RunSDK uses only the supplied SDK, never the offline fixture controls.
+func RunSDK(in io.ReadCloser, out io.Writer, diagnostics io.WriteCloser, name string, bind BindIdentity) error {
+	if name == "" || bind == nil {
+		return errors.New("missing SDK")
+	}
+	b := newBridge(out, diagnostics, nil)
+	b.sdkName, b.identityLanes = name, bind
 	return b.run(in)
 }
 
@@ -843,7 +895,7 @@ func (b *bridge) run(in io.ReadCloser) (runErr error) {
 	stopControlSummaries := b.startControlSummaryMonitor()
 	stopMediaSummaries := b.startSummaryMonitor(mediaSampleWindow, b.mediaWindow.take)
 	var stopTransportHealth func()
-	if os.Getenv("NLINK_FIXTURE_TRANSPORT_HEALTH") == "1" {
+	if b.sdkName == "" && os.Getenv("NLINK_FIXTURE_TRANSPORT_HEALTH") == "1" {
 		b.transportHealth = newTransportHealthWindow()
 		stopTransportHealth = b.startSummaryMonitor(transportHealthInterval, b.transportHealth.take)
 	}

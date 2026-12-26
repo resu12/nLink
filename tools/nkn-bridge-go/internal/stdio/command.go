@@ -22,7 +22,7 @@ const badSeedSize = "bad seed size"
 
 // Match decodeSeed on already-validated JSON tokens. Conflict takes precedence
 // over either decoder, and decoder errors must not include input material.
-func decodeFixtureSeed(rawHex, rawBase64 json.RawMessage) ([]byte, string) {
+func decodeSeed(rawHex, rawBase64 json.RawMessage) ([]byte, string) {
 	h, _ := truthyJSONValue(rawHex)
 	b, _ := truthyJSONValue(rawBase64)
 	if h != nil && b != nil {
@@ -50,7 +50,7 @@ func decodeFixtureSeed(rawHex, rawBase64 json.RawMessage) ([]byte, string) {
 		}
 		rawBase64, _ = json.Marshal(text)
 	}
-	// Reuse the fixture's Buffer.from(..., "base64") semantics.
+	// Reuse the bridge's Buffer.from(..., "base64") semantics.
 	seed, reason := decodeBase64Payload(rawBase64)
 	if reason == "payload too large" {
 		return nil, badSeedSize
@@ -83,10 +83,10 @@ func preflightNumber(raw json.RawMessage) any {
 }
 
 func (c command) rpcCandidate(attempt int) (rpc, stage string, tls bool) {
-	if len(c.healthRPCs) == 0 {
+	if len(c.rpcs) == 0 {
 		return "", "none", false
 	}
-	rpc = c.healthRPCs[attempt/2]
+	rpc = c.rpcs[attempt/2]
 	if attempt == 0 {
 		return rpc, "initial", false
 	}
@@ -104,7 +104,7 @@ func (c command) rpcProgress(event string, attempt int) record {
 		r["tls"] = 1
 	}
 	if event == "rpc_fallback_attempt" {
-		r["fallbackDelayMs"] = c.fixtureFallbackDelay.Milliseconds()
+		r["fallbackDelayMs"] = c.fallbackDelay.Milliseconds()
 	}
 	return r
 }

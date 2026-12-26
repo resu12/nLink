@@ -18,7 +18,7 @@ type inputChunk struct {
 	err  error
 }
 
-type fixtureRPCFallback struct {
+type rpcFallback struct {
 	timer *time.Timer
 	start func() error
 }
@@ -32,7 +32,7 @@ type sendInput struct {
 	queued  []inputChunk
 	size    int
 
-	rpcFallback *fixtureRPCFallback
+	rpcFallback *rpcFallback
 }
 
 func (s *sendInput) fallbackDeadline() <-chan time.Time {
