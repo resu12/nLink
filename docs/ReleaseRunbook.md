@@ -4,6 +4,10 @@ This runbook describes the version-neutral steps to ship `v<version>` from a cle
 
 It is the canonical release process; use [rc-validation-checklist.md](release/rc-validation-checklist.md) for sign-off. A successful build, source checkpoint, or operator-analyzer PASS does not by itself qualify a release. Do not tag or publish before mandatory security/route proofs, payload provenance, packaging checks, and CI sign-off are established.
 
+## 0.8.0 Go bridge candidate
+
+Node remains the release default. The [opt-in Windows Go package and qualification steps](bridge-go-migration-0.8.0.md#verified-windows-candidate) are separate from release assets. Require the exact CI upgrade/uninstall and mixed-peer checks before cutover. A local package or an offline handshake is not release approval.
+
 ## Published 0.7.1 (2026-11-22)
 
 [`v0.7.1`](https://github.com/resu12/nLink/releases/tag/v0.7.1) points to `aab123d0157ce93da6b564c8044c57180f810bdc`. Publication used the exact [CI #124](https://github.com/resu12/nLink/actions/runs/44951180233) portable, installer, and checksum file without a rebuild. All ten CI jobs passed, including installer smoke. The portable and installer matched the published checksum file. The unsigned exception covers these 0.7.1 artifacts only and is not an Authenticode pass.

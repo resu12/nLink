@@ -2,7 +2,7 @@
 
 **Decision:** replace the Node child process with a standalone Go executable behind the existing .NET stdio protocol. Keep the Node bridge as the reference and shipping default until the Go bridge passes interoperability and packaging gates. Do not embed Go in .NET or merge the regular bridge with the paid Tuna sidecar: neither is necessary for this migration.
 
-The original 0.7.1 comparison used `93a69486` (PR #9). The 0.8.0 branch integrated main at `7c1490fa`. A standalone Go child now works offline; the application still ships Node.
+The original 0.7.1 comparison used `93a69486` (PR #9). The 0.8.0 branch integrated main at `7c1490fa`. Windows x64 can now build a separately verified Go candidate. Ordinary builds and release assets still use Node.
 
 ## What needs porting
 
@@ -24,9 +24,27 @@ Two SDK differences deserve an early decision. Go's `MultiClient.OnConnect` sign
 | 3. Integrate a verified Windows child | Adapt the [supervisor](../src/nLink.Infra.Nkn/BridgeSupervisor.cs) and [adapter](../src/nLink.Infra.Nkn/RealNknClientAdapter.cs) to launch exactly one packaged executable. Preserve restricted overrides, parent-exit cleanup and bounded stop; never look up the child on `PATH` or expose seeds on argv or in logs. Separate required evidence from Node/V8-specific diagnostics and document any unavailable counters. | [Windows lifetime tests](../tests/nLink.SmokeTests.Core/WindowsBridgeLifetimeTests.cs) cover normal and hung exit. A wrong or tampered binary fails before launch. No security, route or acceptance check depends on fabricated Go telemetry. |
 | 4. Qualify exact packages and peers before cutover | Replace the Node-specific bundle manifest and validators together: [bundle build](../installer/Build-BridgeBundle.ps1), [package allowlist](../installer/package-manifest.win-x64.txt), [installed-package checks](../build/verify-package-manifest.ps1), CI, upgrade checks and acceptance evidence consumers. An existing `nkn-bridge.exe` existence check in packaging is **not** runtime support. Pin Go, module checksums and licenses; record source, SDK, toolchain and binary SHA-256. | A release-candidate portable and installer contain the intended bridge only; missing, mixed and mismatched payloads fail. Installing over the released 0.7.1 removes obsolete Node bridge files, preserves the Tuna sidecar and user data, and passes installed/uninstall checks. Use the exact CI artifacts for the peer gate below. |
 
-### Standalone Go executable (offline integration, not packaged)
+### Verified Windows candidate
 
-[cmd/nkn-bridge](../tools/nkn-bridge-go/cmd/nkn-bridge/main.go) now runs the protocol-v2 reader and queues with the [regular SDK adapter](../tools/nkn-bridge-go/internal/sdk/lane.go). It does not use the synthetic lane factory or enable fixture health counters. The [bridge module](../tools/nkn-bridge-go/go.mod) pins v1.4.8 with a **bridge-only source replacement**. Review the [changes and Apache-2.0 provenance](../tools/nkn-bridge-go/third_party/nkn-sdk-go/NLINK.md) relative to `afc00e99`. The SDK Git tree for the tested build is `db7bde17fffedcc2d21d53ebd82a921c7fd48f3a`; `go mod verify` checks downloaded dependencies, not that replacement. The Tuna module, .NET launcher and installer are unchanged.
+From a clean checkout with the Go 1.25.14 toolchain, locked module cache, .NET SDK, Windows packaging dependencies and Inno Setup available, run the following in PowerShell 7 **for an isolated local build only**:
+
+```powershell
+./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly
+```
+
+The [builder](../installer/Build-GoBridgeBundle.ps1) checks the committed SDK tree, Go modules and licenses. The win-x64 bridge directory contains the Go executable, a v2 manifest, dependency evidence and notices, with no Node runtime or script. The application embeds the expected SHA-256 at publish time, separately from the manifest. The [supervisor](../src/nLink.Infra.Nkn/BridgeSupervisor.cs) verifies the package and holds the verified file through launch. No runtime switch, Node override or PATH lookup selects Go. Normal .NET outputs are separate from `artifacts/go-candidate/dotnet`.
+
+The [portable check](../build/test-go-bridge-portable.ps1) compares the extracted ZIP with staging, requires automatic NKN selection with no transport override, runs hello/ping/shutdown without connecting and rejects a substituted image even with a rewritten manifest. Outputs under `artifacts/go-candidate/portable` and `artifacts/go-candidate/installer` are **not release assets**. Do not install on the development host to test an upgrade.
+
+The [manual CI option](../.github/workflows/ci.yml) `run_go_bridge_candidate` defaults to false. It requires the Node gates, then checks the exact packaged Go child with a pinned loopback relay. The [offline gate](../build/test-go-bridge-executable.ps1) requires nine top-level Go tests and 22 .NET checks with no skips. The relay waits for the framing children to finish hello/ping before starting the five-second SDK registration wait. The supervised test also verifies control loss, reconnect and encrypted traffic on all three lanes. This is not a public NKN or mixed-peer test.
+
+Before retaining `go-bridge-candidate`, the job must [upgrade and uninstall](../build/validate-upgrade-uninstall.ps1) on an isolated Windows runner using the [published 0.7.1 installer](ReleaseRunbook.md#published-071-2026-11-22). Check removal of Node, the installed Go bridge and Tuna sidecar against staging, and preservation of user state. An offline layout check is not an installation result.
+
+For an approved peer check use that same CI ZIP, not a local rebuild. Verify the ZIP and installer against `SHA256SUMS.txt`. Verify the extracted bridge against the separate `BRIDGE-SHA256.txt` from that artifact. In the **Go acceptance shell only**, set `NLINK_ACCEPTANCE_GO_BRIDGE_SHA256` to that expected digest for package preparation and evidence verification. Never derive the expected value from the installation being checked. That variable authorizes no runtime choice or route. Evidence binds the executable and manifest, not a Node script; Node/V8-only measurements are unavailable on Go, not zero. Neither SDK acceptance nor a package hash proves delivery. The peer gate below remains mandatory before switching the default.
+
+### Standalone Go executable (earlier offline integration)
+
+[cmd/nkn-bridge](../tools/nkn-bridge-go/cmd/nkn-bridge/main.go) now runs the protocol-v2 reader and queues with the [regular SDK adapter](../tools/nkn-bridge-go/internal/sdk/lane.go). It does not use the synthetic lane factory or enable fixture health counters. The [bridge module](../tools/nkn-bridge-go/go.mod) pins v1.4.8 with a **bridge-only source replacement**. Review the [changes and Apache-2.0 provenance](../tools/nkn-bridge-go/third_party/nkn-sdk-go/NLINK.md) relative to `afc00e99`. The SDK Git tree for the tested build is `db7bde17fffedcc2d21d53ebd82a921c7fd48f3a`; `go mod verify` checks downloaded dependencies, not that replacement. At this earlier checkpoint the Tuna module, .NET launcher and installer were unchanged.
 
 - Each connect binds one SDK identity across the three lanes and its RPC retries. The connect ACK precedes registration; readiness requires a registered socket on **each** lane. The [local node](../tools/nkn-bridge-go/testdata/identity/executable_session_test.go) checks the addresses and verifies a fresh signed challenge per socket. Replacement retires the old sockets. [Losing media or bulk](../tools/nkn-bridge-go/testdata/identity/executable_loss_test.go) left control usable; losing control produced a disconnect.
 - [Blocked discovery](../tools/nkn-bridge-go/testdata/identity/executable_rpc_test.go) exercised A plain → A TLS → B plain with partial stdin, cancellation and one ready event. A separate [transport test](../tools/nkn-bridge-go/testdata/identity/transport_test.go) reached a TLS ClientHello, not a certificate-validated public connection.
@@ -59,7 +77,7 @@ To repeat with the pins above, set `NLINK_BRIDGE_RUNTIME_DIR` to the directory c
 
 ### Windows race validation (offline)
 
-Windows/amd64, Go 1.25.14, cgo on. The full offline bridge run passed **154 top-level Go tests** under `-race`: 14 command fixtures, 100 stdio tests and 40 in `testdata/identity` (including seven executable tests). Name that package explicitly because `./...` excludes `testdata`. All 16 .NET cases passed using the pinned Go race builds: six chat, four media, four bulk and two executable exchanges. Node and .NET themselves are not race-instrumented.
+Windows/amd64, Go 1.25.14, cgo on. Before supervisor integration, the full offline bridge run passed **154 top-level Go tests** under `-race`: 14 command fixtures, 100 stdio tests and 40 in `testdata/identity` (including seven executable tests). Name that package explicitly because `./...` excludes `testdata`. All 16 .NET cases then present passed using the pinned Go race builds: six chat, four media, four bulk and two executable exchanges. Node and .NET themselves are not race-instrumented.
 
 The earlier focused run covered 52 stdio, 29 adapter/SDK and seven executable tests plus the two exchanges. Those results are not added to the full run.
 
@@ -104,7 +122,7 @@ dotnet test tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release 
 if ($LASTEXITCODE) { throw 'Offline SDK and executable tests failed' }
 ```
 
-Expect exactly four standalone skips: `TestSDKDotNetChatRetry`, `TestSDKDotNetMediaRecovery`, `TestSDKDotNetBulkRecovery` and `TestDotNetLocalNode`. They require a .NET caller. Require all 16 .NET cases with **no skips**; in race mode their Go helpers use the same SHA-256-checked `race/sdk-node.test.exe`. The bridge child has a separate pin. This validates the offline test images only, not production supervisor selection, packaging or live peers.
+Expect exactly four standalone skips: `TestSDKDotNetChatRetry`, `TestSDKDotNetMediaRecovery`, `TestSDKDotNetBulkRecovery` and `TestDotNetLocalNode`. They require a .NET caller. The current filter includes three additional supervisor cases (19 .NET cases total). Require **no skips**; in race mode their Go helpers use the same SHA-256-checked `race/sdk-node.test.exe`. The bridge child has a separate pin. This validates the offline test images only, not packaging or live peers.
 
 ### Offline reference established on the candidate
 
