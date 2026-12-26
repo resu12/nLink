@@ -57,7 +57,47 @@ if ($LASTEXITCODE) { throw 'Mixed stream test failed' }
 
 To repeat with the pins above, set `NLINK_BRIDGE_RUNTIME_DIR` to the directory containing the reference `node.exe` and `NLINK_TEST_NODE_SHA256` to its expected SHA-256. Use the locked dependencies under `tools/nkn-bridge`, or set `NLINK_TEST_NODE_MODULES` to an existing matching `node_modules` directory. Run the same .NET command with the filter `FullyQualifiedName=NLink.SmokeTests.BridgeStdinFramingTests.GoExecutable_ExchangesEncryptedFramesWithNodeOnAllLanes`. Missing opt-in variables skip tests; a skip is not a pass.
 
-**Still open:** the Windows race-detector gate requires a compatible C toolchain, unavailable here. On a suitable builder enable cgo and run `go test -race ./... ./testdata/identity` from the bridge module; `./...` alone omits `testdata`. Build the child with `-race` and update its test pin to instrument the process as well. Production supervisor selection, package verification and live peer workflows remain separate gates.
+### Focused Windows race validation (offline)
+
+Windows/amd64, Go 1.25.14, cgo on. The 52 stdio tests, 29 adapter/SDK tests and seven executable tests below passed under `-race`. The two .NET exchanges also passed with an instrumented Go child and relay. These are **distinct top-level tests**, not the full module gate. The Node and .NET processes are not Go race builds.
+
+- The original Windows sanitizer stopped with `failed to restore address` instead of access stacks in several virtual-clock tests. The tests now order their observations before future timer writes and observe lane closure before reading counters. The 25 affected tests also passed on Go 1.25.5.
+- The broken-stdout callback test initially saw a TCP reset on a retiring socket. It now confirms encrypted delivery through both siblings per lane before breaking stdout; the required exit, diagnostic and WebSocket close checks are unchanged. The mixed test initially timed out before Node's hello; it passed separately with the same images and deadline. That initial startup delay is unexplained.
+
+Use the same offline module settings and .NET prerequisites as above, including the reference Node pin and locked dependencies for the mixed exchange. In a fresh PowerShell, put the verified [Go 1.25.14 Windows x64](https://go.dev/dl/) installation on the session PATH and a [compatible Windows C compiler](https://go.dev/doc/articles/race_detector#Requirements). This checkout used portable [WinLibs GCC 16.2.0, MinGW-w64 14.0.0 UCRT x64 r3](https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip) (ZIP SHA-256 `3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1`) unpacked under ignored `artifacts/bridge-go/race`. No machine-wide PATH change is needed.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:GOWORK = 'off'
+$env:GOPROXY = 'off'
+$env:GOSUMDB = 'off'
+$env:GOTOOLCHAIN = 'local'
+$dir = (Resolve-Path 'artifacts/bridge-go/race').Path
+$env:PATH = "$dir\mingw64\bin;$env:PATH"
+$env:CC = 'gcc'
+$env:CGO_ENABLED = '1'
+$env:GORACE = 'atexit_sleep_ms=0 halt_on_error=1'
+if (!(Test-Path -LiteralPath (gcc --print-file-name libsynchronization.a))) { throw 'Missing MinGW synchronization library' }
+go -C tools/nkn-bridge-go build -race -mod=readonly -buildvcs=false -trimpath -o ../../artifacts/bridge-go/race/nkn-bridge.exe ./cmd/nkn-bridge
+if ($LASTEXITCODE) { throw 'Race child build failed' }
+go -C tools/nkn-bridge-go test -race -mod=readonly -buildvcs=false -trimpath -c -o ../../artifacts/bridge-go/race/sdk-node.test.exe ./testdata/identity
+if ($LASTEXITCODE) { throw 'Race relay build failed' }
+foreach ($name in 'nkn-bridge.exe','sdk-node.test.exe') {
+    $metadata = go version -m "$dir\$name"
+    if ($LASTEXITCODE -or !($metadata -match '-race=true') -or !($metadata -match 'CGO_ENABLED=1')) { throw "Not a race build: $name" }
+}
+$env:NLINK_TEST_GO_RACE = '1'
+$env:NLINK_TEST_GO_BRIDGE_SHA256 = (Get-FileHash "$dir\nkn-bridge.exe").Hash
+$env:NLINK_TEST_GO_NODE_SHA256 = (Get-FileHash "$dir\sdk-node.test.exe").Hash
+go -C tools/nkn-bridge-go test -race -mod=readonly -buildvcs=false -count=1 -timeout=120s -v -run '^Test(AsyncStdout|Blocked|Bulk(Capped|ClearWrite|EntryWait|FirstRetry|FrameIngress|InterEnqueue|OldRetry|Overlapping|QueueWait|Reconnect|RetryWake|Successive|WindowPeaks)|CallbackPublication|ConfiguredBulkQueue|Control(Reconnect|Send(Deadline|Summary|TimeoutAdvances)|Summary)|DirectSend(Entry|Waits)|Media(Queue|Summary)|ReadinessBelongs|RetirementWrite|RunStdout|SDK|ShortJSON|SingleSlotBulk)' ./internal/stdio
+if ($LASTEXITCODE) { throw 'Stdio race tests failed' }
+go -C tools/nkn-bridge-go test -race -mod=readonly -buildvcs=false -count=1 -timeout=120s -v -run '^Test(Adapter|BridgeExecutable|SDK(Cancellation|Close|CompletedDiscovery|ControlRetry|DelayedSend|Joined|OnlyCurrent|PagedPublisher|Publish|Receive|Send|WebSocket))' ./testdata/identity
+if ($LASTEXITCODE) { throw 'SDK/child race tests failed' }
+dotnet test tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release --no-restore --no-build --filter 'FullyQualifiedName~NLink.SmokeTests.BridgeStdinFramingTests.GoExecutable_' --logger 'console;verbosity=normal'
+if ($LASTEXITCODE) { throw 'Offline exchanges failed' }
+```
+
+Check for zero skips and both .NET passes. The selector only changes the pinned **test** image directory. A full race run (`go test -race ./... ./testdata/identity`, with pins), production supervisor selection, package verification and live peer workflows remain separate gates.
 
 ### Offline reference established on the candidate
 
@@ -92,7 +132,7 @@ dotnet test tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release 
 
 **Lane loss (offline):** All 12 combinations passed: Node and Go, control/media/bulk, and an SDK `disconnect` or `close` callback after the bridge reported ready. For media and bulk, both children logged the loss, emitted no protocol disconnect, and returned a subsequent control message with its bytes intact. For control, the .NET adapter raised one disconnect from the captured output (`Disconnected` or `Closed` on the wire). The child still answered a stdio ping; that is not proof of network connectivity. The final explicit `shutdown` was checked separately. Go unit coverage also checks that a loss before readiness invalidates that lane’s earlier ready callback, a rejoin does not publish a second ready, and callbacks from a replaced attempt are ignored.
 
-**Overlapping callbacks (offline Go):** With a bulk frame stopped seven bytes into its header, a media callback, ping reply and reconnect each interrupted the record before the fix. The fixture now finishes an admitted record before changing its owner or writing another record. It checks the exact session, not the connect ID, and releases the gate before calling lane methods such as `Close`. Three deterministic tests cover those interleavings, including a queued callback, callbacks during and after retirement, and successful output from the successor. The media timestamp is sampled at callback entry, before waiting for stdout. A blocked stdout can still delay replacement; these are ordering tests, not latency or throughput measurements. The original pre-integration race check is still outstanding; the standalone build above is not a substitute.
+**Overlapping callbacks (offline Go):** With a bulk frame stopped seven bytes into its header, a media callback, ping reply and reconnect each interrupted the record before the fix. The fixture now finishes an admitted record before changing its owner or writing another record. It checks the exact session, not the connect ID, and releases the gate before calling lane methods such as `Close`. Three deterministic tests cover those interleavings, including a queued callback, callbacks during and after retirement, and successful output from the successor. The media timestamp is sampled at callback entry, before waiting for stdout. A blocked stdout can still delay replacement; these are ordering tests, not latency or throughput measurements. These overlap cases are included in the [focused Windows race checks](#focused-windows-race-validation-offline).
 
 **Output failures (offline Go):** Optional media/bulk loss notices use one stderr writer and a 16-entry queue. An inline loss callback cannot hold up the next pong or reconnect; excess notices are dropped when the queue is full. A rejected SEND is logged on healthy stderr. If a command diagnostic cannot acquire the writer and finish within 250 ms, the fixture closes stderr for the rest of the run. The SEND stays rejected; ping and shutdown still work. Pending notices also have 250 ms to drain at shutdown. Protocol records never use the diagnostic queue.
 

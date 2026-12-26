@@ -37,7 +37,11 @@ func startBridgeWithStderr(t *testing.T, stderr io.Writer) *bridgeChild {
 	if pin == "" {
 		t.Skip("requires the local Go bridge build and its SHA-256")
 	}
-	path, err := filepath.Abs("../../../../artifacts/bridge-go/nkn-bridge.exe")
+	dir := "../../../../artifacts/bridge-go"
+	if os.Getenv("NLINK_TEST_GO_RACE") == "1" {
+		dir = filepath.Join(dir, "race")
+	}
+	path, err := filepath.Abs(filepath.Join(dir, "nkn-bridge.exe"))
 	if err != nil {
 		t.Fatal(err)
 	}

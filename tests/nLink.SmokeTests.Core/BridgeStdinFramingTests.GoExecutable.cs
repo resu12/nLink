@@ -29,7 +29,8 @@ public sealed partial class BridgeStdinFramingTests
     {
         static string Pinned(string name, string variable)
         {
-            var path = Path.IsPathFullyQualified(name) ? name : ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", name));
+            var variant = Environment.GetEnvironmentVariable("NLINK_TEST_GO_RACE") == "1" ? "race" : "";
+            var path = Path.IsPathFullyQualified(name) ? name : ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", variant, name));
             using var image = File.OpenRead(path);
             Assert.Equal(Environment.GetEnvironmentVariable(variable), Convert.ToHexString(SHA256.HashData(image)), ignoreCase: true);
             return path;

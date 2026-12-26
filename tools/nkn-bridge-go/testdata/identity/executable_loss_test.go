@@ -12,6 +12,30 @@ import (
 	"github.com/nknorg/nkn-sdk-go/payloads"
 )
 
+// ready requires just one registration per lane. Confirm both siblings
+// have read setClient before testing loss or tearing down the sockets.
+func (p *bridgeChild) verifySockets(t *testing.T, lanes [3][2]*websocket.Conn, peer string, pub, priv *[32]byte) func(i, k int, id byte) {
+	t.Helper()
+	deliver := func(i, k int, id byte) {
+		t.Helper()
+		source := peer
+		if k != 0 {
+			source = "__0__." + peer
+		}
+		msg := &payloads.Payload{MessageId: bytes.Repeat([]byte{id}, 8), Data: []byte{0, id, 255}, NoReply: true}
+		start := time.Now().UnixMilli()
+		if err := lanes[i][k].WriteMessage(websocket.BinaryMessage, encryptedInbound(t, source, msg, pub, priv)); err != nil {
+			t.Fatal(err)
+		}
+		p.receive(t, i, peer, msg.Data, start)
+	}
+	for i := range lanes {
+		deliver(i, 0, 1)
+		deliver(i, 1, 2)
+	}
+	return deliver
+}
+
 func TestBridgeExecutableLaneLoss(t *testing.T) {
 	v, _, pub, priv := sdkSendKeys(t)
 	a, _ := identitySeeds()
@@ -26,26 +50,7 @@ func TestBridgeExecutableLaneLoss(t *testing.T) {
 	w.Close() // Only the child owns the write end now.
 	diag := bufio.NewReader(r)
 	lanes := node.connect(t, p, "loss", "owner", v.PublicKey, a)
-	peer := "peer." + v.PublicKeyB
-	deliver := func(i, k int, id byte) {
-		t.Helper()
-		source := peer
-		if k != 0 {
-			source = "__0__." + peer
-		}
-		msg := &payloads.Payload{MessageId: bytes.Repeat([]byte{id}, 8), Data: []byte{0, id, 255}, NoReply: true}
-		start := time.Now().UnixMilli()
-		if err := lanes[i][k].WriteMessage(websocket.BinaryMessage, encryptedInbound(t, source, msg, pub, priv)); err != nil {
-			t.Fatal(err)
-		}
-		p.receive(t, i, peer, msg.Data, start)
-	}
-	// Lane readiness only needs one registration. Put a read barrier behind
-	// both registrations so a delayed sibling can't mask a real loss.
-	for i := range lanes {
-		deliver(i, 0, 1)
-		deliver(i, 1, 2)
-	}
+	deliver := p.verifySockets(t, lanes, "peer."+v.PublicKeyB, pub, priv)
 	// Don't let automatic redial replace a lost socket between assertions.
 	node.discoveryOff.Store(true)
 	for i, name := range []string{"media", "bulk"} {
@@ -79,11 +84,12 @@ func TestBridgeExecutableCallbackBrokenOutput(t *testing.T) {
 	node := newLocalNode(t, v.PublicKeyB)
 	p := startBridge(t)
 	lanes := node.connect(t, p, "callback", "owner", v.PublicKey, a)
+	peer := "peer." + v.PublicKeyB
+	p.verifySockets(t, lanes, peer, pub, priv)
 	// Leave an unfinished input record on the inherited pipe. Only an
 	// asynchronous writer can notice stdout loss; the parent doesn't send
 	// another command or close stdin to rescue the process.
 	p.write(t, []byte(`{"cmd":"pi`))
-	peer := "peer." + v.PublicKeyB
 	msg := &payloads.Payload{MessageId: bytes.Repeat([]byte{9}, 8), Data: bytes.Repeat([]byte{7}, 64*1024), NoReply: true}
 	if err := lanes[0][0].WriteMessage(websocket.BinaryMessage, encryptedInbound(t, peer, msg, pub, priv)); err != nil {
 		t.Fatal(err)
