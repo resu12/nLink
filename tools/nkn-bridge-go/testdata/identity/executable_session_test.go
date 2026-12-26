@@ -140,11 +140,16 @@ func (n *localNode) register(t *testing.T, p *bridgeChild, id, base, key string)
 
 func assertRetired(t *testing.T, lanes [3][2]*websocket.Conn) {
 	t.Helper()
-	for _, pair := range lanes {
-		for _, ws := range pair {
+	assertClosedWith(t, lanes, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure)
+}
+
+func assertClosedWith(t *testing.T, lanes [3][2]*websocket.Conn, codes ...int) {
+	t.Helper()
+	for i, pair := range lanes {
+		for k, ws := range pair {
 			_, _, err := ws.ReadMessage()
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				t.Fatalf("expected socket close, not another record, timeout or protocol error: %v", err)
+			if !websocket.IsCloseError(err, codes...) {
+				t.Fatalf("lane %d socket %d: expected close, not another record, timeout or protocol error: %v", i, k, err)
 			}
 		}
 	}

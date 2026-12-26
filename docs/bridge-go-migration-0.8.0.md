@@ -53,7 +53,11 @@ dotnet test tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release 
 if ($LASTEXITCODE) { throw 'Mixed stream test failed' }
 ```
 
-**Still open:** the Windows race-detector gate requires a compatible C toolchain, unavailable here. On a suitable builder enable cgo and run `go test -race ./... ./testdata/identity` from the bridge module; `./...` alone omits `testdata`. Build the child with `-race` and update its test pin to instrument the process as well. Production supervisor selection, package verification, mixed Node/Go peers and live workflows remain separate gates.
+**Mixed offline exchange:** the same .NET test also passed with this branch's Node bridge (Node 24.13.1, SDK 1.3.6) as the first child and Go as the second. The [Node preload](../tests/nLink.SmokeTests.Core/Fixtures/bridge-loopback-only.cjs) restricts TCP to the relay, without replacing SDK sends or receives. Six encrypted frames crossed the SDK boundary, one each way per lane. The fixture checks Node's statusless WebSocket closes separately from Go's socket teardown. Both children still have to report exactly one `shutdown` disconnect.
+
+To repeat with the pins above, set `NLINK_BRIDGE_RUNTIME_DIR` to the directory containing the reference `node.exe` and `NLINK_TEST_NODE_SHA256` to its expected SHA-256. Use the locked dependencies under `tools/nkn-bridge`, or set `NLINK_TEST_NODE_MODULES` to an existing matching `node_modules` directory. Run the same .NET command with the filter `FullyQualifiedName=NLink.SmokeTests.BridgeStdinFramingTests.GoExecutable_ExchangesEncryptedFramesWithNodeOnAllLanes`. Missing opt-in variables skip tests; a skip is not a pass.
+
+**Still open:** the Windows race-detector gate requires a compatible C toolchain, unavailable here. On a suitable builder enable cgo and run `go test -race ./... ./testdata/identity` from the bridge module; `./...` alone omits `testdata`. Build the child with `-race` and update its test pin to instrument the process as well. Production supervisor selection, package verification and live peer workflows remain separate gates.
 
 ### Offline reference established on the candidate
 

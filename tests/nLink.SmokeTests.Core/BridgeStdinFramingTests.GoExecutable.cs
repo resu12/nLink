@@ -8,21 +8,28 @@ namespace NLink.SmokeTests;
 
 internal sealed class GoBridgeExecutableFactAttribute : FactAttribute
 {
-    public GoBridgeExecutableFactAttribute()
+    public GoBridgeExecutableFactAttribute(bool mixed = false)
     {
         if (Environment.GetEnvironmentVariable("NLINK_TEST_GO_NODE_SHA256") is null)
             Skip = "Build and pin the Go bridge and its local SDK node.";
+        else if (mixed && Environment.GetEnvironmentVariable("NLINK_TEST_NODE_SHA256") is null)
+            Skip = "Pin the reference Node executable for the offline exchange.";
     }
 }
 
 public sealed partial class BridgeStdinFramingTests
 {
     [GoBridgeExecutableFact]
-    public async Task GoExecutable_TwoChildrenExchangeEncryptedFramesOnAllLanes()
+    public Task GoExecutable_TwoChildrenExchangeEncryptedFramesOnAllLanes() => ExchangeAsync(mixed: false);
+
+    [GoBridgeExecutableFact(mixed: true)]
+    public Task GoExecutable_ExchangesEncryptedFramesWithNodeOnAllLanes() => ExchangeAsync(mixed: true);
+
+    private static async Task ExchangeAsync(bool mixed)
     {
         static string Pinned(string name, string variable)
         {
-            var path = ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", name));
+            var path = Path.IsPathFullyQualified(name) ? name : ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", name));
             using var image = File.OpenRead(path);
             Assert.Equal(Environment.GetEnvironmentVariable(variable), Convert.ToHexString(SHA256.HashData(image)), ignoreCase: true);
             return path;
@@ -37,7 +44,7 @@ public sealed partial class BridgeStdinFramingTests
         };
         start.ArgumentList.Add("-test.run=^TestDotNetLocalNode$");
         start.ArgumentList.Add("-test.timeout=20s");
-        start.Environment["NLINK_TEST_LOCAL_NODE"] = "1";
+        start.Environment["NLINK_TEST_LOCAL_NODE"] = mixed ? "node-go" : "1";
         using var relay = Process.Start(start) ?? throw new InvalidOperationException("Local SDK node did not start.");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
@@ -52,8 +59,24 @@ public sealed partial class BridgeStdinFramingTests
             Assert.Contains(rpc.Host, new[] { "127.0.0.1", "[::1]" });
             Assert.Equal($"http://{rpc.Host}:{rpc.Port}/", rpc.AbsoluteUri);
 
-            await using var a = await FramingChild.StartAsync(new ProcessStartInfo(bridge), connect: false);
+            var firstChild = mixed ? NodeReference() : new ProcessStartInfo(bridge);
+            if (mixed)
+            {
+                Pinned(firstChild.FileName, "NLINK_TEST_NODE_SHA256");
+                firstChild.Environment["NLINK_BRIDGE_FAKE_NKN_RUNTIME"] = "0";
+                firstChild.Environment["NLINK_TEST_LOOPBACK_RPC"] = rpc.AbsoluteUri;
+                firstChild.Environment["NO_PROXY"] = "*";
+                if (Environment.GetEnvironmentVariable("NLINK_TEST_NODE_MODULES") is { } modules)
+                    firstChild.Environment["NODE_PATH"] = modules;
+                firstChild.ArgumentList.Insert(0, "--require");
+                firstChild.ArgumentList.Insert(1, ResolvePathFromRepoRoot("tests/nLink.SmokeTests.Core/Fixtures/bridge-loopback-only.cjs"));
+            }
+            await using var a = await FramingChild.StartAsync(firstChild, connect: false);
             await using var b = await FramingChild.StartAsync(new ProcessStartInfo(bridge), connect: false);
+            Assert.Equal(mixed ? "nkn-sdk@1.3.6" : "nkn-sdk-go@v1.4.8+nlink",
+                Assert.Single(WithTextField(a.Output, "event", "hello_ok")).GetProperty("sdk").GetString());
+            Assert.Equal("nkn-sdk-go@v1.4.8+nlink",
+                Assert.Single(WithTextField(b.Output, "event", "hello_ok")).GetProperty("sdk").GetString());
             async Task<string[]> ConnectAsync(FramingChild child, string id, string key, int offset)
             {
                 var command = new
@@ -96,9 +119,19 @@ public sealed partial class BridgeStdinFramingTests
                 await SendAsync(a, b, first[i], second[i], 11);
                 await SendAsync(b, a, second[i], first[i], 22);
             }
-            foreach (var child in new[] { a, b })
-            {
+            var children = new[] { a, b };
+            foreach (var child in children)
                 await child.ShutdownAsync();
+
+            // Report the relay's first failed wire assertion before any
+            // consequential disconnect caused by closing the other sockets.
+            var tail = await relay.StandardOutput.ReadToEndAsync(ct);
+            await relay.WaitForExitAsync(ct);
+            Assert.True(tail.Trim() == "PASS", tail.Trim());
+            Assert.Equal(0, relay.ExitCode);
+            Assert.Empty(await stderr);
+            foreach (var child in children)
+            {
                 Assert.Equal(3, child.Transcript.Count(e => e.Frame is not null));
                 Assert.Equal(1, child.CountEvent("ready"));
                 var ack = Assert.Single(WithTextField(child.Output, "event", "ok"));
@@ -109,11 +142,6 @@ public sealed partial class BridgeStdinFramingTests
                 Assert.Equal("shutdown", Assert.Single(WithTextField(child.Output, "event", "disconnected")).GetProperty("reason").GetString());
                 Assert.Empty(child.Errors);
             }
-            var tail = await relay.StandardOutput.ReadToEndAsync(ct);
-            await relay.WaitForExitAsync(ct);
-            Assert.Equal(0, relay.ExitCode);
-            Assert.Equal("PASS", tail.Trim());
-            Assert.Empty(await stderr);
         }
         finally
         {

@@ -13,7 +13,8 @@ import (
 // The .NET test launches two production children. Forward only their
 // encrypted SDK envelopes; the relay doesn't receive either seed.
 func TestDotNetLocalNode(t *testing.T) {
-	if os.Getenv("NLINK_TEST_LOCAL_NODE") != "1" {
+	mode := os.Getenv("NLINK_TEST_LOCAL_NODE")
+	if mode != "1" && mode != "node-go" {
 		t.Skip("requires .NET framing test")
 	}
 	v := readIdentityVectors(t)
@@ -68,6 +69,11 @@ func TestDotNetLocalNode(t *testing.T) {
 		forward(a, b, i)
 		forward(b, a, i)
 	}
-	assertRetired(t, a.lanes)
+	if mode == "node-go" {
+		// The Node SDK calls ws.close() without a status code.
+		assertClosedWith(t, a.lanes, websocket.CloseNoStatusReceived)
+	} else {
+		assertRetired(t, a.lanes)
+	}
 	assertRetired(t, b.lanes)
 }
