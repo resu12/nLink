@@ -23,6 +23,7 @@ function Assert-SelfTest([string]$Dir, [bool]$ExpectDrift) {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    [void]$start.EnvironmentVariables.Remove('NLINK_TRANSPORT')
     $child = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $child.StandardOutput.ReadToEndAsync()
@@ -40,6 +41,7 @@ function Assert-SelfTest([string]$Dir, [bool]$ExpectDrift) {
             }
         }
         elseif ($child.ExitCode -ne 0 -or $output -notmatch '(?m)^Go: .+nkn-bridge\.exe\r?$' -or
+            $output -cnotmatch '(?m)^Transport: NKN \(auto\)\r?$' -or
             $output -notmatch '(?m)^PASS\r?$' -or $output -match '(?m)^Node:') {
             throw "Expected the packaged Go bridge self-test to pass (exit $($child.ExitCode)). $errors"
         }

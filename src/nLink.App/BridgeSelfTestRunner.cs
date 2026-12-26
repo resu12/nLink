@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using NLink.App.Configuration;
 using NLink.Core.Configuration;
 using NLink.Infra.Nkn;
 using System.Threading;
@@ -29,6 +30,12 @@ internal static class BridgeSelfTestRunner
             {
                 var bundle = BridgeBundleIdentity.Load(go);
                 BridgeBundleStartupGuard.EnsureTrustedForStartup(bundle, error.WriteLine, (_, _) => { });
+                var selection = TransportRuntimeConfig.Select();
+                if (!selection.BridgeBundled)
+                {
+                    throw new InvalidOperationException($"Go bridge not recognized by transport selection ({selection.BridgeBundleProbeReason}).");
+                }
+                await output.WriteLineAsync($"Transport: {selection.Key} ({(selection.AutoSelected ? "auto" : "configured")})");
                 await output.WriteLineAsync($"Go: {bundle.BridgeScriptPath}");
                 var start = BridgeSupervisor.CreateStartInfo(bundle, () => throw new InvalidOperationException("Expected Go bridge."));
                 await RunBridgeHelloPingAsync(start, bundle, ct);

@@ -100,7 +100,7 @@ public sealed class TransportRuntimeConfig
         var bridgeBundled = IsBridgeBundledForCurrentRid(out var bridgeProbeReason);
         var bridgeRuntimeAvailable = bridgeBundled;
 #if DEBUG
-        if (!bridgeRuntimeAvailable &&
+        if (!bridgeRuntimeAvailable && GoBridgeBundle.Packaged is null &&
             HasDebugBridgeRuntimeForCurrentRid(out var debugBridgeReason))
         {
             bridgeRuntimeAvailable = true;
@@ -295,6 +295,13 @@ public sealed class TransportRuntimeConfig
     {
         try
         {
+            if (GoBridgeBundle.Packaged is { } go)
+            {
+                var bundle = BridgeBundleIdentity.Load(go);
+                reason = bundle.HasMismatch ? bundle.ManifestReason : "ok";
+                return !bundle.HasMismatch;
+            }
+
             var rid = GetBridgeRid();
             var baseDir = AppContext.BaseDirectory;
             var bridgeDir = Path.Combine(baseDir, "bridge", rid);
