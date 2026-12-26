@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -182,12 +185,24 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 
 func readRegistration(t *testing.T, ws *websocket.Conn) string {
 	t.Helper()
-	if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": "0123"}); err != nil {
+	challenge := make([]byte, 32)
+	rand.Read(challenge)
+	if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": hex.EncodeToString(challenge)}); err != nil {
 		t.Fatal(err)
 	}
 	var hello struct{ Action, Addr, ClientSalt, Signature string }
-	if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" || hello.ClientSalt == "" || hello.Signature == "" {
+	if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" {
 		t.Fatal("invalid SDK registration")
+	}
+	key, keyErr := hex.DecodeString(hello.Addr[strings.LastIndexByte(hello.Addr, '.')+1:])
+	salt, saltErr := hex.DecodeString(hello.ClientSalt)
+	signature, sigErr := hex.DecodeString(hello.Signature)
+	if keyErr != nil || saltErr != nil || len(salt) != 32 || sigErr != nil {
+		t.Fatal("invalid SDK registration fields")
+	}
+	digest := sha256.Sum256(append(challenge, salt...))
+	if err := ed25519.Verify(key, digest[:], signature); err != nil {
+		t.Fatal("registration did not authenticate the address on this socket")
 	}
 	return hello.Addr
 }
