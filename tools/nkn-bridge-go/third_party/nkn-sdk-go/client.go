@@ -1,4 +1,4 @@
-// Modified by nLink: WSS discovery/dialing and failed bootstrap cleanup.
+// Modified by nLink: WSS and cancellable connection/reconnect lifetime.
 package nkn
 
 import (
@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -79,6 +80,8 @@ type Client struct {
 	OnMessage *OnMessage // Event emitting channel when client receives a message (not including reply or ACK).
 
 	config            *ClientConfig
+	ctx               context.Context
+	cancel            context.CancelFunc
 	account           *Account
 	publicKey         []byte
 	curveSecretKey    *[sharedKeySize]byte
@@ -124,6 +127,10 @@ type setClientResult struct {
 // client config value will be used. If config is nil, the default client config
 // will be used.
 func NewClient(account *Account, identifier string, config *ClientConfig) (*Client, error) {
+	return newClient(context.Background(), account, identifier, config)
+}
+
+func newClient(parent context.Context, account *Account, identifier string, config *ClientConfig) (*Client, error) {
 	config, err := MergeClientConfig(config)
 	if err != nil {
 		return nil, err
@@ -151,7 +158,10 @@ func NewClient(account *Account, identifier string, config *ClientConfig) (*Clie
 		resolvers = append(resolvers, r)
 	}
 
+	ctx, cancel := context.WithCancel(parent)
 	c := Client{
+		ctx:                  ctx,
+		cancel:               cancel,
 		config:               config,
 		account:              account,
 		publicKey:            pk,
@@ -174,7 +184,7 @@ func NewClient(account *Account, identifier string, config *ClientConfig) (*Clie
 	if err != nil {
 		// No connection was installed. Close cannot be used with a nil
 		// socket; retire the otherwise unreachable reconnect worker.
-		close(c.reconnectChan)
+		cancel()
 		return nil, err
 	}
 
@@ -224,6 +234,7 @@ func (c *Client) IsClosed() bool {
 
 // Close closes the client.
 func (c *Client) Close() error {
+	c.cancel() // Interrupt the socket even if an SDK writer holds the lock.
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -236,12 +247,7 @@ func (c *Client) Close() error {
 	c.OnConnect.close()
 	c.OnMessage.close()
 
-	close(c.reconnectChan)
-
 	c.conn.Close()
-
-	// client auth
-	close(c.chChallengeSignature)
 
 	return nil
 }
@@ -457,22 +463,21 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 			if err := json.Unmarshal(*msg["Result"], &result); err != nil {
 				return err
 			}
-			c.sigChainBlockHash = result.SigChainBlockHash
-
-			c.lock.RLock()
-			defer c.lock.RUnlock()
-			if c.isClosed {
+			c.lock.Lock()
+			defer c.lock.Unlock()
+			if c.isClosed || c.ctx.Err() != nil {
 				return nil
 			}
-
-			node := c.GetNode()
-			c.OnConnect.receive(node)
+			c.sigChainBlockHash = result.SigChainBlockHash
+			c.OnConnect.receive(c.node)
 		case "updateSigChainBlockHash":
 			var sigChainBlockHash string
 			if err := json.Unmarshal(*msg["Result"], &sigChainBlockHash); err != nil {
 				return err
 			}
+			c.lock.Lock()
 			c.sigChainBlockHash = sigChainBlockHash
+			c.lock.Unlock()
 
 		// client auth
 		case authChallengeAction:
@@ -615,7 +620,7 @@ func (c *Client) connectToNode(node *Node) error {
 	var wg sync.WaitGroup
 	if len(node.RPCAddr) > 0 {
 		wg.Add(1)
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(c.ctx)
 		defer cancel()
 		go func() {
 			defer wg.Done()
@@ -641,6 +646,7 @@ func (c *Client) connectToNode(node *Node) error {
 
 	var conn wsConn
 	var err error
+	done := make(chan struct{})
 	if c.config.WebRTC {
 		c.peer.SetRemoteSdp(node.Sdp)
 		select {
@@ -655,14 +661,33 @@ func (c *Client) connectToNode(node *Node) error {
 			scheme = "wss"
 		}
 		wsAddr := (&url.URL{Scheme: scheme, Host: node.Addr}).String()
+		dial := c.config.WsDialContext
+		if dial == nil {
+			dial = (&net.Dialer{}).DialContext
+		}
 		dialer := &websocket.Dialer{
-			NetDialContext: c.config.WsDialContext,
-			Proxy:          http.ProxyFromEnvironment,
+			// Gorilla applies the context deadline at upgrade, but
+			// cancellation must also interrupt a blocked handshake/write.
+			NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				raw, err := dial(ctx, network, addr)
+				if err == nil {
+					go func() {
+						select {
+						case <-c.ctx.Done():
+							raw.Close()
+						case <-done:
+						}
+					}()
+				}
+				return raw, err
+			},
+			Proxy: http.ProxyFromEnvironment,
 		}
 		dialer.HandshakeTimeout = time.Duration(c.config.WsHandshakeTimeout) * time.Millisecond
 
-		conn, _, err = dialer.Dial(wsAddr, nil)
+		conn, _, err = dialer.DialContext(c.ctx, wsAddr, nil)
 		if err != nil {
+			close(done)
 			return err
 		}
 	}
@@ -670,6 +695,12 @@ func (c *Client) connectToNode(node *Node) error {
 	wg.Wait()
 
 	c.lock.Lock()
+	if c.isClosed || c.ctx.Err() != nil {
+		c.lock.Unlock()
+		close(done)
+		conn.Close()
+		return ErrClosed
+	}
 	prevConn := c.conn
 	c.conn = conn
 	c.node = node
@@ -691,7 +722,6 @@ func (c *Client) connectToNode(node *Node) error {
 		return nil
 	})
 
-	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(pingInterval)
 		defer ticker.Stop()
@@ -720,6 +750,10 @@ func (c *Client) connectToNode(node *Node) error {
 
 		var saltAndSig *stSaltAndSignature
 		select { // time out or get challenge signature
+		case <-c.ctx.Done():
+			return
+		case <-done:
+			return
 		case <-timer.C:
 		case saltAndSig = <-c.chChallengeSignature:
 		}
@@ -746,6 +780,7 @@ func (c *Client) connectToNode(node *Node) error {
 
 	go func() {
 		defer close(done)
+		defer conn.Close()
 		for {
 			if c.IsClosed() {
 				return
@@ -774,9 +809,16 @@ func (c *Client) connectToNode(node *Node) error {
 func (c *Client) connect(maxRetries int, node *Node) error {
 	retryInterval := c.config.MinReconnectInterval
 	for retry := 1; maxRetries < 0 || retry <= maxRetries; retry++ {
+		if c.ctx.Err() != nil {
+			return ErrClosed
+		}
 		if retry > 1 {
 			log.Printf("Retry in %v ms...", retryInterval)
-			time.Sleep(time.Duration(retryInterval) * time.Millisecond)
+			select {
+			case <-c.ctx.Done():
+				return ErrClosed
+			case <-time.After(time.Duration(retryInterval) * time.Millisecond):
+			}
 			retryInterval *= 2
 			if retryInterval > c.config.MaxReconnectInterval {
 				retryInterval = c.config.MaxReconnectInterval
@@ -809,9 +851,9 @@ func (c *Client) connect(maxRetries int, node *Node) error {
 				}
 			} else {
 				if c.config.WSS {
-					node, err = GetWssAddr(c.Address(), c.config)
+					node, err = GetWssAddrContext(c.ctx, c.Address(), c.config)
 				} else {
-					node, err = GetWsAddr(c.Address(), c.config)
+					node, err = GetWsAddrContext(c.ctx, c.Address(), c.config)
 				}
 				if err != nil {
 					log.Println(err)
@@ -845,13 +887,20 @@ func (c *Client) Reconnect(node *Node) {
 }
 
 func (c *Client) handleReconnect() {
-	for node := range c.reconnectChan {
-		if c.IsClosed() {
+	for {
+		var node *Node
+		select {
+		case <-c.ctx.Done():
 			return
+		case node = <-c.reconnectChan:
 		}
 
 		log.Printf("Reconnect in %v ms...", c.config.MinReconnectInterval)
-		time.Sleep(time.Duration(c.config.MinReconnectInterval) * time.Millisecond)
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(time.Duration(c.config.MinReconnectInterval) * time.Millisecond):
+		}
 
 		err := c.connect(-1, node)
 		if err != nil {
@@ -864,6 +913,10 @@ func (c *Client) handleReconnect() {
 
 func (c *Client) writeMessage(buf []byte, writeTimeout time.Duration) error {
 	c.lock.Lock()
+	if c.isClosed || c.ctx.Err() != nil {
+		c.lock.Unlock()
+		return ErrClosed
+	}
 	if writeTimeout == 0 {
 		c.conn.SetWriteDeadline(zeroTime)
 	} else {
@@ -1059,7 +1112,10 @@ func (c *Client) newOutboundMessage(dests []string, plds [][]byte, encrypted boo
 		MaxHoldingSeconds: uint32(maxHoldingSeconds),
 	}
 
-	nodePk, err := hex.DecodeString(c.node.PubKey)
+	c.lock.RLock()
+	node, blockHash := c.node, c.sigChainBlockHash
+	c.lock.RUnlock()
+	nodePk, err := hex.DecodeString(node.PubKey)
 	if err != nil {
 		return nil, err
 	}
@@ -1081,8 +1137,8 @@ func (c *Client) newOutboundMessage(dests []string, plds [][]byte, encrypted boo
 		Elems:     []*pb.SigChainElem{sigChainElem},
 	}
 
-	if c.sigChainBlockHash != "" {
-		sigChainBlockHash, err := hex.DecodeString(c.sigChainBlockHash)
+	if blockHash != "" {
+		sigChainBlockHash, err := hex.DecodeString(blockHash)
 		if err != nil {
 			return nil, err
 		}
@@ -1158,7 +1214,7 @@ func (c *Client) sendTimeout(dests []string, payload *payloads.Payload, encrypte
 		maxHoldingSeconds = 0
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.config.RPCTimeout)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(c.ctx, time.Duration(c.config.RPCTimeout)*time.Millisecond)
 	defer cancel()
 
 	dests, err := c.processDests(ctx, dests)

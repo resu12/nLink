@@ -7,13 +7,154 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	nkn "github.com/nknorg/nkn-sdk-go"
 )
+
+func TestSDKCloseJoinsSiblingDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v, account, _, _ := sdkSendKeys(t)
+		cfg := nkn.GetDefaultClientConfig()
+		cfg.MsgCacheCleanupInterval = -1
+		sockets := configureSDKPipes(t, cfg, v.PublicKeyB, 1, nil)
+		dial := cfg.WsDialContext
+		var count atomic.Int32
+		cancelled, release := make(chan struct{}), make(chan struct{})
+		cfg.WsDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if count.Add(1) == 1 {
+				return dial(ctx, network, addr)
+			}
+			<-ctx.Done()
+			close(cancelled)
+			<-release
+			return nil, ctx.Err()
+		}
+		mc, err := nkn.NewMultiClient(account, "probe", 1, true, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer (<-sockets).Close()
+		synctest.Wait()
+		if count.Load() != 2 || len(mc.GetClients()) != 1 {
+			t.Fatal("expected one installed client and one blocked dial")
+		}
+		now := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- mc.Close() }()
+		<-cancelled
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Error("Close returned before the cancelled constructor exited")
+		}
+		close(release)
+		if <-done != nil || time.Since(now) != 0 || len(mc.GetClients()) != 1 {
+			t.Fatal("late installation or delayed close")
+		}
+	})
+}
+
+func TestSDKCloseInterruptsWriteAndReconnect(t *testing.T) {
+	for _, step := range []string{"write", "reconnect"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v, account, _, _ := sdkSendKeys(t)
+				cfg := nkn.GetDefaultClientConfig()
+				cfg.MsgCacheCleanupInterval = -1
+				mc, ws := openSDKPipes(t, cfg, account, "probe", v.PublicKeyB, 0)
+				client := mc.GetDefaultClient()
+				var sent chan error
+				if step == "write" {
+					sent = make(chan error, 1)
+					go func() {
+						_, err := mc.Send(nkn.NewStringArray(v.PublicKeyB), []byte("queued"), &nkn.MessageConfig{NoReply: true})
+						sent <- err
+					}()
+				} else {
+					ws[0].Close()
+				}
+				synctest.Wait()
+				if len(sent) != 0 {
+					t.Fatal("send did not wait for the pipe")
+				}
+				now := time.Now()
+				if mc.Close() != nil || client.Close() != nil || !mc.IsClosed() || !client.IsClosed() {
+					t.Fatal("close did not retire both owners")
+				}
+				if sent != nil && <-sent == nil {
+					t.Fatal("blocked send reported success")
+				}
+				synctest.Wait()
+				if time.Since(now) != 0 {
+					t.Fatalf("close waited for timeout: %s", time.Since(now))
+				}
+			})
+		})
+	}
+}
+
+func TestSDKCancellationInterruptsBootstrap(t *testing.T) {
+	for _, step := range []string{"rpc", "upgrade", "backoff"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v, account, _, _ := sdkSendKeys(t)
+				cfg := nkn.GetDefaultClientConfig()
+				cfg.MsgCacheCleanupInterval = -1
+				cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
+				var calls, upgrades int
+				cfg.HttpDialContext = func(context.Context, string, string) (net.Conn, error) {
+					client, server := net.Pipe()
+					go func() {
+						defer server.Close()
+						req, err := http.ReadRequest(bufio.NewReader(server))
+						if err != nil {
+							return
+						}
+						req.Body.Close()
+						calls++
+						if step == "rpc" {
+							io.Copy(io.Discard, server)
+						} else if step == "upgrade" {
+							fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+`{"result":{"addr":"127.0.0.1:2","pubkey":"%s"}}`, v.PublicKeyB)
+						}
+					}()
+					return client, nil
+				}
+				cfg.WsDialContext = func(context.Context, string, string) (net.Conn, error) {
+					client, server := net.Pipe()
+					go func() {
+						defer server.Close()
+						upgrades++
+						io.Copy(io.Discard, server)
+					}()
+					return client, nil
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					_, err := nkn.NewMultiClientContext(ctx, account, "probe", 0, true, cfg)
+					result <- err
+				}()
+				synctest.Wait()
+				if calls != 1 || (step == "upgrade") != (upgrades == 1) || len(result) != 0 {
+					t.Fatal("did not reach the blocked SDK operation")
+				}
+				now := time.Now()
+				cancel()
+				if err := <-result; err == nil || time.Since(now) != 0 || calls != 1 {
+					t.Fatalf("retired bootstrap: err=%v elapsed=%s calls=%d", err, time.Since(now), calls)
+				}
+			})
+		})
+	}
+}
 
 // net.Pipe only. Fail after seeing the protocol on the wire, before the
 // client could register. synctest also requires all SDK workers to exit.

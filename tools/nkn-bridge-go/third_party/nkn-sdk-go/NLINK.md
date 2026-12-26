@@ -18,3 +18,7 @@ replacement in the Tuna sidecar.
   The caller still selects the seed RPC independently.
 - `client.go`: let the reconnect worker exit on initial connection failure
   when the SDK cannot return a client to its owner.
+- `client.go`, `multiclient.go`: bind discovery, upgrade, outstanding socket
+  I/O, retry waits and shutdown to the owning lane. Base startup success on
+  an installed client, cancel unfinished sibling dials and wait for their
+  constructors to leave before closing. Synchronize node and block-hash reads.

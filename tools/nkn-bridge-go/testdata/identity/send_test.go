@@ -66,8 +66,8 @@ func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id,
 	return openSDKPipesWithSubscribers(t, cfg, account, id, nodeKey, subClients, nil)
 }
 
-func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string, subClients int,
-	subscribers func(json.RawMessage) any) (*nkn.MultiClient, []*websocket.Conn) {
+func configureSDKPipes(t *testing.T, cfg *nkn.ClientConfig, nodeKey string, count int,
+	subscribers func(json.RawMessage) any) <-chan *websocket.Conn {
 	t.Helper()
 	cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
 	cfg.ConnectRetries, cfg.RPCConcurrency = 1, 1
@@ -104,7 +104,6 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 		}()
 		return client, nil
 	}
-	count := max(1, subClients)
 	sockets := make(chan *websocket.Conn, count)
 	cfg.WsDialContext = func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
@@ -124,6 +123,14 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 		}()
 		return client, nil
 	}
+	return sockets
+}
+
+func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string, subClients int,
+	subscribers func(json.RawMessage) any) (*nkn.MultiClient, []*websocket.Conn) {
+	t.Helper()
+	count := max(1, subClients)
+	sockets := configureSDKPipes(t, cfg, nodeKey, count, subscribers)
 	// Either the unprefixed original alone, or only numbered subclients.
 	mc, err := nkn.NewMultiClient(account, id, subClients, subClients == 0, cfg)
 	if err != nil {

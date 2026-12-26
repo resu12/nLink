@@ -1,3 +1,4 @@
+// Modified by nLink: cancellable lane initialization and shutdown.
 package nkn
 
 import (
@@ -78,6 +79,7 @@ type MultiClient struct {
 	addr          *ClientAddr
 	acceptSession chan *ncp.Session
 	onClose       chan struct{}
+	cancel        context.CancelFunc
 	msgCache      *cache.Cache
 	resolvers     []Resolver
 
@@ -86,7 +88,7 @@ type MultiClient struct {
 	defaultClient *Client
 	acceptAddrs   []*regexp.Regexp
 	isClosed      bool
-	createDone    bool
+	createDone    chan struct{}
 
 	sessionLock sync.Mutex
 	sessions    map[string]*ncp.Session
@@ -99,6 +101,12 @@ type MultiClient struct {
 // config value will be used. If config is nil, the default client config will
 // be used.
 func NewMultiClient(account *Account, baseIdentifier string, numSubClients int, originalClient bool, config *ClientConfig) (*MultiClient, error) {
+	return NewMultiClientContext(context.Background(), account, baseIdentifier, numSubClients, originalClient, config)
+}
+
+// NewMultiClientContext ties all initial dials and reconnects to one lane.
+// The caller still owns Close on a successful return.
+func NewMultiClientContext(parent context.Context, account *Account, baseIdentifier string, numSubClients int, originalClient bool, config *ClientConfig) (*MultiClient, error) {
 	config, err := MergeClientConfig(config)
 	if err != nil {
 		return nil, err
@@ -123,7 +131,10 @@ func NewMultiClient(account *Account, baseIdentifier string, numSubClients int, 
 		resolvers = append(resolvers, r)
 	}
 
+	ctx, cancel := context.WithCancel(parent)
 	m := &MultiClient{
+		cancel:        cancel,
+		createDone:    make(chan struct{}),
 		config:        config,
 		offset:        offset,
 		addr:          NewClientAddr(addr),
@@ -140,13 +151,12 @@ func NewMultiClient(account *Account, baseIdentifier string, numSubClients int, 
 
 	var wg sync.WaitGroup
 	defaultClientIdx := numSubClients
-	success := make(chan struct{}, 1)
-	fail := make(chan struct{}, 1)
+	started := make(chan struct{}, 1)
 
 	for i := -offset; i < numSubClients; i++ {
 		wg.Add(1)
 		go func(i int) {
-			client, err := NewClient(account, addIdentifier(baseIdentifier, i), config)
+			client, err := newClient(ctx, account, addIdentifier(baseIdentifier, i), config)
 			if err != nil {
 				log.Println(err)
 				wg.Done()
@@ -155,7 +165,7 @@ func NewMultiClient(account *Account, baseIdentifier string, numSubClients int, 
 
 			m.lock.Lock()
 
-			if m.isClosed {
+			if m.isClosed || ctx.Err() != nil {
 				err := client.Close()
 				if err != nil {
 					log.Println(err)
@@ -174,7 +184,7 @@ func NewMultiClient(account *Account, baseIdentifier string, numSubClients int, 
 			m.lock.Unlock()
 
 			select {
-			case success <- struct{}{}:
+			case started <- struct{}{}:
 			default:
 			}
 
@@ -260,21 +270,21 @@ func NewMultiClient(account *Account, baseIdentifier string, numSubClients int, 
 
 	go func() {
 		wg.Wait()
-		m.lock.Lock()
-		m.createDone = true
-		m.lock.Unlock()
+		close(m.createDone)
 		select {
-		case fail <- struct{}{}:
+		case started <- struct{}{}:
 		default:
 		}
 	}()
 
-	select {
-	case <-success:
+	// Either the first installation or the last worker wakes us. These
+	// can race; only the installed state distinguishes success from failure.
+	<-started
+	if m.GetDefaultClient() != nil {
 		return m, nil
-	case <-fail:
-		return nil, ErrCreateClientFailed
 	}
+	cancel()
+	return nil, ErrCreateClientFailed
 }
 
 // Account returns the account of the multiclient.
@@ -326,8 +336,10 @@ func (m *MultiClient) GetClients() map[int]*Client {
 	m.lock.RLock()
 	defer m.lock.RUnlock()
 
-	if m.createDone {
+	select {
+	case <-m.createDone:
 		return m.clients
+	default:
 	}
 
 	clients := make(map[int]*Client, len(m.clients))
@@ -766,6 +778,8 @@ func (m *MultiClient) Accept() (net.Conn, error) {
 // sessions dialed and accepted. Calling close multiple times is allowed and
 // will not have any effect.
 func (m *MultiClient) Close() error {
+	m.cancel()
+	<-m.createDone // No lock: a dial finishing during cancellation must be able to retire.
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
