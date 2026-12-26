@@ -29,3 +29,5 @@ replacement in the Tuna sidecar.
   subclients, before publication to the existing SDK queue.
 - `rpc.go`: disable idle keep-alives on single-use transports. No subsequent
   RPC can reuse a previous call's private transport.
+- `client.go`: reject missing or null control fields without terminating
+  the bridge or treating an incomplete reply as a registration.

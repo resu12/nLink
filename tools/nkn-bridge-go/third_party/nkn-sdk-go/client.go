@@ -1,4 +1,4 @@
-// Modified by nLink: WSS, cancellable lifetime and socket-owned readiness.
+// Modified by nLink: WSS, cancellable lifetime, socket-owned readiness and response checks.
 package nkn
 
 import (
@@ -457,18 +457,25 @@ func (c *Client) handleMessage(conn wsConn, signatures chan<- *stSaltAndSignatur
 		if err := json.Unmarshal(data, &msg); err != nil {
 			return err
 		}
+		readField := func(name string, target any) error {
+			raw := msg[name]
+			if raw == nil { // Missing and explicit null both require rejection.
+				return errors.New("incomplete SDK control response")
+			}
+			return json.Unmarshal(*raw, target)
+		}
 		var action string
-		if err := json.Unmarshal(*msg["Action"], &action); err != nil {
+		if err := readField("Action", &action); err != nil {
 			return err
 		}
 		var errCode errcode.ErrCode
-		if err := json.Unmarshal(*msg["Error"], &errCode); err != nil {
+		if err := readField("Error", &errCode); err != nil {
 			return err
 		}
 		if errCode != errcode.SUCCESS {
 			if errCode == errcode.WRONG_NODE {
 				var node Node
-				if err := json.Unmarshal(*msg["Result"], &node); err != nil {
+				if err := readField("Result", &node); err != nil {
 					return err
 				}
 				c.reconnectSocket(conn, &node)
@@ -488,7 +495,7 @@ func (c *Client) handleMessage(conn wsConn, signatures chan<- *stSaltAndSignatur
 		switch action {
 		case setClientAction:
 			var result setClientResult
-			if err := json.Unmarshal(*msg["Result"], &result); err != nil {
+			if err := readField("Result", &result); err != nil {
 				return err
 			}
 			c.lock.Lock()
@@ -501,7 +508,7 @@ func (c *Client) handleMessage(conn wsConn, signatures chan<- *stSaltAndSignatur
 			c.OnConnect.receive(c.node)
 		case "updateSigChainBlockHash":
 			var sigChainBlockHash string
-			if err := json.Unmarshal(*msg["Result"], &sigChainBlockHash); err != nil {
+			if err := readField("Result", &sigChainBlockHash); err != nil {
 				return err
 			}
 			c.lock.Lock()
@@ -513,7 +520,7 @@ func (c *Client) handleMessage(conn wsConn, signatures chan<- *stSaltAndSignatur
 		// client auth
 		case authChallengeAction:
 			var challenge string
-			if err := json.Unmarshal(*msg["Challenge"], &challenge); err != nil {
+			if err := readField("Challenge", &challenge); err != nil {
 				return err
 			}
 			byteChallenge, err := hex.DecodeString(challenge)

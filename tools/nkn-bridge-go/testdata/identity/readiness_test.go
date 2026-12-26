@@ -8,6 +8,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	nkn "github.com/nknorg/nkn-sdk-go"
+	"github.com/nknorg/nkn/v2/api/common/errcode"
 )
 
 func TestSDKOnlyCurrentRegistrationCanSend(t *testing.T) {
@@ -36,6 +37,26 @@ func TestSDKOnlyCurrentRegistrationCanSend(t *testing.T) {
 			_, err := mc.SendWithClient(-1, nkn.NewStringArray(v.PublicKeyB), []byte{1}, &nkn.MessageConfig{NoReply: true})
 			if err != nkn.ErrClientNotReady {
 				t.Fatalf("unregistered send error: %v", err)
+			}
+		}
+		reject()
+		// Incomplete control records must neither register nor retire the socket.
+		for _, partial := range []map[string]any{
+			{"Error": 0},
+			{"Action": "setClient", "Result": struct{}{}},
+			{"Action": "setClient", "Error": nil, "Result": struct{}{}},
+			{"Action": "setClient", "Error": errcode.WRONG_NODE},
+			{"Action": "setClient", "Error": 0},
+			{"Action": "setClient", "Error": 0, "Result": nil},
+			{"Action": "authChallenge", "Error": 0},
+			{"Action": "updateSigChainBlockHash", "Error": 0},
+		} {
+			if err := peers[original.Address()].WriteJSON(partial); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if original.IsReady() || original.IsClosed() || len(mc.ReadyChanged) != 0 || len(mc.OnConnect.C) != 0 {
+				t.Fatal("incomplete SDK response changed registration")
 			}
 		}
 		reject()
