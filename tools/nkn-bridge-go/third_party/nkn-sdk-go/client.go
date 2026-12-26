@@ -1,3 +1,4 @@
+// Modified by nLink: WSS discovery/dialing and failed bootstrap cleanup.
 package nkn
 
 import (
@@ -171,6 +172,9 @@ func NewClient(account *Account, identifier string, config *ClientConfig) (*Clie
 
 	err = c.connect(int(c.config.ConnectRetries), nil)
 	if err != nil {
+		// No connection was installed. Close cannot be used with a nil
+		// socket; retire the otherwise unreachable reconnect worker.
+		close(c.reconnectChan)
 		return nil, err
 	}
 
@@ -615,7 +619,11 @@ func (c *Client) connectToNode(node *Node) error {
 		defer cancel()
 		go func() {
 			defer wg.Done()
-			addr := (&url.URL{Scheme: "http", Host: node.RPCAddr}).String()
+			scheme := "http"
+			if c.config.WSS {
+				scheme = "https"
+			}
+			addr := (&url.URL{Scheme: scheme, Host: node.RPCAddr}).String()
 			nodeState, err := GetNodeStateContext(ctx, &RPCConfig{
 				SeedRPCServerAddr: nkngomobile.NewStringArray(addr),
 				RPCTimeout:        c.config.WsHandshakeTimeout,
@@ -642,7 +650,11 @@ func (c *Client) connectToNode(node *Node) error {
 			return ErrConnectFailed
 		}
 	} else {
-		wsAddr := (&url.URL{Scheme: "ws", Host: node.Addr}).String()
+		scheme := "ws"
+		if c.config.WSS {
+			scheme = "wss"
+		}
+		wsAddr := (&url.URL{Scheme: scheme, Host: node.Addr}).String()
 		dialer := &websocket.Dialer{
 			NetDialContext: c.config.WsDialContext,
 			Proxy:          http.ProxyFromEnvironment,
@@ -796,7 +808,11 @@ func (c *Client) connect(maxRetries int, node *Node) error {
 					continue
 				}
 			} else {
-				node, err = GetWsAddr(c.Address(), c.config)
+				if c.config.WSS {
+					node, err = GetWssAddr(c.Address(), c.config)
+				} else {
+					node, err = GetWsAddr(c.Address(), c.config)
+				}
 				if err != nil {
 					log.Println(err)
 					continue

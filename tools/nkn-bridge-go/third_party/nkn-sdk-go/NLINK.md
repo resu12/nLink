@@ -10,3 +10,11 @@ The bridge's version-specific `replace` builds **this source**, so the upstream
 checksum alone does not verify local modifications. Review those against the
 import commit, and retain the license when packaging. Do not select this
 replacement in the Tuna sidecar.
+
+## nLink modifications since `afc00e99`
+
+- `config.go`, `client.go`: opt into paired `getwssaddr` / `wss` with
+  ordinary certificate validation, including HTTPS for a returned node RPC.
+  The caller still selects the seed RPC independently.
+- `client.go`: let the reconnect worker exit on initial connection failure
+  when the SDK cannot return a client to its owner.

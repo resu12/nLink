@@ -1,3 +1,4 @@
+// Modified by nLink: optional WSS discovery for the regular bridge.
 package nkn
 
 import (
@@ -36,6 +37,7 @@ var DefaultStunServerAddr = []string{
 
 // ClientConfig is the client configuration.
 type ClientConfig struct {
+	WSS                     bool                     // Use getwssaddr and a certificate-verified WebSocket.
 	SeedRPCServerAddr       *nkngomobile.StringArray // Seed RPC server address that client uses to find its node and make RPC requests (e.g. get subscribers).
 	RPCTimeout              int32                    // Timeout for each RPC call in millisecond
 	RPCConcurrency          int32                    // If greater than 1, the same rpc request will be concurrently sent to multiple seed rpc nodes
