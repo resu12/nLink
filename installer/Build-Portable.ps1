@@ -473,6 +473,10 @@ $publishArgs = @(
     "/p:EnableCompressionInSingleFile=$singleFileCompressionValue"
 )
 
+if ($BridgeEngine -eq 'Go') {
+    # Keep the pinned assembly and its build intermediates out of ordinary Node builds.
+    $publishArgs += @('--artifacts-path', (Join-Path $repoRoot 'artifacts/go-candidate/dotnet'))
+}
 $publishArgs += @("-o", $canonicalOutAbs)
 
 Write-Host "[nLink] Publishing canonical portable app folder..." -ForegroundColor Cyan
