@@ -32,7 +32,7 @@ func (l *sessionLane) releaseLateCallbacks(t *testing.T, source string) {
 	if err := l.ready(l.addr); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := l.publish(source, "", []byte("late")); ok || err != nil {
+	if ok, err := l.publish.Publish(source, "", []byte("late")); ok || err != nil {
 		t.Fatalf("retired lane %d published or failed", l.channel)
 	}
 }

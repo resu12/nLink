@@ -11,6 +11,43 @@ import (
 	"time"
 )
 
+type countingReceiveLane struct {
+	recordingLane
+	drops uint64
+}
+
+func (l *countingReceiveLane) TakeReceiveDrops() uint64 {
+	n := l.drops
+	l.drops = 0
+	return n
+}
+
+func TestSDKReceiveDropsAreDiagnosticOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out, diagnostics bytes.Buffer
+		b := newBridge(&out, bufferSink{&diagnostics}, nil)
+		b.sdkName = "test-sdk"
+		media := &countingReceiveLane{drops: 2}
+		control := new(countingReceiveLane)
+		b.current = &session{lanes: [3]Lane{control, media, new(recordingLane)}}
+		stop := b.startControlSummaryMonitor()
+		defer stop()
+		time.Sleep(2 * controlSampleWindow)
+		synctest.Wait()
+		if got := diagnostics.String(); got != "SDK receive adapter drops: lane=media count=2\n" {
+			t.Fatalf("unexpected diagnostics over two windows: %q", got)
+		}
+		control.drops = 1
+		requireOK(t, b.closeSession())
+		if diagnostics.String() != "SDK receive adapter drops: lane=media count=2\nSDK receive adapter drops: lane=control count=1\n" {
+			t.Fatal("retirement lost or repeated drops")
+		}
+		if bytes.Count(out.Bytes(), []byte{'\n'}) != 2 || bytes.Count(out.Bytes(), []byte("bridge_control_send_summary")) != 2 {
+			t.Fatalf("unexpected protocol output: %s", &out)
+		}
+	})
+}
+
 func TestSDKFallbackOwnsReadinessBeforeProgressWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var out bytes.Buffer

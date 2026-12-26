@@ -113,7 +113,15 @@ func (w *controlSendWindow) take() record {
 }
 
 func (b *bridge) startControlSummaryMonitor() func() {
-	return b.startSummaryMonitor(controlSampleWindow, b.controlWindow.take)
+	return b.startSummaryMonitor(controlSampleWindow, func() record {
+		if b.sdkName != "" {
+			b.lockPublication()
+			current := b.current
+			b.unlockPublication()
+			b.reportReceiveDrops(current)
+		}
+		return b.controlWindow.take()
+	})
 }
 
 func (b *bridge) startSummaryMonitor(window time.Duration, take func() record) func() {

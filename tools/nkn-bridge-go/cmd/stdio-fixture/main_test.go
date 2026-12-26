@@ -533,7 +533,7 @@ func TestControlReleasePublishesOnlyItsHeldEchoBeforeReturning(t *testing.T) {
 	_ = makeLane("peer-media")
 	bulk := makeLane("peer-bulk")
 	var seen []string
-	err := bulk.Start(func(string) error { return nil }, func(src, _ string, data []byte) (bool, error) {
+	err := bulk.Start(func(string) error { return nil }, func(src, _ string, data []byte, _ time.Time) (bool, error) {
 		seen = append(seen, src+":"+string(data))
 		return true, nil
 	}, nil)
@@ -713,15 +713,15 @@ func checkFanoutRetryAtReconnect(t *testing.T, boundary string) {
 			allow := make(chan struct{})
 			release = func() { close(allow) }
 			publish := old.message
-			old.message = func(src, topic string, data []byte) (bool, error) {
+			old.message = func(src, topic string, data []byte, arrived time.Time) (bool, error) {
 				if src != "bulk-fanout-call.fixture" {
-					return publish(src, topic, data)
+					return publish(src, topic, data, arrived)
 				}
 				atMarker = true
 				if boundary == "before-publication" {
 					<-allow
 				}
-				published, err := publish(src, topic, data)
+				published, err := publish(src, topic, data, arrived)
 				if boundary == "after-publication" {
 					<-allow
 				}
@@ -777,7 +777,7 @@ func TestControlReleaseDoesNotOvertakeMediaEntryPublication(t *testing.T) {
 		control, media := makeLane("peer"), makeLane("peer-media")
 		entered, allow := make(chan struct{}), make(chan struct{})
 		var seen []string
-		err := media.Start(func(string) error { return nil }, func(src, _ string, _ []byte) (bool, error) {
+		err := media.Start(func(string) error { return nil }, func(src, _ string, _ []byte, _ time.Time) (bool, error) {
 			if src == "entered-media.fixture" {
 				close(entered)
 				<-allow

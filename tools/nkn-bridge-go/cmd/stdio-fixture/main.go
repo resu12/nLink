@@ -114,7 +114,7 @@ type roundRobinLane struct{ *fixtureLane }
 func (l *roundRobinLane) ReadyClientIDs() []string { return []string{"sub-2", "", "sub-10"} }
 
 func (l *roundRobinLane) publishCall(source string, args []byte) error {
-	published, err := l.message(source, "", args)
+	published, err := l.message.Publish(source, "", args)
 	if err == nil && !published {
 		return errors.New("fixture lane closed")
 	}

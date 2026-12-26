@@ -234,10 +234,10 @@ func NewMultiClientContext(parent context.Context, account *Account, baseIdentif
 						}
 					} else {
 						cacheKey := string(msg.MessageID)
-						if _, ok := m.msgCache.Get(cacheKey); ok {
+						// Duplicate copies can arrive concurrently on different sockets.
+						if err := m.msgCache.Add(cacheKey, nil, cache.DefaultExpiration); err != nil {
 							continue
 						}
-						m.msgCache.Set(cacheKey, nil, cache.DefaultExpiration)
 
 						msg.Src, _ = removeIdentifier(msg.Src)
 						if msg.NoReply {

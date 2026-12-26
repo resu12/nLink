@@ -25,3 +25,5 @@ replacement in the Tuna sidecar.
 - `client.go`, `multiclient.go`, `error.go`: expose registered subclients
   and signal readiness changes. Bind registration, challenges, reconnects
   and writes to the original socket. Snapshot the node RPC across reconnect.
+- `multiclient.go`: claim each received message ID atomically across
+  subclients, before publication to the existing SDK queue.

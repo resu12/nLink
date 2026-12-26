@@ -60,7 +60,7 @@ func (l *drainLane) Start(ready func(string) error, publish stdio.MessageCallbac
 	l.workers.Go(func() {
 		for msg := range l.queue {
 			// The bridge callback, not the connect ID, owns session admission.
-			ok, err := publish(msg.Src, "", msg.Data)
+			ok, err := publish.Publish(msg.Src, "", msg.Data)
 			if err != nil {
 				l.t.Error(err)
 			}
@@ -373,7 +373,7 @@ func checkDrain(t *testing.T, index int, lane sendVector, action string, pattern
 			diag.Reset()
 			source := "peer." + v.PublicKey
 			probe := []byte{0, '\n', 0xff}
-			ok, err := control.publish(source, "", probe)
+			ok, err := control.publish.Publish(source, "", probe)
 			if err != nil || !ok || !bytes.Equal(out.Bytes(), drainFrame(0, source, probe)) {
 				t.Fatal("control publication failed after optional lane loss")
 			}

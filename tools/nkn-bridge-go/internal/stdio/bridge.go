@@ -19,7 +19,7 @@ import (
 
 // MessageCallback reports whether an incoming message was written to stdout.
 // A retired session's callback returns (false, nil); this is not a send receipt.
-type MessageCallback func(source, topic string, data []byte) (published bool, err error)
+type MessageCallback func(source, topic string, data []byte, arrived time.Time) (published bool, err error)
 
 // LaneConfig belongs to one RPC attempt, not the lifetime of the process.
 type LaneConfig struct {
@@ -34,9 +34,15 @@ type LaneConfig struct {
 type LaneFactory func(LaneConfig) Lane
 type BindIdentity func(seed []byte) (LaneFactory, error)
 
+// Publish timestamps an immediate callback. A buffered SDK reader passes
+// the original observation directly instead, before waiting for stdout.
+func (m MessageCallback) Publish(source, topic string, data []byte) (bool, error) {
+	return m(source, topic, data, time.Now())
+}
+
 // Observe ignores retired messages but preserves publication errors.
 func (m MessageCallback) Observe(source, topic string, data []byte) error {
-	_, err := m(source, topic, data)
+	_, err := m.Publish(source, topic, data)
 	return err
 }
 
@@ -315,6 +321,19 @@ func (b *bridge) finishLosses() {
 	}
 }
 
+func (b *bridge) reportReceiveDrops(s *session) {
+	if s == nil {
+		return
+	}
+	for i, lane := range s.lanes {
+		if counter, ok := lane.(interface{ TakeReceiveDrops() uint64 }); ok {
+			if dropped := counter.TakeReceiveDrops(); dropped != 0 {
+				_ = b.diagnostic("SDK receive adapter drops: lane=%s count=%d\n", channels[i], dropped)
+			}
+		}
+	}
+}
+
 func (b *bridge) closeSession() error {
 	s := b.current
 	if b.input != nil && b.input.rpcFallback != nil {
@@ -365,6 +384,7 @@ func (b *bridge) closeSession() error {
 		if s.bulk != nil {
 			s.bulk.workers.Wait()
 		}
+		b.reportReceiveDrops(s)
 	}
 	if retirement != nil {
 		// Backpressure can delay the replacement ACK, but must not delay lane cleanup.
@@ -596,12 +616,8 @@ func (b *bridge) startAttempt(c command, attempt int) error {
 			// A same-process reconnect must clear the adapter's old backpressure
 			// before it will submit the first media frame to this session.
 			return b.mediaStateLocked(&s.media, 0)
-		}, func(source, topic string, data []byte) (bool, error) {
+		}, func(source, topic string, data []byte, arrived time.Time) (bool, error) {
 			directMedia := i == 1 && topic == ""
-			var arrived time.Time
-			if b.transportHealth != nil || directMedia {
-				arrived = time.Now() // Callback arrival, before waiting for stdout.
-			}
 			if !b.lockSessionPublication(s) {
 				return false, nil
 			}
