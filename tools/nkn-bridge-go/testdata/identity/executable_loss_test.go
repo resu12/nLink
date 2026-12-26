@@ -72,3 +72,33 @@ func TestBridgeExecutableLaneLoss(t *testing.T) {
 		t.Fatal("unexpected further loss notice")
 	}
 }
+
+func TestBridgeExecutableCallbackBrokenOutput(t *testing.T) {
+	v, _, pub, priv := sdkSendKeys(t)
+	a, _ := identitySeeds()
+	node := newLocalNode(t, v.PublicKeyB)
+	p := startBridge(t)
+	lanes := node.connect(t, p, "callback", "owner", v.PublicKey, a)
+	// Leave an unfinished input record on the inherited pipe. Only an
+	// asynchronous writer can notice stdout loss; the parent doesn't send
+	// another command or close stdin to rescue the process.
+	p.write(t, []byte(`{"cmd":"pi`))
+	peer := "peer." + v.PublicKeyB
+	msg := &payloads.Payload{MessageId: bytes.Repeat([]byte{9}, 8), Data: bytes.Repeat([]byte{7}, 64*1024), NoReply: true}
+	if err := lanes[0][0].WriteMessage(websocket.BinaryMessage, encryptedInbound(t, peer, msg, pub, priv)); err != nil {
+		t.Fatal(err)
+	}
+	// Observe the SDK callback's binary output before breaking the pipe.
+	p.event(t, "binary")
+	header := make([]byte, 16)
+	if _, err := io.ReadFull(p.out, header); err != nil || !bytes.Equal(header, drainFrame(0, peer, msg.Data)[:16]) {
+		t.Fatal("expected control payload header")
+	}
+	if err := p.stdout.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.cmd.Wait(); err == nil || p.cmd.ProcessState.ExitCode() != 1 || p.stderr.String() != "Bridge stream failed.\n" {
+		t.Fatal("asynchronous stdout loss did not terminate with the fixed diagnostic")
+	}
+	assertRetired(t, lanes)
+}
