@@ -2,6 +2,9 @@ module github.com/resu12/nlink/tools/nkn-bridge-go
 
 go 1.25
 
+// Keep bridge-only transport hooks out of the paid sidecar.
+replace github.com/nknorg/nkn-sdk-go v1.4.8 => ./third_party/nkn-sdk-go
+
 require (
 	github.com/nknorg/nkn-sdk-go v1.4.8
 	github.com/nknorg/nkngomobile v0.0.0-20220615081414-671ad1afdfa9

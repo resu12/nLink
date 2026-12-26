@@ -1,0 +1,12 @@
+# Regular bridge SDK source
+
+This directory is local to the regular bridge. Its import commit contains
+the unmodified runtime sources, protobuf definitions, module declaration and
+[Apache-2.0 license](LICENSE) from `github.com/nknorg/nkn-sdk-go` v1.4.8.
+No examples, tooling or other modules are vendored here.
+
+Upstream module checksum: `h1:FDrciYYJNQ4gKkAVw/N6cL4JcLVYDzi1UofjXFJL3fw=`.
+The bridge's version-specific `replace` builds **this source**, so the upstream
+checksum alone does not verify local modifications. Review those against the
+import commit, and retain the license when packaging. Do not select this
+replacement in the Tuna sidecar.
