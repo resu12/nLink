@@ -9,6 +9,30 @@ namespace NLink.SmokeTests;
 public sealed class WindowsBridgeLifetimeTests
 {
     [Fact]
+    public void BridgeBundleManifest_NodeLaunchUsesTheVerifiedScriptEvenIfAnExeIsPresent()
+    {
+        var dir = Directory.CreateTempSubdirectory("nlink-node-selection-");
+        try
+        {
+            var script = Path.Combine(dir.FullName, "index.js");
+            var node = Path.Combine(dir.FullName, "node.exe");
+            File.WriteAllText(script, "console.log('test');");
+            File.WriteAllText(Path.Combine(dir.FullName, GoBridgeBundle.ExecutableName), "unused");
+            WriteBridgeManifest(script);
+            var bundle = BridgeBundleIdentity.Load(script);
+            Assert.False(bundle.IsGo);
+            Assert.False(bundle.HasMismatch);
+            var start = BridgeSupervisor.CreateStartInfo(bundle, () => node);
+            Assert.Equal(node, start.FileName);
+            Assert.Equal(script, Assert.Single(start.ArgumentList));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void BridgeBundleManifest_LoadFromBuiltBundle_MatchesScriptHashAndCapabilities()
     {
         var bundleDir = TryFindBridgeBundleDirectory();
@@ -299,6 +323,7 @@ public sealed class WindowsBridgeLifetimeTests
         Directory.CreateDirectory(tempDir);
         var scriptPath = Path.Combine(tempDir, "hung-bridge.js");
         File.WriteAllText(scriptPath, "setInterval(() => {}, 1000);");
+        WriteBridgeManifest(scriptPath);
 
         var logs = new List<string>();
         var supervisor = new BridgeSupervisor(
@@ -312,7 +337,6 @@ public sealed class WindowsBridgeLifetimeTests
                 GetBridgeBundleIdentity = () => null,
             },
             resolveNodePath: () => nodePath,
-            resolveBridgePath: () => scriptPath,
             onStdoutJsonLineAsync: (_, _) => Task.CompletedTask,
             onStdoutBinaryFrameAsync: (_, _) => Task.CompletedTask,
             onStderrLineAsync: (_, _, _, _) => Task.CompletedTask,
@@ -324,7 +348,7 @@ public sealed class WindowsBridgeLifetimeTests
 
         try
         {
-            await supervisor.EnsureStartedAsync(CancellationToken.None);
+            await supervisor.EnsureStartedAsync(BridgeBundleIdentity.Load(scriptPath), CancellationToken.None);
             var pid = supervisor.CurrentPid;
             Assert.NotNull(pid);
 
@@ -372,6 +396,15 @@ public sealed class WindowsBridgeLifetimeTests
 
     private static string? TryFindBridgeBundleDirectory()
     {
+        var reference = Environment.GetEnvironmentVariable("NLINK_BRIDGE_RUNTIME_DIR");
+        if (!string.IsNullOrWhiteSpace(reference) && Environment.GetEnvironmentVariable("NLINK_TEST_NODE_SHA256") is not null)
+        {
+            GoSdkTestRelay.Pinned(Path.Combine(reference, "node.exe"), "NLINK_TEST_NODE_SHA256");
+            Assert.True(File.Exists(Path.Combine(reference, "index.js")));
+            Assert.True(File.Exists(Path.Combine(reference, "bridge-manifest.json")));
+            return reference;
+        }
+
         var current = new DirectoryInfo(AppContext.BaseDirectory);
         for (var i = 0; i < 12 && current is not null; i++, current = current.Parent)
         {
@@ -447,6 +480,7 @@ public sealed class WindowsBridgeLifetimeTests
             {
               "manifestVersion": 1,
               "appVersion": "0.5.4-test",
+              "runtime": "win-x64",
               "buildTimestampUtc": "2026-04-13T00:00:00.0000000Z",
               "bridgeScriptSha256": "{{bridgeScriptSha256}}",
               "nodeVersion": "v24.13.1",

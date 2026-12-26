@@ -406,7 +406,15 @@ internal sealed class RealNknClientAdapter : INknClient, IBridgeProcessRunner, I
     internal event EventHandler<BridgeScreenShareQueueStateChangedEventArgs>? ScreenShareQueueStateChanged;
 
     public RealNknClientAdapter(NknIdentity identity, NknTransportOptions options)
+        : this(identity, options, GoBridgeBundle.Packaged)
     {
+    }
+
+    private readonly GoBridgeBundle? goBridge;
+
+    internal RealNknClientAdapter(NknIdentity identity, NknTransportOptions options, GoBridgeBundle? goBridge)
+    {
+        this.goBridge = goBridge;
         this.identity = identity ?? throw new ArgumentNullException(nameof(identity));
         this.options = options ?? throw new ArgumentNullException(nameof(options));
         address = identity.Address;
@@ -423,7 +431,6 @@ internal sealed class RealNknClientAdapter : INknClient, IBridgeProcessRunner, I
                 GetBridgeBundleIdentity = GetBridgeBundleIdentity,
             },
             resolveNodePath: ResolveNodeExecutablePath,
-            resolveBridgePath: ResolveBridgeScriptPath,
             onStdoutJsonLineAsync: (line, _) =>
             {
                 protocolClient!.HandleStdoutJsonLine(line);
@@ -5887,8 +5894,7 @@ internal sealed class RealNknClientAdapter : INknClient, IBridgeProcessRunner, I
     private async Task EnsureProcessStartedAsync(CancellationToken ct)
     {
         var identity = RefreshAndLogBridgeBundleIdentity();
-        BridgeBundleStartupGuard.EnsureTrustedForStartup(identity, Log, RecordBridgeFailure);
-        await bridgeSupervisor.EnsureStartedAsync(ct).ConfigureAwait(false);
+        await bridgeSupervisor.EnsureStartedAsync(identity, ct).ConfigureAwait(false);
         lock (gate)
         {
             connectAttempts.ResetPendingReadyForNewProcessStart();
@@ -7085,8 +7091,9 @@ internal sealed class RealNknClientAdapter : INknClient, IBridgeProcessRunner, I
 
     private BridgeBundleIdentity RefreshAndLogBridgeBundleIdentity()
     {
-        var bridgePath = ResolveBridgeScriptPath();
-        var identity = BridgeBundleIdentity.Load(bridgePath);
+        var identity = goBridge is null
+            ? BridgeBundleIdentity.Load(ResolveBridgeScriptPath())
+            : BridgeBundleIdentity.Load(goBridge);
         lock (gate)
         {
             bridgeBundleIdentity = identity;

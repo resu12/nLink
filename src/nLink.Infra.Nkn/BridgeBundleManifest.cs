@@ -1,8 +1,25 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace NLink.Infra.Nkn;
+
+internal sealed record GoBridgeBundle(string DirectoryPath, string Sha256)
+{
+    public const string ExecutableName = "nkn-bridge.exe";
+
+    public static GoBridgeBundle? Packaged { get; } = FromBuild();
+
+    private static GoBridgeBundle? FromBuild()
+    {
+        var pin = typeof(GoBridgeBundle).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .SingleOrDefault(a => a.Key == "NLinkGoBridgeSha256");
+        return pin is null ? null : new GoBridgeBundle(
+            Path.Combine(AppContext.BaseDirectory, "bridge", "win-x64"), pin.Value ?? "");
+    }
+}
 
 internal sealed class BridgeBundleManifest
 {
@@ -17,6 +34,18 @@ internal sealed class BridgeBundleManifest
 
     [JsonPropertyName("bridgeScriptSha256")]
     public string? BridgeScriptSha256 { get; init; }
+
+    [JsonPropertyName("runtime")]
+    public string? Runtime { get; init; }
+
+    [JsonPropertyName("engine")]
+    public string? Engine { get; init; }
+
+    [JsonPropertyName("bridgeExecutableSha256")]
+    public string? BridgeExecutableSha256 { get; init; }
+
+    [JsonPropertyName("goVersion")]
+    public string? GoVersion { get; init; }
 
     [JsonPropertyName("nodeVersion")]
     public string? NodeVersion { get; init; }
@@ -48,8 +77,10 @@ internal sealed class BridgeBundleIdentity
         string? manifestScriptSha256,
         string? nodeVersion,
         bool ownerPidWatchdog,
-        bool killOnCloseJob)
+        bool killOnCloseJob,
+        bool isGo)
     {
+        IsGo = isGo;
         BridgeScriptPath = bridgeScriptPath;
         ManifestPath = manifestPath;
         ActualScriptSha256 = actualScriptSha256;
@@ -65,6 +96,7 @@ internal sealed class BridgeBundleIdentity
     }
 
     public string BridgeScriptPath { get; }
+    public bool IsGo { get; }
 
     public string ManifestPath { get; }
 
@@ -90,13 +122,28 @@ internal sealed class BridgeBundleIdentity
 
     public bool HasMismatch => !string.Equals(ManifestStatus, "ok", StringComparison.Ordinal);
 
-    public static BridgeBundleIdentity Load(string bridgeScriptPath)
+    public static BridgeBundleIdentity Load(string bridgeScriptPath) => Load(bridgeScriptPath, null);
+
+    public static BridgeBundleIdentity Load(GoBridgeBundle bundle)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            throw new PlatformNotSupportedException("The Go bridge requires Windows x64.");
+        if (!Path.IsPathFullyQualified(bundle.DirectoryPath))
+            throw new InvalidOperationException("The Go bridge requires an absolute package directory.");
+
+        return Load(Path.Combine(bundle.DirectoryPath, GoBridgeBundle.ExecutableName), bundle.Sha256 ?? "");
+    }
+
+    private static BridgeBundleIdentity Load(string bridgeScriptPath, string? goPin)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(bridgeScriptPath);
 
         var resolvedScriptPath = Path.GetFullPath(bridgeScriptPath);
         var manifestPath = Path.Combine(Path.GetDirectoryName(resolvedScriptPath) ?? Environment.CurrentDirectory, "bridge-manifest.json");
-        var actualScriptSha256 = ComputeSha256Hex(resolvedScriptPath);
+        var isGo = goPin is not null;
+        var actualScriptSha256 = "";
+        if (isGo && !File.Exists(resolvedScriptPath))
+            return InvalidGo("executable_missing");
 
         if (!File.Exists(manifestPath))
         {
@@ -114,9 +161,10 @@ internal sealed class BridgeBundleIdentity
 
         try
         {
+            actualScriptSha256 = ComputeSha256Hex(resolvedScriptPath);
             var manifest = JsonSerializer.Deserialize<BridgeBundleManifest>(
                 File.ReadAllText(manifestPath),
-                new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                isGo ? JsonSerializerOptions.Default : new JsonSerializerOptions(JsonSerializerDefaults.Web));
 
             if (manifest is null)
             {
@@ -132,13 +180,28 @@ internal sealed class BridgeBundleIdentity
                     killOnCloseJob: false);
             }
 
-            var manifestScriptSha256 = NormalizeHash(manifest.BridgeScriptSha256);
+            var manifestScriptSha256 = NormalizeHash(isGo ? manifest.BridgeExecutableSha256 : manifest.BridgeScriptSha256);
             var ownerPidWatchdog = manifest.Capabilities?.OwnerPidWatchdog ?? false;
             var killOnCloseJob = manifest.Capabilities?.KillOnCloseJob ?? false;
 
-            if (manifest.ManifestVersion <= 0 ||
-                string.IsNullOrWhiteSpace(manifestScriptSha256) ||
-                string.IsNullOrWhiteSpace(manifest.NodeVersion))
+            if (isGo)
+            {
+                var dir = Path.GetDirectoryName(resolvedScriptPath)!;
+                var version = typeof(GoBridgeBundle).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+                if (manifest.ManifestVersion != 2 || manifest.Engine != "go" || manifest.Runtime != "win-x64" ||
+                    string.IsNullOrWhiteSpace(manifest.GoVersion) || string.IsNullOrWhiteSpace(version) ||
+                    manifest.AppVersion != version.Split('+')[0] || manifest.NodeVersion is not null ||
+                    manifest.BridgeScriptSha256 is not null)
+                    return InvalidGo("go_manifest_invalid");
+                if (File.Exists(Path.Combine(dir, "index.js")) || File.Exists(Path.Combine(dir, "node.exe")))
+                    return InvalidGo("mixed_runtime");
+                if (!string.Equals(actualScriptSha256, goPin, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(actualScriptSha256, manifestScriptSha256, StringComparison.OrdinalIgnoreCase))
+                    return InvalidGo("executable_hash_mismatch");
+            }
+            else if (manifest.ManifestVersion != 1 || manifest.Engine is not null ||
+                manifest.BridgeExecutableSha256 is not null || manifest.GoVersion is not null ||
+                string.IsNullOrWhiteSpace(manifestScriptSha256) || string.IsNullOrWhiteSpace(manifest.NodeVersion))
             {
                 return Create(
                     manifestStatus: "manifest_invalid",
@@ -205,6 +268,9 @@ internal sealed class BridgeBundleIdentity
                 killOnCloseJob: false);
         }
 
+        BridgeBundleIdentity InvalidGo(string reason) =>
+            Create(reason, reason, null, null, null, null, null, false, false);
+
         BridgeBundleIdentity Create(
             string manifestStatus,
             string manifestReason,
@@ -228,12 +294,42 @@ internal sealed class BridgeBundleIdentity
                 manifestScriptSha256: manifestScriptSha256,
                 nodeVersion: nodeVersion,
                 ownerPidWatchdog: ownerPidWatchdog,
-                killOnCloseJob: killOnCloseJob);
+                killOnCloseJob: killOnCloseJob,
+                isGo: isGo);
+        }
+    }
+
+    // Keep Windows write/delete sharing denied from the final hash through Process.Start.
+    internal FileStream? LockGoImageForLaunch()
+    {
+        if (!IsGo)
+            return null;
+        if (HasMismatch || (File.GetAttributes(BridgeScriptPath) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("Untrusted Go bridge image.");
+
+        var image = File.OpenRead(BridgeScriptPath);
+        try
+        {
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(image)), ActualScriptSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Go bridge changed after integrity verification.");
+            return image;
+        }
+        catch
+        {
+            image.Dispose();
+            throw;
         }
     }
 
     public string BuildStructuredLogFields()
     {
+        if (IsGo)
+        {
+            return $"; bridge_runtime=go; manifest_status={ManifestStatus}; manifest_reason={ManifestReason}" +
+                $"; manifest_version={FormatNullableInt(ManifestVersion)}; app_version={FormatNullable(AppVersion)}" +
+                $"; owner_pid_watchdog={FormatBool(OwnerPidWatchdog)}; kill_on_close_job={FormatBool(KillOnCloseJob)}";
+        }
+
         return
             $"; bridge_script_path={BridgeScriptPath}" +
             $"; bridge_manifest_path={ManifestPath}" +

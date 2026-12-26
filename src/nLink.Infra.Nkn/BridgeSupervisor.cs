@@ -12,7 +12,6 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
     private readonly object gate = new();
     private readonly BridgeSupervisorCallbacks callbacks;
     private readonly Func<string> resolveNodePath;
-    private readonly Func<string> resolveBridgePath;
     private readonly Func<string, CancellationToken, Task> onStdoutJsonLineAsync;
     private readonly Func<BridgeBinaryFrame, CancellationToken, Task> onStdoutBinaryFrameAsync;
     private readonly Func<string, string, bool, CancellationToken, Task> onStderrLineAsync;
@@ -37,7 +36,6 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
     public BridgeSupervisor(
         BridgeSupervisorCallbacks callbacks,
         Func<string> resolveNodePath,
-        Func<string> resolveBridgePath,
         Func<string, CancellationToken, Task> onStdoutJsonLineAsync,
         Func<BridgeBinaryFrame, CancellationToken, Task> onStdoutBinaryFrameAsync,
         Func<string, string, bool, CancellationToken, Task> onStderrLineAsync,
@@ -49,7 +47,6 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
     {
         this.callbacks = callbacks;
         this.resolveNodePath = resolveNodePath;
-        this.resolveBridgePath = resolveBridgePath;
         this.onStdoutJsonLineAsync = onStdoutJsonLineAsync;
         this.onStdoutBinaryFrameAsync = onStdoutBinaryFrameAsync;
         this.onStderrLineAsync = onStderrLineAsync;
@@ -139,8 +136,10 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
         }
     }
 
-    public async Task EnsureStartedAsync(CancellationToken ct)
+    public async Task EnsureStartedAsync(BridgeBundleIdentity bundle, CancellationToken ct)
     {
+        BridgeBundleStartupGuard.EnsureTrustedForStartup(bundle, callbacks.Log, callbacks.RecordBridgeFailure);
+        ct.ThrowIfCancellationRequested();
         Process? existing;
         lock (gate)
         {
@@ -162,23 +161,7 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
             }
         }
 
-        var bridgePath = resolveBridgePath();
-        var nodePath = resolveNodePath();
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = nodePath,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(bridgePath) ?? Environment.CurrentDirectory,
-        };
-
-        startInfo.ArgumentList.Add(bridgePath);
-        ScrubUnsafeBridgeEnvironment(startInfo.Environment);
-        startInfo.Environment["NLINK_BRIDGE_OWNER_PID"] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var startInfo = CreateStartInfo(bundle, resolveNodePath);
 
         var newProcess = new Process
         {
@@ -187,9 +170,10 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
         };
         newProcess.Exited += OnBridgeProcessExited;
 
-        if (!newProcess.Start())
+        using (bundle.LockGoImageForLaunch())
         {
-            throw new InvalidOperationException("Failed to start NKN bridge process.");
+            if (!newProcess.Start())
+                throw new InvalidOperationException("Failed to start NKN bridge process.");
         }
 
         ct.ThrowIfCancellationRequested();
@@ -235,7 +219,29 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
             ExitReasonKind: null,
             ExitReasonText: string.Empty));
 
-        callbacks.Log($"Bridge process started (pid={newProcess.Id}, node={Path.GetFileName(nodePath)}, script={bridgePath})");
+        callbacks.Log(bundle.IsGo
+            ? $"Bridge process started (pid={newProcess.Id}, runtime=go)"
+            : $"Bridge process started (pid={newProcess.Id}, node={Path.GetFileName(startInfo.FileName)}, script={bundle.BridgeScriptPath})");
+    }
+
+    internal static ProcessStartInfo CreateStartInfo(BridgeBundleIdentity bundle, Func<string> resolveNodePath)
+    {
+        var path = bundle.BridgeScriptPath;
+        var start = new ProcessStartInfo
+        {
+            FileName = bundle.IsGo ? path : resolveNodePath(),
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            WorkingDirectory = Path.GetDirectoryName(path)!,
+        };
+        if (!bundle.IsGo)
+            start.ArgumentList.Add(path);
+        ScrubUnsafeBridgeEnvironment(start.Environment);
+        start.Environment["NLINK_BRIDGE_OWNER_PID"] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return start;
     }
 
     private static long NextProcessEpoch(long current)

@@ -10,6 +10,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- A Go candidate is an explicit build choice, never selected by a file on disk. -->
+    <AssemblyMetadata Include="NLinkGoBridgeSha256" Value="$(NLinkGoBridgeSha256)" Condition="'$(NLinkGoBridgeSha256)' != ''" />
     <ProjectReference Include="..\nLink.Core\nLink.Core.csproj" />
   </ItemGroup>
 
