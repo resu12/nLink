@@ -26,6 +26,7 @@ import (
 	"github.com/nknorg/nkn-sdk-go/payloads"
 	"github.com/nknorg/nkn/v2/crypto/ed25519"
 	"github.com/nknorg/nkn/v2/pb"
+	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/sdk"
 	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/stdio"
 	"golang.org/x/crypto/nacl/box"
 )
@@ -57,9 +58,7 @@ func (l *sdkSendLane) BeginDirectSend(dst string, data []byte, noReply bool) (fu
 	if !noReply {
 		return nil, errors.New("bridge omitted noReply")
 	}
-	// The SDK returns an OnMessage even for NoReply; never wait on it.
-	_, err := l.client.Send(nkn.NewStringArray(dst), data, &nkn.MessageConfig{NoReply: noReply})
-	return nil, err
+	return nil, sdk.Send(l.client, nkn.NewStringArray(dst), data)
 }
 
 func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id, nodeKey string, subClients int) (*nkn.MultiClient, []*websocket.Conn) {

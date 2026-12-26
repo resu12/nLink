@@ -39,6 +39,8 @@ func TestSDKPublishCommand(t *testing.T) {
 			switch q.Topic {
 			case "empty":
 				return page
+			case "malformed":
+				return map[string]any{"subscribers": []int{1}}
 			case "failed":
 				if q.Offset != 0 {
 					return nil
@@ -72,7 +74,7 @@ func TestSDKPublishCommand(t *testing.T) {
 
 		var commands bytes.Buffer
 		enc := json.NewEncoder(&commands)
-		for i, id := range []string{"empty", "failed", "pending"} {
+		for i, id := range []string{"empty", "malformed", "failed", "pending"} {
 			payload := data
 			if id != "pending" {
 				payload = []byte{byte(i + 1)}
@@ -87,7 +89,7 @@ func TestSDKPublishCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		want := []query{{"empty", 0, 1000, true}, {"failed", 0, 1000, true}, {"failed", 1000, 1000, false}, {"pending", 0, 1000, true}}
+		want := []query{{"empty", 0, 1000, true}, {"malformed", 0, 1000, true}, {"failed", 0, 1000, true}, {"failed", 1000, 1000, false}, {"pending", 0, 1000, true}}
 		if !slices.Equal(lookups, want) || len(writes.packet) != 0 {
 			t.Error("unexpected subscriber lookup or early packet")
 		}
@@ -99,7 +101,7 @@ func TestSDKPublishCommand(t *testing.T) {
 				t.Errorf("unexpected reply for %s", want.ID)
 			}
 		}
-		for _, id := range []string{"empty", "failed"} {
+		for _, id := range []string{"empty", "malformed", "failed"} {
 			read(reply{Event: "error", Cmd: "publish", ID: id, Reason: "publish failed."})
 		}
 		if output.Len() != 0 {

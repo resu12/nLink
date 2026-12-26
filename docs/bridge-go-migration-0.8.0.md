@@ -305,12 +305,13 @@ Two conflicting pairs, odd-length hex, non-hex input and Base64 decoding to zero
 
 For both 31-byte hex and 33-byte Base64 inputs, `rpc_preflight` and `rpc_selected` (A) preceded the SDK size error. The next health summary reported the rejected attempt’s connect ID, RPC A, both matching keys, `initial` stage and `ready_emitted=0`. Only then did the tests submit a valid connect, which selected B and became ready.
 
-Node uses the SDK’s real `Key` and `MultiClient` with a key-only client in place of transport. Go’s opt-in `RunIdentityFixture` passes the decoded bytes to `nkn.NewAccount` and binds the public key to all three lanes using the same address builder as `NewMultiClient`, without starting it. This does not test production credential storage or network readiness. To repeat with the locked Node dependencies installed locally and the pinned Go modules cached, run Node then Go from the repository root. The test-only workspace reuses the sidecar’s SDK pin without changing the bridge module.
+Node uses the SDK’s real `Key` and `MultiClient` with a key-only client in place of transport. Go’s opt-in `RunIdentityFixture` passes the decoded bytes to `nkn.NewAccount` and binds the public key to all three lanes using the same address builder as `NewMultiClient`, without starting it. This does not test production credential storage or network readiness. To repeat with the locked Node dependencies installed locally and the pinned Go modules cached, run Node then Go from the repository root. The regular bridge now pins SDK v1.4.8 in its own [module](../tools/nkn-bridge-go/go.mod); the fixtures use that same pin without the Tuna workspace.
 
 ```powershell
 node tools/nkn-bridge-go/testdata/identity/node.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
+$env:GOWORK = 'off'
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -run '^TestSDKIdentity$' .
 
 # Delayed bulk callback: both bridges must wait for B.
@@ -326,7 +327,7 @@ Both senders used `noReply=true` and registered no reply waiter. Node SDK 1.3.6 
 node tools/nkn-bridge-go/testdata/identity/send.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
-$env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
+$env:GOWORK = 'off'
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKSendParity$' .
 ```
 
@@ -358,7 +359,7 @@ Normal release produced A → B → C, then fresh E with exact source and bytes.
 node tools/nkn-bridge-go/testdata/identity/receive.cjs
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
-$env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
+$env:GOWORK = 'off'
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(ACK|Overlap|Saturation)$' .
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout=20s -v -run '^TestSDKReceive(Drain|Overflow|Burst|Retry|FreshID)$' .
 ```
@@ -380,7 +381,7 @@ With the Go modules cached and the Core test project built in Release, run the 1
 ```powershell
 $env:GOPROXY = 'off'
 $env:GOTOOLCHAIN = 'local'
-$env:GOWORK = (Resolve-Path 'tools/nkn-bridge-go/testdata/identity/go.work').Path
+$env:GOWORK = 'off'
 New-Item -ItemType Directory -Force artifacts/bridge-go | Out-Null
 go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -c -o ../../../../artifacts/bridge-go/sdk-chat.test.exe .
 if ($LASTEXITCODE) { throw 'SDK fixture build failed' }

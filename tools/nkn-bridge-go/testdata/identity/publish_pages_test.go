@@ -3,11 +3,11 @@ package identity
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -16,39 +16,16 @@ import (
 	"github.com/golang/protobuf/proto"
 	nkn "github.com/nknorg/nkn-sdk-go"
 	"github.com/nknorg/nkn/v2/pb"
+	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/sdk"
 	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/stdio"
 )
 
-// Fixture-only alternative to v1.4.8 Publish: inspect each returned page,
-// request pending subscriptions only once and send only after all lookups.
 type pagedPublisher struct{ client *nkn.MultiClient }
 
 var _ stdio.Publisher = pagedPublisher{}
 
 func (p pagedPublisher) Publish(topic string, data []byte, txPool bool) error {
-	limit := int(nkn.GetDefaultMessageConfig().Limit)
-	var confirmed, pending []string
-	for offset := 0; ; offset += limit {
-		includePending := txPool && offset == 0
-		page, err := p.client.GetSubscribers(topic, offset, limit, false, includePending, nil)
-		if err != nil {
-			return err
-		}
-		if includePending {
-			pending = slices.Collect(maps.Keys(page.SubscribersInTxPool.Map()))
-		}
-		current := page.Subscribers.Map()
-		confirmed = slices.AppendSeq(confirmed, maps.Keys(current))
-		if len(current) < limit {
-			break
-		}
-	}
-	destinations := append(confirmed, pending...)
-	if len(destinations) == 0 {
-		return nkn.ErrNoDestination
-	}
-	_, err := p.client.Send(nkn.NewStringArray(destinations...), data, &nkn.MessageConfig{NoReply: true})
-	return err
+	return sdk.Publish(context.Background(), p.client, topic, data, txPool)
 }
 
 // Characterize the pinned SDK before using Publish in a bridge. With a full
