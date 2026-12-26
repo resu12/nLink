@@ -31,7 +31,7 @@ func startBridge(t *testing.T) *bridgeChild {
 	return startBridgeWithStderr(t, nil)
 }
 
-func startBridgeWithStderr(t *testing.T, stderr io.Writer) *bridgeChild {
+func pinnedBridgePath(t *testing.T) string {
 	t.Helper()
 	pin := os.Getenv("NLINK_TEST_GO_BRIDGE_SHA256")
 	if pin == "" {
@@ -49,6 +49,12 @@ func startBridgeWithStderr(t *testing.T, stderr io.Writer) *bridgeChild {
 	if err != nil || !strings.EqualFold(fmt.Sprintf("%x", sha256.Sum256(image)), pin) {
 		t.Fatal("missing or mismatched Go bridge executable")
 	}
+	return path
+}
+
+func startBridgeWithStderr(t *testing.T, stderr io.Writer) *bridgeChild {
+	t.Helper()
+	path := pinnedBridgePath(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	p := &bridgeChild{cmd: exec.CommandContext(ctx, path)}
@@ -57,6 +63,7 @@ func startBridgeWithStderr(t *testing.T, stderr io.Writer) *bridgeChild {
 		stderr = &p.stderr
 	}
 	p.cmd.Stderr = stderr
+	var err error
 	p.in, err = p.cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

@@ -326,25 +326,7 @@ public sealed class WindowsBridgeLifetimeTests
         WriteBridgeManifest(scriptPath);
 
         var logs = new List<string>();
-        var supervisor = new BridgeSupervisor(
-            callbacks: new BridgeSupervisorCallbacks
-            {
-                Log = logs.Add,
-                SignalDisconnected = _ => { },
-                OnUnexpectedExitDetected = _ => { },
-                RecordBridgeFailure = (_, _) => { },
-                EmitBridgeLifecycle = _ => { },
-                GetBridgeBundleIdentity = () => null,
-            },
-            resolveNodePath: () => nodePath,
-            onStdoutJsonLineAsync: (_, _) => Task.CompletedTask,
-            onStdoutBinaryFrameAsync: (_, _) => Task.CompletedTask,
-            onStderrLineAsync: (_, _, _, _) => Task.CompletedTask,
-            getCleanupReasonPrefix: () => "test",
-            isDisposed: () => false,
-            isShuttingDown: () => true,
-            getReliabilityModeHint: () => "Helper",
-            getCurrentUptimeMs: () => null);
+        var supervisor = CreateShutdownSupervisor(() => nodePath, logs.Add);
 
         try
         {
@@ -353,7 +335,6 @@ public sealed class WindowsBridgeLifetimeTests
             Assert.NotNull(pid);
 
             await supervisor.RequestShutdownAndCleanupAsync(
-                sendShutdownAsync: _ => Task.CompletedTask,
                 CancellationToken.None,
                 shutdownReason: "test_hung_shutdown");
 
@@ -375,6 +356,59 @@ public sealed class WindowsBridgeLifetimeTests
             {
                 // Best-effort test cleanup.
             }
+        }
+    }
+
+    private static BridgeSupervisor CreateShutdownSupervisor(Func<string> resolveNodePath, Action<string> log) =>
+        new(
+            callbacks: new BridgeSupervisorCallbacks
+            {
+                Log = log,
+                SignalDisconnected = _ => { },
+                OnUnexpectedExitDetected = _ => { },
+                RecordBridgeFailure = (_, _) => { },
+                EmitBridgeLifecycle = _ => { },
+                GetBridgeBundleIdentity = () => null,
+            },
+            resolveNodePath: resolveNodePath,
+            onStdoutJsonLineAsync: (_, _) => Task.CompletedTask,
+            onStdoutBinaryFrameAsync: (_, _) => Task.CompletedTask,
+            onStderrLineAsync: (_, _, _, _) => Task.CompletedTask,
+            getCleanupReasonPrefix: () => "test",
+            isDisposed: () => false,
+            isShuttingDown: () => true,
+            getReliabilityModeHint: () => "Helper",
+            getCurrentUptimeMs: () => null);
+
+    [GoBridgeExecutableFact]
+    public async Task GoExecutable_PartialRecordCannotBlockForcedShutdown()
+    {
+        var image = GoSdkTestRelay.Pinned("nkn-bridge.exe", "NLINK_TEST_GO_BRIDGE_SHA256");
+        using var test = new GoBridgeTestBundle(image, Environment.GetEnvironmentVariable("NLINK_TEST_GO_BRIDGE_SHA256"));
+        var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var supervisor = CreateShutdownSupervisor(() => throw new InvalidOperationException("Node fallback"), logs.Enqueue);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await supervisor.EnsureStartedAsync(BridgeBundleIdentity.Load(test.Bundle), deadline.Token);
+            var (writer, process) = supervisor.GetActiveIoOrThrow();
+            using var child = Process.GetProcessById(process.Id);
+            _ = child.Handle;
+            // Keep the child in a partial record so the shutdown line cannot be parsed.
+            var frame = BridgeBinaryProtocol.BuildSendFrame("offline", new byte[4096], NknBridgeChannel.Control);
+            await writer.WriteBinaryFrameAsync(frame[..^4096], deadline.Token);
+            await supervisor.RequestShutdownAndCleanupAsync(deadline.Token, "test_partial")
+                .WaitAsync(TimeSpan.FromSeconds(8));
+
+            Assert.True(child.HasExited);
+            Assert.NotEqual(0, child.ExitCode);
+            Assert.Null(supervisor.CurrentPid);
+            Assert.Single(logs, line => line.Contains("event=bridge_shutdown_force_kill;", StringComparison.Ordinal));
+            Assert.Contains(logs, line => line.Contains("graceful_timed_out=true; force_kill=true", StringComparison.Ordinal));
+        }
+        finally
+        {
+            supervisor.CleanupState();
         }
     }
 

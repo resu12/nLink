@@ -3466,11 +3466,6 @@ internal sealed class RealNknClientAdapter : INknClient, IBridgeProcessRunner, I
 
                 await StopPingLoopAsync();
                 await bridgeSupervisor.RequestShutdownAndCleanupAsync(
-                    sendShutdownAsync: shutdownCt => SendCommandAndWaitAckAsync(
-                        "shutdown",
-                        payload: null,
-                        shutdownCt,
-                        timeoutOverride: CommandAckTimeout),
                     CancellationToken.None,
                     shutdownReason: "disconnect").ConfigureAwait(false);
             }
@@ -5860,11 +5855,6 @@ internal sealed class RealNknClientAdapter : INknClient, IBridgeProcessRunner, I
                 if (bridgeSupervisor.IsProcessRunning)
                 {
                     bridgeSupervisor.RequestShutdownAndCleanupAsync(
-                        sendShutdownAsync: shutdownCt => SendCommandAndWaitAckAsync(
-                            "shutdown",
-                            payload: null,
-                            shutdownCt,
-                            timeoutOverride: CommandAckTimeout),
                         CancellationToken.None,
                         shutdownReason: "dispose").GetAwaiter().GetResult();
                 }

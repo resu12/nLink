@@ -163,6 +163,9 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
 
         var startInfo = CreateStartInfo(bundle, resolveNodePath);
 
+        // Retire old readers before launching. Never leave a new, untracked
+        // process alive while awaiting cleanup of a previous generation.
+        await CleanupStateAsync(waitForReaders: true, "start_replace").ConfigureAwait(false);
         var newProcess = new Process
         {
             StartInfo = startInfo,
@@ -170,24 +173,35 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
         };
         newProcess.Exited += OnBridgeProcessExited;
 
-        using (bundle.LockGoImageForLaunch())
+        BridgeStdioWriter? newStdinWriter = null;
+        WindowsKillOnCloseProcessJob? newProcessLifetimeGuard = null;
+        var launched = false;
+        try
         {
-            if (!newProcess.Start())
-                throw new InvalidOperationException("Failed to start NKN bridge process.");
+            using (bundle.LockGoImageForLaunch())
+            {
+                ct.ThrowIfCancellationRequested();
+                launched = newProcess.Start();
+                if (!launched)
+                    throw new InvalidOperationException("Failed to start NKN bridge process.");
+            }
+            newStdinWriter = new BridgeStdioWriter(newProcess.StandardInput.BaseStream, leaveOpen: true);
+            newProcessLifetimeGuard = WindowsKillOnCloseProcessJob.TryAttach(newProcess, callbacks.Log);
+            ct.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            newProcess.Exited -= OnBridgeProcessExited;
+            newProcessLifetimeGuard?.Dispose();
+            if (launched)
+                await TryKillDetachedBridgeProcessIfStillRunningAsync(newProcess, "start_failed").ConfigureAwait(false);
+            newStdinWriter?.Dispose();
+            newProcess.Dispose();
+            throw;
         }
 
-        ct.ThrowIfCancellationRequested();
-
-        var newStdinWriter = new BridgeStdioWriter(newProcess.StandardInput.BaseStream, leaveOpen: true);
-        var newProcessLifetimeGuard = WindowsKillOnCloseProcessJob.TryAttach(
-            newProcess,
-            message => callbacks.Log(message));
-
-        // Wait for old reader loops to stop before wiring the new process. This avoids
-        // stale stdout/stderr lines from a previous bridge instance racing into startup.
-        await CleanupStateAsync(waitForReaders: true, "start_replace").ConfigureAwait(false);
-
         var newReaderLoopCts = new CancellationTokenSource();
+        var readerToken = newReaderLoopCts.Token;
 
         lock (gate)
         {
@@ -200,12 +214,11 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
             trackedBridgePid = newProcess.Id;
             trackedBridgeStartTimeUtcFileTime = SafeGetStartTimeUtcFileTime(newProcess);
             readerLoopCts = newReaderLoopCts;
+            ActiveRuntimeCounters.IncBridgeIoReaders();
+            stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(newProcess, readerToken), CancellationToken.None);
+            ActiveRuntimeCounters.IncBridgeIoReaders();
+            stderrReaderTask = Task.Run(() => ReadStderrLoopAsync(newProcess, readerToken), CancellationToken.None);
         }
-
-        ActiveRuntimeCounters.IncBridgeIoReaders();
-        stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(newProcess, newReaderLoopCts.Token), CancellationToken.None);
-        ActiveRuntimeCounters.IncBridgeIoReaders();
-        stderrReaderTask = Task.Run(() => ReadStderrLoopAsync(newProcess, newReaderLoopCts.Token), CancellationToken.None);
 
         NknRuntimeDiagnostics.SetBridgeProcessInfo(newProcess.Id, nodeVersion: null);
         callbacks.EmitBridgeLifecycle(new BridgeLifecycleEvent(
@@ -319,12 +332,14 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
            string.Equals(key, "NLINK_BRIDGE_KEEPALIVE_IDLE_TIMEOUT_SECONDS", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(key, "NLINK_TRANSPORT", StringComparison.OrdinalIgnoreCase);
 
-    public async Task RequestShutdownAndCleanupAsync(Func<CancellationToken, Task> sendShutdownAsync, CancellationToken ct, string shutdownReason)
+    public async Task RequestShutdownAndCleanupAsync(CancellationToken ct, string shutdownReason)
     {
         Process? processToClose;
+        BridgeStdioWriter? writerToClose;
         lock (gate)
         {
             processToClose = process;
+            writerToClose = stdinWriter;
         }
 
         if (processToClose is null)
@@ -339,9 +354,19 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
         callbacks.Log(
             $"event=bridge_shutdown_started; pid={SafeGetPid(processToClose)}; owner_pid={Environment.ProcessId}; reason={shutdownReason}; graceful_timeout_ms={ShutdownWaitMilliseconds}{shutdownLogFields}");
 
+        var grace = TimeSpan.FromMilliseconds(ShutdownWaitMilliseconds);
+        var started = Stopwatch.GetTimestamp();
         try
         {
-            await sendShutdownAsync(ct).ConfigureAwait(false);
+            if (writerToClose is not null && !processToClose.HasExited)
+            {
+                // Shutdown belongs to this process, not a connected payload epoch.
+                // Both bridges exit instead of acknowledging the command.
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                stop.CancelAfter(grace);
+                await writerToClose.WriteJsonLineAsync("""{"cmd":"shutdown"}""", stop.Token)
+                    .WaitAsync(stop.Token).ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
@@ -354,13 +379,15 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
         {
             if (!processToClose.HasExited)
             {
-                if (!await WaitForProcessExitAsync(processToClose, TimeSpan.FromMilliseconds(ShutdownWaitMilliseconds)).ConfigureAwait(false))
+                var remaining = grace - Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero || !await WaitForProcessExitAsync(processToClose, remaining).ConfigureAwait(false))
                 {
                     gracefulTimedOut = true;
                     callbacks.RecordBridgeFailure("bridge_shutdown_forced_kill", "Needed to close the local helper process.");
                     lock (gate)
                     {
-                        forcedKillRequested = true;
+                        if (ReferenceEquals(process, processToClose))
+                            forcedKillRequested = true;
                     }
                     forceKillRequestedForShutdown = true;
                     callbacks.Log(
@@ -414,7 +441,13 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
                 // ignore logging issues
             }
 
-            await CleanupStateAsync(waitForReaders: true, "disconnect").ConfigureAwait(false);
+            ProcessStateSnapshot? snapshot;
+            lock (gate)
+            {
+                snapshot = ReferenceEquals(process, processToClose) ? DetachProcessStateSnapshotLocked() : null;
+            }
+            if (snapshot is not null)
+                await CleanupDetachedProcessStateAsync(snapshot, waitForReaders: true, "disconnect").ConfigureAwait(false);
         }
     }
 
@@ -585,7 +618,7 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
             currentProcess = process;
             if (p is not null && !ReferenceEquals(p, currentProcess))
             {
-                callbacks.Log($"stale_bridge_exit_ignored (pid={p.Id})");
+                callbacks.Log($"stale_bridge_exit_ignored (pid={SafeGetPid(p)})");
                 return;
             }
 
@@ -597,7 +630,7 @@ internal sealed class BridgeSupervisor : IBridgeProcessRunner
         var exitClassification = BridgeExitClassifier.Classify(isShuttingDown(), forcedKill, exitCode);
         var uptimeMs = ElapsedSinceTicksMilliseconds(spawnTicksSnapshot);
 
-        callbacks.Log($"Bridge process exited (pid={(p?.Id.ToString() ?? "unknown")}, exit_code={(exitCode?.ToString() ?? "unknown")})");
+        callbacks.Log($"Bridge process exited (pid={(pidSnapshot?.ToString() ?? "unknown")}, exit_code={(exitCode?.ToString() ?? "unknown")})");
         NknRuntimeDiagnostics.SetBridgeLastExit(exitCode, exitClassification.ReasonText);
         NknRuntimeDiagnostics.SetBridgeLastUptimeMs(uptimeMs);
         callbacks.EmitBridgeLifecycle(new BridgeLifecycleEvent(

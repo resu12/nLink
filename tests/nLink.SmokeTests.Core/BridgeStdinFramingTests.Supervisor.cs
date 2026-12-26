@@ -8,6 +8,31 @@ namespace NLink.SmokeTests;
 
 public sealed partial class BridgeStdinFramingTests
 {
+    [GoBridgeExecutableFact]
+    public Task GoExecutable_StopBeforeConnect_Disconnect() => StopBeforeConnectAsync(dispose: false);
+
+    [GoBridgeExecutableFact]
+    public Task GoExecutable_StopBeforeConnect_Dispose() => StopBeforeConnectAsync(dispose: true);
+
+    private static async Task StopBeforeConnectAsync(bool dispose)
+    {
+        var image = GoSdkTestRelay.Pinned("nkn-bridge.exe", "NLINK_TEST_GO_BRIDGE_SHA256");
+        using var test = new GoBridgeTestBundle(image, Environment.GetEnvironmentVariable("NLINK_TEST_GO_BRIDGE_SHA256"));
+        using var adapter = new RealNknClientAdapter(new NknIdentity("startup", ""), NknTransportOptions.Load(), test.Bundle);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await adapter.StartBridgeAsync(deadline.Token);
+        using var child = Process.GetProcessById(adapter.GetDebugStateForTests().TrackedPid);
+        _ = child.Handle;
+        if (dispose)
+            adapter.Dispose();
+        else
+            await adapter.DisconnectAsync().WaitAsync(deadline.Token);
+
+        Assert.True(child.HasExited);
+        Assert.Equal(0, child.ExitCode);
+        Assert.Equal(default, adapter.GetDebugStateForTests());
+    }
+
     [Fact]
     public async Task Disconnect_RetiresReadyFastPathAndRejectsLateReady()
     {
