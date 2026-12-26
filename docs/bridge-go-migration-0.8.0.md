@@ -367,6 +367,8 @@ go -C tools/nkn-bridge-go/testdata/identity test -mod=readonly -count=1 -timeout
 
 **Three-lane SDK session (Go, offline):** In the [joined session](../tools/nkn-bridge-go/testdata/identity/session_test.go), each of two stdio runners owns one original SDK client per lane on local pipes. Each direction submits three binary frames in one write. All three encrypted sends must exist before forwarding any packet, without imposing a cross-lane send order. Each receiver verifies source, lane and bytes at decryption and stdout. Both queues drain without media drops or bulk clears; both runners close their receive workers and disconnect once. This checks six deliveries, not live routing or a packaged process.
 
+**Reconnect after both bursts:** On the same runners, reuse the public addresses and `connectId` with new command IDs and new SDK clients. Each retired generation reported one bulk send, no clears and no failures before its replacement ACK. After replacement readiness, the test invoked the saved close, ready and message callbacks for all six retired lanes using the same peer addresses. No late message was accepted, no extra output appeared, and all six new deliveries succeeded. The fixtures checked closure of each old MultiClient, its original client and the drain workers.
+
 | Lane | What the joined tests check |
 | --- | --- |
 | [Control](../tests/nLink.SmokeTests.Core/GoSdkChatRetryTests.cs) | Lose the first chat envelope, the first application ACK or all four ACKs. Retries reuse the authenticated bytes with fresh SDK IDs. The message appears once; only ACK exhaustion times out. A fresh message then succeeds. |

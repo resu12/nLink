@@ -12,9 +12,57 @@ import (
 	"github.com/resu12/nlink/tools/nkn-bridge-go/internal/stdio"
 )
 
+// Retain the callbacks handed to each lane so the test can release them late.
+type sessionLane struct {
+	*sdkPeer
+	ready   func(string) error
+	publish stdio.MessageCallback
+}
+
+func (l *sessionLane) Start(ready func(string) error, publish stdio.MessageCallback, disconnected func(bool) error) error {
+	l.ready, l.publish = ready, publish
+	return l.drainLane.Start(ready, publish, disconnected)
+}
+
+func (l *sessionLane) releaseLateCallbacks(t *testing.T, source string) {
+	t.Helper()
+	if err := l.disconnected(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.ready(l.addr); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := l.publish(source, "", []byte("late")); ok || err != nil {
+		t.Fatalf("retired lane %d published or failed", l.channel)
+	}
+}
+
+type sessionLanes [3]*sessionLane
+
+func newSessionLanes(t *testing.T) (a, b sessionLanes) {
+	t.Helper()
+	for i := range a {
+		tx, rx := openSDKPair(t, i, false)
+		a[i], b[i] = &sessionLane{sdkPeer: tx}, &sessionLane{sdkPeer: rx}
+	}
+	return a, b
+}
+
+func (lanes sessionLanes) checkRetired(t *testing.T) {
+	t.Helper()
+	for _, lane := range lanes {
+		if !lane.mc.IsClosed() || !lane.mc.GetDefaultClient().IsClosed() {
+			t.Errorf("lane %d retained an SDK client", lane.channel)
+		}
+		if lane.queue != nil || lane.overflow.count != 0 || len(lane.sends.packet) != 0 {
+			t.Errorf("lane %d retained a drain, dropped a frame or sent an extra packet", lane.channel)
+		}
+	}
+}
+
 // All three real SDK lanes share the command reader and stdout of one bridge.
 type sdkSession struct {
-	lanes [3]*sdkPeer
+	lanes sessionLanes
 	input *io.PipeWriter
 	out   heldStdout
 }
@@ -57,28 +105,47 @@ func (s *sdkSession) start(t *testing.T, base, key string) {
 		if t.Failed() {
 			return
 		}
-		final := s.event(t, "bulk_queue_state")
-		if final["clearedSinceLast"] != 0.0 || final["queueDepth"] != 0.0 || final["inFlight"] != 0.0 {
-			t.Error("shutdown did not retire an idle bulk lane")
-		}
+		s.checkRetirement(t)
 		if s.event(t, "disconnected")["reason"] != "shutdown" || s.out.Len() != 0 {
 			t.Error("expected a single shutdown disconnect")
 		}
-		for _, lane := range s.lanes {
-			if lane.queue != nil || lane.overflow.count != 0 || len(lane.sends.packet) != 0 {
-				t.Errorf("lane %d retained a drain, dropped a frame or sent an extra packet", lane.channel)
-			}
-		}
+		s.lanes.checkRetired(t)
 	})
-	if err := json.NewEncoder(input).Encode(map[string]string{
-		"cmd": "connect", "id": base, "connectId": base, "identifier": base,
+	s.connect(t, base, false)
+}
+
+func (s *sdkSession) checkRetirement(t *testing.T) {
+	t.Helper()
+	final := s.event(t, "bulk_queue_state")
+	if final["clearedSinceLast"] != 0.0 || final["queueDepth"] != 0.0 || final["inFlight"] != 0.0 {
+		t.Error("expected retirement of an idle bulk lane")
+	}
+}
+
+func (s *sdkSession) connect(t *testing.T, base string, reconnect bool) {
+	t.Helper()
+	// Deliberately reuse the connect ID and the addresses across generations.
+	id := base
+	if reconnect {
+		id = "next-" + base
+	}
+	if err := json.NewEncoder(s.input).Encode(map[string]string{
+		"cmd": "connect", "id": id, "connectId": base, "identifier": base,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	synctest.Wait()
+	if reconnect {
+		s.checkRetirement(t)
+		summary := s.event(t, "bridge_bulk_send_summary")
+		if summary["frames_enqueued"] != 1.0 || summary["frames_sent"] != 1.0 ||
+			summary["queue_clears"] != 0.0 || summary["send_failures"] != 0.0 {
+			t.Fatal("wrong retired bulk send counts")
+		}
+	}
 	ack := s.event(t, "ok")
 	ready := s.event(t, "ready")
-	if ack["id"] != base || ack["cmd"] != "connect" || ready["connectId"] != base || ready["address"] != s.lanes[0].addr ||
+	if ack["id"] != id || ack["cmd"] != "connect" || ready["connectId"] != base || ready["address"] != s.lanes[0].addr ||
 		ready["controlAddress"] != s.lanes[0].addr || ready["mediaAddress"] != s.lanes[1].addr ||
 		ready["bulkAddress"] != s.lanes[2].addr {
 		t.Fatal("wrong connection or lane addresses")
@@ -90,12 +157,22 @@ func (s *sdkSession) start(t *testing.T, base, key string) {
 }
 
 func TestSDKJoinedSession(t *testing.T) {
+	testJoinedSession(t, false)
+}
+
+func TestSDKJoinedReconnect(t *testing.T) {
+	testJoinedSession(t, true)
+}
+
+func testJoinedSession(t *testing.T, reconnect bool) {
 	synctest.Test(t, func(t *testing.T) {
 		v := readIdentityVectors(t)
 		sends := readSendVectors(t)
 		var a, b sdkSession
-		for i := range a.lanes {
-			a.lanes[i], b.lanes[i] = openSDKPair(t, i, false)
+		a.lanes, b.lanes = newSessionLanes(t)
+		var nextA, nextB sessionLanes
+		if reconnect {
+			nextA, nextB = newSessionLanes(t)
 		}
 		a.start(t, sends[0].Sender, v.PublicKey)
 		b.start(t, sends[0].Recipient, v.PublicKeyB)
@@ -143,11 +220,30 @@ func TestSDKJoinedSession(t *testing.T) {
 			}
 			for _, i := range []int{2, 0, 1} {
 				tx, rx := from.lanes[i], to.lanes[i]
-				frame, sent := tx.routedPacket(t, rx, wire[i])
+				frame, sent := tx.routedPacket(t, rx.sdkPeer, wire[i])
 				checkRetryDelivery(t, rx.drainLane, frame, tx.addr, sent, &to.out, drainFrame(i, tx.addr, sent.Data))
 			}
 		}
 		burst(&a, &b, 'A')
 		burst(&b, &a, 'B')
+		if !reconnect {
+			return
+		}
+		oldA, oldB := a.lanes, b.lanes
+		a.lanes, b.lanes = nextA, nextB
+		a.connect(t, sends[0].Sender, true)
+		b.connect(t, sends[0].Recipient, true)
+		oldA.checkRetired(t)
+		oldB.checkRetired(t)
+		for i := range oldA {
+			oldA[i].releaseLateCallbacks(t, oldB[i].addr)
+			oldB[i].releaseLateCallbacks(t, oldA[i].addr)
+		}
+		synctest.Wait()
+		if a.out.Len() != 0 || b.out.Len() != 0 {
+			t.Fatal("late callbacks produced bridge output")
+		}
+		burst(&a, &b, 'C')
+		burst(&b, &a, 'D')
 	})
 }
