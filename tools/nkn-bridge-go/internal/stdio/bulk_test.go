@@ -27,6 +27,16 @@ func (l *notReadyBulkLane) BeginSend(dst string, data []byte) (func() error, err
 	return nil, nil
 }
 
+func (b *bridge) checkBulkEntries(t *testing.T, lane *recordingLane, want int) {
+	t.Helper()
+	synctest.Wait()     // Complete any entries already admitted.
+	b.lockPublication() // The next timer must pass this gate before admitting another.
+	defer b.unlockPublication()
+	if got := len(lane.sent); got != want {
+		t.Fatalf("at %v: got %d SDK entries, want %d; destinations %v", time.Now(), got, want, lane.destinations)
+	}
+}
+
 func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 	for _, action := range []string{"drain", "reconnect"} {
 		t.Run(action, func(t *testing.T) {
@@ -80,10 +90,7 @@ func TestBulkFirstRetryDeadlineAndRetirement(t *testing.T) {
 					return
 				}
 				time.Sleep(time.Millisecond - time.Nanosecond)
-				synctest.Wait()
-				if len(lanes[2].sent) != 1 {
-					t.Fatalf("retry entered before the 100 ms deadline: %v", lanes[2].destinations)
-				}
+				b.checkBulkEntries(t, &lanes[2].recordingLane, 1)
 				time.Sleep(time.Nanosecond)
 				synctest.Wait()
 				// A permanent rejection on retry must not loop or lose the follower.
@@ -119,15 +126,9 @@ func TestBulkSuccessiveRetriesResetBackoffAfterSuccess(t *testing.T) {
 			before, after int
 		}{{100 * time.Millisecond, 1, 2}, {200 * time.Millisecond, 2, 4}, {100 * time.Millisecond, 4, 5}} {
 			time.Sleep(step.delay - time.Nanosecond)
-			synctest.Wait()
-			if len(lane.sent) != step.before {
-				t.Fatalf("before %s deadline: got %d entries, want %d", step.delay, len(lane.sent), step.before)
-			}
+			b.checkBulkEntries(t, &lane.recordingLane, step.before)
 			time.Sleep(time.Nanosecond)
-			synctest.Wait()
-			if len(lane.sent) != step.after {
-				t.Fatalf("at %s deadline: got %d entries, want %d; payloads %v", step.delay, len(lane.sent), step.after, lane.sent)
-			}
+			b.checkBulkEntries(t, &lane.recordingLane, step.after)
 		}
 		if !slices.EqualFunc(lane.sent, [][]byte{first, first, first, follower, follower}, bytes.Equal) ||
 			len(s.bulk.waiting) != 0 || s.bulk.bytes != 0 || s.bulk.inFlight != 0 || s.bulk.inFlightBytes != 0 || diag.Len() != 0 {
@@ -157,15 +158,9 @@ func TestBulkCappedRetryDeadlinesAndExhaustion(t *testing.T) {
 		checkDeadline := func(delay time.Duration, before, after int) {
 			t.Helper()
 			time.Sleep(delay - time.Nanosecond)
-			synctest.Wait()
-			if len(lane.sent) != before {
-				t.Fatalf("just before %s deadline: got %d entries, want %d", delay, len(lane.sent), before)
-			}
+			b.checkBulkEntries(t, &lane.recordingLane, before)
 			time.Sleep(time.Nanosecond)
-			synctest.Wait()
-			if len(lane.sent) != after {
-				t.Fatalf("at %s deadline: got %d entries, want %d", delay, len(lane.sent), after)
-			}
+			b.checkBulkEntries(t, &lane.recordingLane, after)
 		}
 		for retry := 1; retry <= 32; retry++ {
 			delay := 750 * time.Millisecond
@@ -256,8 +251,7 @@ func TestBulkInterEnqueueGapsAreLocalToEachWindow(t *testing.T) {
 			t.Helper()
 			synctest.Wait()
 			var w record
-			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
-			windows.Reset()
+			requireOK(t, json.Unmarshal(b.takePublished(&windows), &w))
 			if w["frames_enqueued"] != frames || w["frames_sent"] != frames ||
 				w["inter_enqueue_gap_p95_ms"] != p95 || w["inter_enqueue_gap_max_ms"] != maxGap {
 				t.Fatalf("unexpected bulk window: %v", w)
@@ -350,8 +344,7 @@ func TestBulkFrameIngressAndDequeueToSendStart(t *testing.T) {
 					t.Helper()
 					synctest.Wait()
 					var w record
-					requireOK(t, json.Unmarshal(windows.Bytes(), &w))
-					windows.Reset()
+					requireOK(t, json.Unmarshal(b.takePublished(&windows), &w))
 					if w["frames_enqueued"] != frames || w["frames_sent"] != frames {
 						t.Fatalf("unexpected frame counts: %v", w)
 					}
@@ -400,15 +393,17 @@ func TestBulkQueueWaitAndSendDurationAreSeparate(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 		lane.results["follower"] <- nil
 		synctest.Wait()
-		if !slices.Equal(b.current.bulk.sendDurationMs, []int64{100, 250}) {
-			t.Fatalf("expected one send duration per completion: %v", b.current.bulk.sendDurationMs)
+		b.lockPublication()
+		durations := slices.Clone(b.current.bulk.sendDurationMs)
+		b.unlockPublication()
+		if !slices.Equal(durations, []int64{100, 250}) {
+			t.Fatalf("expected one send duration per completion: %v", durations)
 		}
 		check := func(frames, avg, median, p95, maxWait, sendAvgMedian, sendP95Max float64) {
 			t.Helper()
 			synctest.Wait()
 			var w record
-			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
-			windows.Reset()
+			requireOK(t, json.Unmarshal(b.takePublished(&windows), &w))
 			if w["frames_enqueued"] != frames || w["frames_sent"] != frames ||
 				w["queue_enqueue_to_queue_dequeue_avg_ms"] != avg || w["queue_enqueue_to_queue_dequeue_median_ms"] != median ||
 				w["queue_enqueue_to_queue_dequeue_p95_ms"] != p95 || w["queue_enqueue_to_queue_dequeue_max_ms"] != maxWait ||
@@ -441,8 +436,7 @@ func TestBulkWindowPeaksFollowHeldSendsAcrossTicks(t *testing.T) {
 			time.Sleep(bulkSampleWindow)
 			synctest.Wait()
 			var w record
-			requireOK(t, json.Unmarshal(windows.Bytes(), &w))
-			windows.Reset()
+			requireOK(t, json.Unmarshal(b.takePublished(&windows), &w))
 			if w["in_flight"] != current || w["in_flight_bytes"] != currentBytes ||
 				w["in_flight_max"] != peak || w["in_flight_bytes_max"] != peakBytes ||
 				w["worker_utilization_percent"] != utilization || w["worker_idle_slot_samples"] != idleSlots ||
@@ -477,6 +471,8 @@ func TestConfiguredBulkQueueReportsQuietTicksButNotEmptyRetirement(t *testing.T)
 		check := func(want int) {
 			t.Helper()
 			synctest.Wait()
+			b.lockPublication()
+			defer b.unlockPublication()
 			if n := bytes.Count(out.Bytes(), []byte(`"event":"bridge_bulk_send_summary"`)); n != want {
 				t.Fatalf("got %d bulk summaries, want %d", n, want)
 			}
@@ -661,11 +657,11 @@ func TestBulkOverlappingSuccessAdmitsRetryBeforeFollowerAndOldTimerDoesNotResend
 			!s.bulk.retryAt.IsZero() || s.bulk.backoff != 0 {
 			t.Fatalf("overlapping success did not clear backoff and refill in order: %v / %v", lane.destinations, s.bulk.snapshot(0))
 		}
-		events.Reset()
+		b.takePublished(&events)
 		time.Sleep(100*time.Millisecond - time.Nanosecond)
 		synctest.Wait()
-		if events.Len() != 0 {
-			t.Fatalf("early wake: %s", &events)
+		if early := b.takePublished(&events); len(early) != 0 {
+			t.Fatalf("early wake: %s", early)
 		}
 		time.Sleep(time.Nanosecond)
 		synctest.Wait()
@@ -750,10 +746,10 @@ func TestBulkOldRetryWakeRespectsExtendedBackoff(t *testing.T) {
 			want, err := json.Marshal(record{"event": "bulk_transient_not_ready", "attempt": 1,
 				"backoff_ms": delay, "queue_depth": depth, "in_flight": active})
 			requireOK(t, err)
-			if !bytes.HasPrefix(events.Bytes(), append(want, '\n')) {
-				t.Fatalf("missing backoff record %s: %s", want, &events)
+			got := b.takePublished(&events)
+			if !bytes.HasPrefix(got, append(want, '\n')) {
+				t.Fatalf("missing backoff record %s: %s", want, got)
 			}
-			events.Reset()
 		}
 		events.Reset()
 		lane.results["retry"] <- ErrBulkNotReady // Wake due at 100 ms.
@@ -771,10 +767,7 @@ func TestBulkOldRetryWakeRespectsExtendedBackoff(t *testing.T) {
 		}
 		t.Logf("at 100 ms: %d queue snapshot(s), 150 ms remaining, no retry entered", wakes)
 		time.Sleep(150*time.Millisecond - time.Nanosecond)
-		synctest.Wait()
-		if len(lane.sent) != 2 {
-			t.Fatalf("early retry: %v", lane.destinations)
-		}
+		b.checkBulkEntries(t, &lane.recordingLane, 2)
 		time.Sleep(time.Nanosecond)
 		synctest.Wait()
 		if !slices.Equal(lane.destinations, []string{"retry", "follower", "follower", "retry"}) || diag.Len() != 0 {
@@ -1164,7 +1157,7 @@ func TestSingleSlotBulkAgeAndRetirement(t *testing.T) {
 		time.Sleep(500 * time.Millisecond) // Distinguish the waiting frame's age from the held send's age.
 		requireOK(t, b.enqueueBulk(old, "queued", []byte{1}))
 		synctest.Wait()
-		out.Reset()
+		b.takePublished(&out)
 
 		// No further commands or SDK callbacks. Age alone must publish pressure.
 		time.Sleep(1500 * time.Millisecond)

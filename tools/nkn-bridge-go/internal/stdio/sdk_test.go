@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -94,6 +95,7 @@ func TestSDKAttemptsUseBoundIdentityAndActualTopology(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reader, input := io.Pipe()
 		var out, diagnostics bytes.Buffer
+		var attempts sync.Mutex // Order each snapshot before the next timer-driven factory call.
 		var configs []LaneConfig
 		var lanes []*heldSubclients
 		var seeds [][]byte
@@ -103,6 +105,8 @@ func TestSDKAttemptsUseBoundIdentityAndActualTopology(t *testing.T) {
 				return nil, errors.New("wrong seed")
 			}
 			return func(c LaneConfig) Lane {
+				attempts.Lock()
+				defer attempts.Unlock()
 				configs = append(configs, c)
 				l := new(heldSubclients)
 				lanes = append(lanes, l)
@@ -124,6 +128,8 @@ func TestSDKAttemptsUseBoundIdentityAndActualTopology(t *testing.T) {
 		send(`{"cmd":"connect","id":1,"identifier":" p ","Identifier":"wrong","connectId":"first","ConnectID":"wrong","seedBase64":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","seedRpc":"rpc-a;rpc-b","numSubClients":2,"bulkNumSubClients":3,"fallbackDelayMs":1000,"preflightRpcEnabled":true}`)
 		check := func(attempt int, rpc string, tls bool, counts [3]int) {
 			t.Helper()
+			attempts.Lock()
+			defer attempts.Unlock()
 			if len(configs) != 3*(attempt+1) {
 				t.Fatalf("attempt %d: %d lanes", attempt, len(configs))
 			}

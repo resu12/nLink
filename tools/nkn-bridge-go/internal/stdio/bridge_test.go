@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -48,6 +49,51 @@ func requireOK(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// synctest.Wait observes completed writes, but sleeping until the next timer
+// does not order our reads or Reset before its write. Use the publisher's gate.
+func (b *bridge) takePublished(out *bytes.Buffer) []byte {
+	b.lockPublication()
+	defer b.unlockPublication()
+	p := bytes.Clone(out.Bytes())
+	out.Reset()
+	return p
+}
+
+// Run owns its bridge, so observe its timer-driven summaries at the writer.
+type summaryRecorder struct {
+	event   string
+	mu      sync.Mutex
+	records []record
+}
+
+func (s *summaryRecorder) Write(p []byte) (int, error) {
+	if len(p) > 0 && p[0] == '{' {
+		var r record
+		if err := json.Unmarshal(p, &r); err != nil {
+			return 0, err
+		}
+		if r["event"] == s.event {
+			s.mu.Lock()
+			s.records = append(s.records, r)
+			s.mu.Unlock()
+		}
+	}
+	return len(p), nil
+}
+
+func (s *summaryRecorder) checkCount(t *testing.T, want int) record {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.records) != want {
+		t.Fatalf("want %d %s records, got %v", want, s.event, s.records)
+	}
+	if want == 0 {
+		return nil
+	}
+	return s.records[want-1]
 }
 
 func TestNumericSelectorLabelDoesNotRewriteEscapesOrRequestID(t *testing.T) {

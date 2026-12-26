@@ -52,7 +52,12 @@ func TestControlSendTimeoutAdvancesFollowerOnce(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(999 * time.Millisecond)
 		synctest.Wait()
-		if !slices.Equal(lane.destinations, []string{"hold"}) || diag.Len() != 0 || out.Len() != 0 {
+		// The timeout writes its diagnostic before it starts the follower.
+		// Order this snapshot before that write; virtual time is not a lock.
+		b.diagnosticMu.Lock()
+		early := !slices.Equal(lane.destinations, []string{"hold"}) || diag.Len() != 0 || out.Len() != 0
+		b.diagnosticMu.Unlock()
+		if early {
 			t.Fatalf("at 999 ms: SDK entries %v, diagnostics %q, output %q", lane.destinations, &diag, &out)
 		}
 		time.Sleep(time.Millisecond)
@@ -178,8 +183,7 @@ func TestControlSummaryPayloadRateAndTimeout(t *testing.T) {
 					time.Sleep(2 * time.Second)
 					synctest.Wait()
 					var w record
-					requireOK(t, json.Unmarshal(out.Bytes(), &w))
-					out.Reset()
+					requireOK(t, json.Unmarshal(b.takePublished(&out), &w))
 					if w["event"] != "bridge_control_send_summary" || w["sample_window_ms"] != float64(2000) ||
 						w["frames_sent"] != float64(want.frames) || w["payload_bytes_sent"] != float64(want.bytes) || w["send_failures"] != float64(0) {
 						t.Fatalf("unexpected control window: %v", w)
@@ -208,20 +212,8 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 		lane := &gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}
 		release := sync.OnceFunc(func() { close(lane.stopped) })
 		lane.onClose = release
-		var summaries []record
 		var diag bytes.Buffer
-		out := writeFunc(func(p []byte) (int, error) {
-			if p[0] == '{' {
-				var r record
-				if err := json.Unmarshal(p, &r); err != nil {
-					return 0, err
-				}
-				if r["event"] == "bridge_control_send_summary" {
-					summaries = append(summaries, r)
-				}
-			}
-			return len(p), nil
-		})
+		out := &summaryRecorder{event: "bridge_control_send_summary"}
 		done := make(chan error, 1)
 		go func() {
 			done <- Run(reader, out, bufferSink{&diag}, func(id string) Lane {
@@ -239,17 +231,15 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 			write(frame)
 		}
 		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
-		check := func(count, frames, payloadBytes, failures int) {
+		check := func(count, frames, payloadBytes, failures int) record {
 			t.Helper()
-			if len(summaries) != count {
-				t.Fatalf("want %d control summaries, got %v", count, summaries)
-			}
-			r := summaries[count-1]
+			r := out.checkCount(t, count)
 			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(frames) ||
 				r["payload_bytes_sent"] != float64(payloadBytes) || r["send_failures"] != float64(failures) ||
 				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) || r["oldest_queued_age_ms"] != float64(0) {
 				t.Fatalf("want frames/bytes/failures %d/%d/%d for 2000 ms, got %v", frames, payloadBytes, failures, r)
 			}
+			return r
 		}
 		write([]byte("{\"cmd\":\"connect\",\"identifier\":\"old\"}\n"))
 		send("hold", []byte{0, 13, 255})
@@ -259,19 +249,15 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 			t.Fatalf("unexpected FIFO outcome: SDK calls %v, diagnostics %q", lane.destinations, &diag)
 		}
 		tick(999 * time.Millisecond)
-		if len(summaries) != 0 {
-			t.Fatalf("early control summary: %v", summaries)
-		}
+		out.checkCount(t, 0)
 		tick(time.Millisecond)
-		check(1, 1, 2, 1)
-		checkControlSendDuration(t, summaries[0], 500, 1000) // One 1000 ms timeout and one immediate follower.
-		release()                                            // The original SDK wait now settles in the otherwise idle window.
+		checkControlSendDuration(t, check(1, 1, 2, 1), 500, 1000) // One 1000 ms timeout and one immediate follower.
+		release()                                                 // The original SDK wait now settles in the otherwise idle window.
 		synctest.Wait()
 		tick(1999 * time.Millisecond)
 		check(1, 1, 2, 1)
 		tick(time.Millisecond)
-		check(2, 0, 0, 0)
-		checkControlSendDuration(t, summaries[1], -1, -1)
+		checkControlSendDuration(t, check(2, 0, 0, 0), -1, -1)
 		if lane.closed != 0 || !slices.Equal(lane.destinations, []string{"hold", "follower"}) {
 			t.Fatalf("late release closed the lane or retried a send: closes=%d calls=%v", lane.closed, lane.destinations)
 		}
@@ -282,8 +268,7 @@ func TestControlSendSummaryCountsOnlyFIFOOutcomes(t *testing.T) {
 		write([]byte("{\"cmd\":\"connect\",\"identifier\":\"new\"}\n"))
 		check(2, 0, 0, 0)
 		tick(time.Second)
-		check(3, 1, 1, 0)
-		checkControlSendDuration(t, summaries[2], 0, 0)
+		checkControlSendDuration(t, check(3, 1, 1, 0), 0, 0)
 	})
 }
 
@@ -316,14 +301,13 @@ func TestControlSummarySeparatesWaitingBytesFromInFlightSend(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
 			var r record
-			requireOK(t, json.Unmarshal(out.Bytes(), &r))
+			requireOK(t, json.Unmarshal(b.takePublished(&out), &r))
 			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) ||
 				r["queue_depth"] != float64(depth) || r["queued_bytes"] != float64(queuedBytes) ||
 				r["in_flight"] != float64(inFlight) || r["frames_sent"] != float64(sent) ||
 				r["send_failures"] != float64(0) || r["queue_clears"] != float64(0) {
 				t.Fatalf("want queue %d/%d/%d and %d sent, got %v", depth, queuedBytes, inFlight, sent, r)
 			}
-			out.Reset()
 		}
 		names := []string{"hold", "first", "second"}
 		payloads := [][]byte{{1, 2, 3, 4}, {5, 6}, {7, 8, 9}}
@@ -342,10 +326,9 @@ func TestControlSummarySeparatesWaitingBytesFromInFlightSend(t *testing.T) {
 		for i, name := range names {
 			requireOK(t, writeMessage(&echoes, 0, name, "", payloads[i], 0))
 		}
-		if !bytes.Equal(out.Bytes(), echoes.Bytes()) {
+		if !bytes.Equal(b.takePublished(&out), echoes.Bytes()) {
 			t.Fatal("wrong order, count or payload in control echoes")
 		}
-		out.Reset()
 		checkTick(0, 0, 0, 3)
 		if !slices.Equal(lane.destinations, names) || !slices.EqualFunc(lane.sent, payloads, bytes.Equal) || diag.Len() != 0 {
 			t.Fatalf("SDK entries %v payloads %v diagnostics %q", lane.destinations, lane.sent, &diag)
@@ -445,14 +428,13 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 		check := func(ageMs, depth, sent, ingressMs int) {
 			t.Helper()
 			var r record
-			requireOK(t, json.Unmarshal(out.Bytes(), &r))
+			requireOK(t, json.Unmarshal(b.takePublished(&out), &r))
 			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) ||
 				r["oldest_queued_age_ms"] != float64(ageMs) || r["queue_depth"] != float64(depth) ||
 				r["frames_sent"] != float64(sent) || r["send_failures"] != float64(0) {
 				t.Fatalf("want age %d ms, depth %d, sent %d; got %v", ageMs, depth, sent, r)
 			}
 			checkControlIngress(t, r, int64(ingressMs))
-			out.Reset()
 		}
 		release := func(i, end int) {
 			t.Helper()
@@ -462,10 +444,9 @@ func TestControlSummaryOldestQueuedAgeFollowsOriginalEnqueueAtHandoff(t *testing
 			for j := i; j < end; j++ {
 				requireOK(t, writeMessage(&want, 0, names[j], "", payloads[j], 0))
 			}
-			if !bytes.Equal(out.Bytes(), want.Bytes()) {
+			if !bytes.Equal(b.takePublished(&out), want.Bytes()) {
 				t.Fatalf("wrong control echoes after releasing %s", names[i])
 			}
-			out.Reset()
 		}
 		send(0)
 		tick(2 * time.Second)
@@ -622,8 +603,7 @@ func TestControlSummaryFrameIngressAndDequeueToSendStart(t *testing.T) {
 					time.Sleep(after)
 					synctest.Wait()
 					var w record
-					requireOK(t, json.Unmarshal(out.Bytes(), &w))
-					out.Reset()
+					requireOK(t, json.Unmarshal(b.takePublished(&out), &w))
 					checkControlIngress(t, w, ingress)
 					checkControlStartDelay(t, w, float64(start))
 					for _, stat := range []string{"avg", "median", "p95", "max"} {
@@ -692,7 +672,7 @@ func testControlQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
 		check := func(avgMedian, p95Max, sendAvgMedian, sendP95Max, inFlight, sent, sentBytes int) {
 			t.Helper()
 			var w record
-			requireOK(t, json.Unmarshal(summaries.Bytes(), &w)) // Exactly one summary at this tick.
+			requireOK(t, json.Unmarshal(b.takePublished(&summaries), &w)) // Exactly one summary at this tick.
 			if w["queue_enqueue_to_queue_dequeue_avg_ms"] != float64(avgMedian) || w["queue_enqueue_to_queue_dequeue_median_ms"] != float64(avgMedian) ||
 				w["queue_enqueue_to_queue_dequeue_p95_ms"] != float64(p95Max) || w["queue_enqueue_to_queue_dequeue_max_ms"] != float64(p95Max) ||
 				w["sample_window_ms"] != float64(2000) || w["queue_depth"] != float64(0) || w["in_flight"] != float64(inFlight) ||
@@ -705,7 +685,6 @@ func testControlQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
 				start = 0
 			}
 			checkControlStartDelay(t, w, start)
-			summaries.Reset()
 		}
 		tick(100 * time.Millisecond)
 		if !slices.Equal(lane.destinations, names[:1]) {
@@ -770,7 +749,7 @@ func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
 		defer stop()
 		defer b.closeSession()
 		requireOK(t, b.connect(command{Cmd: "connect", Identifier: "old"}))
-		out.Reset()
+		b.takePublished(&out)
 		send := func(dst string, p byte) {
 			frame := sendFrameTo(dst, []byte{p})
 			frame[3] = 0
@@ -797,22 +776,22 @@ func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
 			t.Helper()
 			finishReconnect()
 			synctest.Wait()
-			if out.String() != "{\"cmd\":\"connect\",\"event\":\"ok\",\"id\":\"replacement\"}\n" || old.closed != 1 || b.current.lanes[0] != replacement {
-				t.Fatalf("want only the replacement ACK and an installed replacement; old closes=%d output=%q", old.closed, &out)
+			got := b.takePublished(&out)
+			if string(got) != "{\"cmd\":\"connect\",\"event\":\"ok\",\"id\":\"replacement\"}\n" || old.closed != 1 || b.current.lanes[0] != replacement {
+				t.Fatalf("want only the replacement ACK and an installed replacement; old closes=%d output=%q", old.closed, got)
 			}
-			out.Reset()
 		}
 		if !holdCloseAcrossTick {
 			checkAck()
 		}
 		tick(time.Second)
-		if out.Len() != 0 {
-			t.Fatalf("summary before the process tick: %q", &out)
+		if early := b.takePublished(&out); len(early) != 0 {
+			t.Fatalf("summary before the process tick: %q", early)
 		}
 		check := func(want int) {
 			t.Helper()
 			var r record
-			requireOK(t, json.Unmarshal(out.Bytes(), &r)) // Exactly one JSON record.
+			requireOK(t, json.Unmarshal(b.takePublished(&out), &r)) // Exactly one JSON record.
 			if r["event"] != "bridge_control_send_summary" || r["sample_window_ms"] != float64(2000) || r["queue_clears"] != float64(want) ||
 				r["queue_depth"] != float64(0) || r["queued_bytes"] != float64(0) || r["in_flight"] != float64(0) {
 				t.Fatalf("want %d control clears in the two-second window, got %v", want, r)
@@ -827,7 +806,6 @@ func testControlReconnectQueueClears(t *testing.T, holdCloseAcrossTick bool) {
 				}
 			}
 			checkControlSendDuration(t, r, -1, -1) // Neither the retired head nor cleared followers settled as current sends.
-			out.Reset()
 		}
 		tick(time.Millisecond)
 		check(2)

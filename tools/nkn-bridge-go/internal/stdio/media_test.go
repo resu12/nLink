@@ -151,8 +151,7 @@ func TestMediaSummaryFrameIngressAndDequeueToSDKStart(t *testing.T) {
 					time.Sleep(after)
 					synctest.Wait()
 					var w record
-					requireOK(t, json.Unmarshal(out.Bytes(), &w))
-					out.Reset()
+					requireOK(t, json.Unmarshal(b.takePublished(&out), &w))
 					checkMediaFrameToEnqueue(t, w, ingress)
 					checkMediaSendStartDelay(t, w, start)
 					checkMediaSendDuration(t, w, int(other), int(other))
@@ -181,20 +180,8 @@ func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 		lane := &rejectingMediaLane{gatedMediaLane{entered: make(chan struct{}), stopped: make(chan struct{})}}
 		release := sync.OnceFunc(func() { close(lane.stopped) })
 		lane.onClose = release
-		var summaries []record
 		var diag bytes.Buffer
-		out := writeFunc(func(p []byte) (int, error) {
-			if p[0] == '{' {
-				var r record
-				if err := json.Unmarshal(p, &r); err != nil {
-					return 0, err
-				}
-				if r["event"] == "bridge_media_send_summary" {
-					summaries = append(summaries, r)
-				}
-			}
-			return len(p), nil
-		})
+		out := &summaryRecorder{event: "bridge_media_send_summary"}
 		done := make(chan error, 1)
 		go func() {
 			done <- Run(reader, out, bufferSink{&diag}, func(id string) Lane {
@@ -218,10 +205,7 @@ func TestMediaSummaryCountsSettledSendsOncePerWindow(t *testing.T) {
 			t.Helper()
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
-			if len(summaries) != window {
-				t.Fatalf("want %d media summaries, got %v", window, summaries)
-			}
-			r := summaries[window-1]
+			r := out.checkCount(t, window)
 			checkMediaSendDuration(t, r, durationAvgMedian, durationP95Max)
 			if r["sample_window_ms"] != float64(2000) || r["frames_sent"] != float64(sent) || r["send_failures"] != float64(failures) {
 				t.Fatalf("window %d: want sent/failed %d/%d in 2000 ms, got %v", window, sent, failures, r)
@@ -256,19 +240,8 @@ func testMediaSummaryWaitingFrames(t *testing.T, flush bool) {
 		release := sync.OnceFunc(func() { close(lane.stopped) })
 		lane.onClose = release
 		var diag bytes.Buffer
-		var windows []record
-		b := newBridge(writeFunc(func(p []byte) (int, error) {
-			if p[0] == '{' {
-				var r record
-				if err := json.Unmarshal(p, &r); err != nil {
-					return 0, err
-				}
-				if r["event"] == "bridge_media_send_summary" {
-					windows = append(windows, r)
-				}
-			}
-			return len(p), nil
-		}), bufferSink{&diag}, func(id string) Lane {
+		windows := &summaryRecorder{event: "bridge_media_send_summary"}
+		b := newBridge(windows, bufferSink{&diag}, func(id string) Lane {
 			if id == "peer-media" {
 				return lane
 			}
@@ -282,10 +255,7 @@ func testMediaSummaryWaitingFrames(t *testing.T, flush bool) {
 		check := func(ms, window int, mode string, depth, age, drops, sent int) {
 			t.Helper()
 			tick(ms)
-			if len(windows) != window {
-				t.Fatalf("want %d media summaries, got %v", window, windows)
-			}
-			w := windows[window-1]
+			w := windows.checkCount(t, window)
 			if window <= 2 {
 				checkMediaFrameToEnqueue(t, w, 0) // Head in window 1, both followers in window 2.
 			} else {
@@ -365,8 +335,7 @@ func testMediaQueueWaitAndSendDuration(t *testing.T, holdAcrossTick bool) {
 		check := func(avgMedian, p95Max, durationAvgMedian, durationP95Max, sent, drops int) {
 			t.Helper()
 			var w record
-			requireOK(t, json.Unmarshal(out.Bytes(), &w))
-			out.Reset()
+			requireOK(t, json.Unmarshal(b.takePublished(&out), &w))
 			checkMediaSendDuration(t, w, durationAvgMedian, durationP95Max)
 			if avgMedian < 0 { // No new dispatch, even if the previous SDK wait settled or queued frames were dropped.
 				checkMediaSendStartDelay(t, w, -1)
@@ -496,7 +465,12 @@ func TestBlockedRetirementReportDoesNotHoldOldLanesOrWorker(t *testing.T) {
 		go func() { reconnected <- b.connect(c) }()
 		synctest.Wait()
 		for _, l := range lanes[:3] {
-			if l.closed != 1 {
+			select {
+			case <-l.stopped:
+				if l.closed != 1 {
+					t.Errorf("lane %s closed %d times", l.id, l.closed)
+				}
+			default:
 				t.Errorf("lane %s not closed before the retirement write", l.id)
 			}
 		}
