@@ -30,12 +30,13 @@ if ($passed.Count -ne 9 -or @($events | Where-Object Action -eq 'skip').Count) {
 }
 
 $filter = 'FullyQualifiedName~BridgeStdinFramingTests.GoExecutable_|FullyQualifiedName~WindowsBridgeLifetimeTests.GoExecutable_|FullyQualifiedName~BridgeStdinFramingTests.Disconnect_RetiresReadyFastPath'
+$filter += '|FullyQualifiedName~GoBridgeSelectionTests|(FullyQualifiedName~FileTransferPackagedRuntimeTests&DisplayName~Go)'
 dotnet test tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release --no-build --no-restore `
     --filter $filter --results-directory $out --logger 'trx;LogFileName=go-bridge.trx'
 if ($LASTEXITCODE) { throw 'Supervised Go bridge regressions failed.' }
 [xml]$result = Get-Content -LiteralPath (Join-Path $out 'go-bridge.trx') -Raw
 $counts = $result.TestRun.ResultSummary.Counters
-if ($counts.total -ne '7' -or $counts.passed -ne '7') {
-    throw 'Expected all seven .NET executable and reconnect tests without skips.'
+if ($counts.total -ne '22' -or $counts.passed -ne '22') {
+    throw 'Expected 7 executable/reconnect, 13 selection and 2 package checks without skips.'
 }
-Write-Host 'Go bridge: 9 executable and 7 .NET checks passed without skips.'
+Write-Host 'Go bridge: 9 executable and 22 .NET checks passed without skips.'

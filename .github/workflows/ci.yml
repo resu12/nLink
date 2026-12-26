@@ -618,6 +618,17 @@ jobs:
           }
           @("$zipHash  $(Split-Path $zip -Leaf)", "$setupHash  $(Split-Path $setup -Leaf)") |
             Set-Content -LiteralPath (Join-Path $out.FullName 'SHA256SUMS.txt') -Encoding ascii
+          $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $out.FullName (Split-Path $zip -Leaf)))
+          try {
+            $path = 'bridge/win-x64/nkn-bridge.exe'
+            $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq $path })
+            if ($entries.Count -ne 1) { throw 'Expected exactly one packaged Go bridge.' }
+            $stream = $entries[0].Open()
+            try { $bridgeHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($bridgeHash -ne $env:GO_BRIDGE_SHA256) { throw 'Retained bridge differs from the tested image.' }
+            "$bridgeHash  $path" | Set-Content -LiteralPath (Join-Path $out.FullName 'BRIDGE-SHA256.txt') -Encoding ascii
+          } finally { $archive.Dispose() }
 
       - name: Retain Go candidate separately from release assets
         uses: actions/upload-artifact@v4

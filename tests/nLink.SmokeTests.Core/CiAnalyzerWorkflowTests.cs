@@ -85,6 +85,7 @@ public sealed class CiAnalyzerWorkflowTests : FileTransferOpsScriptsTestBase
         {
             "GO_SETUP_SHA256=", "GO_ZIP_SHA256=", "test-go-bridge-executable.ps1",
             "validate-upgrade-uninstall.ps1", "Retained files do not match", "SHA256SUMS.txt",
+            "Expected exactly one packaged Go bridge", "$bridgeHash -ne $env:GO_BRIDGE_SHA256", "BRIDGE-SHA256.txt",
             "name: go-bridge-candidate",
         })
         {
