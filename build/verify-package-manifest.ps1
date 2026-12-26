@@ -1,11 +1,17 @@
 param(
     [Parameter(Mandatory = $true)][string]$StageDir,
     [string]$ManifestPath = "installer/package-manifest.win-x64.txt",
-    [string]$ExpectedAppVersion = ""
+    [string]$ExpectedAppVersion = "",
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [string]$ExpectedGoBridgeSha256 = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'BridgeBundle.ps1')
+if ($BridgeEngine -eq 'Go' -and !$PSBoundParameters.ContainsKey('ManifestPath')) {
+    $ManifestPath = Join-Path $PSScriptRoot '../installer/package-manifest.go.win-x64.txt'
+}
 
 if ([string]::IsNullOrWhiteSpace($ExpectedAppVersion)) {
     $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -261,9 +267,15 @@ if ($symbolLikeFiles.Count -gt 0) {
 }
 
 $bridgeRoot = Join-Path $resolvedStageDir 'bridge'
+if ($BridgeEngine -eq 'Go') {
+    $entries = @(Get-ChildItem -LiteralPath $bridgeRoot -Force)
+    if ($entries.Count -ne 1 -or $entries[0].Name -cne 'win-x64' -or !$entries[0].PSIsContainer) {
+        throw 'Expected only bridge/win-x64 for the Go candidate.'
+    }
+}
 if (Test-Path -Path $bridgeRoot -PathType Container) {
     $actualBridgeRuntimes = @(
-        Get-ChildItem -Path $bridgeRoot -Directory -ErrorAction SilentlyContinue |
+        Get-ChildItem -Path $bridgeRoot -Directory -Force |
             Select-Object -ExpandProperty Name |
             Sort-Object -Unique
     )
@@ -279,10 +291,9 @@ if (Test-Path -Path $bridgeRoot -PathType Container) {
 
     foreach ($runtime in $actualBridgeRuntimes) {
         $bridgeRuntimeDir = Join-Path $bridgeRoot $runtime
+        Assert-BridgeBundleRuntime -BridgeDir $bridgeRuntimeDir -ExpectedAppVersion $ExpectedAppVersion -BridgeEngine $BridgeEngine -ExpectedGoBridgeSha256 $ExpectedGoBridgeSha256
+        if ($BridgeEngine -eq 'Go') { continue }
         $stagedBridgePath = Join-Path $bridgeRuntimeDir 'index.js'
-        if (-not (Test-Path -Path $stagedBridgePath -PathType Leaf)) {
-            continue
-        }
 
         Assert-BridgeSupportsBulkChannel -BridgeScriptPath $stagedBridgePath
         Assert-BridgeManifestMatchesBundle -BridgeDir $bridgeRuntimeDir -Runtime $runtime -ExpectedAppVersion $ExpectedAppVersion

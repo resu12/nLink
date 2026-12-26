@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using NLink.Core.Configuration;
+using NLink.Infra.Nkn;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -22,14 +24,33 @@ internal static class BridgeSelfTestRunner
         try
         {
             var rid = GetBridgeRid();
-            var bridgePath = ResolveBridgeScriptPath(rid);
-            var nodePath = ResolveNodeExecutablePath(rid);
-
             await output.WriteLineAsync($"nLink self-test (bridge) | RID={rid}");
-            await output.WriteLineAsync($"Node: {nodePath}");
-            await output.WriteLineAsync($"Bridge: {bridgePath}");
-
-            await RunBridgeHelloPingAsync(nodePath, bridgePath, ct);
+            if (GoBridgeBundle.Packaged is { } go)
+            {
+                var bundle = BridgeBundleIdentity.Load(go);
+                BridgeBundleStartupGuard.EnsureTrustedForStartup(bundle, error.WriteLine, (_, _) => { });
+                await output.WriteLineAsync($"Go: {bundle.BridgeScriptPath}");
+                var start = BridgeSupervisor.CreateStartInfo(bundle, () => throw new InvalidOperationException("Expected Go bridge."));
+                await RunBridgeHelloPingAsync(start, bundle, ct);
+            }
+            else
+            {
+                var bridgePath = ResolveBridgeScriptPath(rid);
+                var nodePath = ResolveNodeExecutablePath(rid);
+                await output.WriteLineAsync($"Node: {nodePath}");
+                await output.WriteLineAsync($"Bridge: {bridgePath}");
+                await RunBridgeHelloPingAsync(new ProcessStartInfo
+                {
+                    FileName = nodePath,
+                    Arguments = QuoteArgument(bridgePath),
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(bridgePath) ?? Environment.CurrentDirectory
+                }, null, ct);
+            }
 
             await output.WriteLineAsync("PASS");
             return 0;
@@ -41,27 +62,18 @@ internal static class BridgeSelfTestRunner
         }
     }
 
-    private static async Task RunBridgeHelloPingAsync(string nodePath, string bridgePath, CancellationToken ct)
+    private static async Task RunBridgeHelloPingAsync(ProcessStartInfo start, BridgeBundleIdentity? go, CancellationToken ct)
     {
         using var process = new Process
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = nodePath,
-                Arguments = QuoteArgument(bridgePath),
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(bridgePath) ?? Environment.CurrentDirectory
-            },
+            StartInfo = start,
             EnableRaisingEvents = true
         };
 
-        if (!process.Start())
+        using (go?.LockGoImageForLaunch())
         {
-            throw new InvalidOperationException("Could not start bridge process.");
+            if (!process.Start())
+                throw new InvalidOperationException("Could not start bridge process.");
         }
 
         process.StandardInput.AutoFlush = true;
@@ -93,6 +105,11 @@ internal static class BridgeSelfTestRunner
             {
                 throw new InvalidOperationException($"Unexpected hello response: {helloEvent.Name}");
             }
+            if (go is not null &&
+                (helloEvent.Root.GetProperty("protocol").GetInt32() != BridgeProtocolVersion ||
+                 !helloEvent.Root.GetProperty("channels").EnumerateArray().Select(c => c.GetString())
+                     .SequenceEqual(new[] { "control", "media", "bulk" })))
+                throw new InvalidOperationException("Unexpected Go bridge protocol or channels.");
 
             await process.StandardInput.WriteLineAsync("{\"id\":\"2\",\"cmd\":\"ping\"}").ConfigureAwait(false);
             var pongLine = await ReadLineWithTimeoutAsync(process, PingTimeout, ct).ConfigureAwait(false);
@@ -108,6 +125,8 @@ internal static class BridgeSelfTestRunner
                 TryKillProcess(process);
                 throw new TimeoutException("Bridge shutdown timed out.");
             }
+            if (go is not null && process.ExitCode != 0)
+                throw new InvalidOperationException($"Go bridge exited with code {process.ExitCode}.");
         }
         finally
         {

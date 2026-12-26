@@ -98,3 +98,4 @@ $manifest = [ordered]@{
 [IO.File]::WriteAllText((Join-Path $destination 'bridge-manifest.json'), ($manifest | ConvertTo-Json -Depth 4), $utf8)
 Assert-GoBridgeBundle $destination $manifest.appVersion $manifest.bridgeExecutableSha256
 Write-Host "[nLink] Verified Go bridge SHA-256: $($manifest.bridgeExecutableSha256)"
+return $manifest.bridgeExecutableSha256

@@ -1,0 +1,11 @@
+# Opt-in Go regular bridge; the paid Tuna sidecar remains separate.
+nLink.exe
+appsettings.json
+bridge/win-x64/
+bridge/win-x64/nkn-bridge.exe
+bridge/win-x64/bridge-manifest.json
+bridge/win-x64/bridge-dependencies.json
+bridge/win-x64/THIRD-PARTY-NOTICES.txt
+tuna/win-x64/
+tuna/win-x64/nlink-tuna-sidecar.exe
+tuna/win-x64/tuna-sidecar-manifest.json
