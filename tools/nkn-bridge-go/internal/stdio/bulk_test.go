@@ -937,6 +937,13 @@ func TestRunStdoutFailureInterruptsBlockedBulkEntry(t *testing.T) {
 	})
 }
 
+// The sampler resets counts on its next tick even if no more frames arrive.
+func (b *bridge) bulkCounts() bulkSendCounts {
+	b.lockPublication()
+	defer b.unlockPublication()
+	return b.current.bulk.counts
+}
+
 func TestDefaultBulkStartsOnFirstValidFrameAndUnusedReconnectStaysQuiet(t *testing.T) {
 	t.Setenv("NLINK_NKN_BULK_SEND_MODE", "")
 	synctest.Test(t, func(t *testing.T) {
@@ -958,7 +965,7 @@ func TestDefaultBulkStartsOnFirstValidFrameAndUnusedReconnectStaysQuiet(t *testi
 		requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("first", []byte{2})))))
 		synctest.Wait()
 		if q := b.current.bulk; q == nil || q.concurrency != 4 || q.selection != nil ||
-			q.counts != (bulkSendCounts{enqueued: 1, fanout: 1, payloadBytesEnqueued: 1, payloadBytesSent: 1}) {
+			b.bulkCounts() != (bulkSendCounts{enqueued: 1, fanout: 1, payloadBytesEnqueued: 1, payloadBytesSent: 1}) {
 			t.Fatalf("first valid frame did not use default fanout: %+v", q)
 		}
 		time.Sleep(bulkSampleWindow)
@@ -988,7 +995,7 @@ func TestConnectBulkConcurrencyKeepsUnusedReplacementQuiet(t *testing.T) {
 		}
 		requireOK(t, b.readSend(bufio.NewReader(bytes.NewReader(sendFrameTo("first", []byte{1})))))
 		synctest.Wait()
-		if q := b.current.bulk; q == nil || q.concurrency != 2 || q.counts.fanout != 1 {
+		if q := b.current.bulk; q == nil || q.concurrency != 2 || b.bulkCounts().fanout != 1 {
 			t.Fatalf("first bulk frame did not use the exact-key override: %+v", q)
 		}
 		time.Sleep(bulkSampleWindow)
@@ -1036,7 +1043,8 @@ func checkConnectModeIsCapturedWithoutStartingSampler(t *testing.T, mode, alias 
 			synctest.Wait()
 		}
 		send()
-		if q := b.current.bulk; q.selection == nil || q.selection.mode != mode || q.counts.fallback != 1 || q.counts.fanout != 1 {
+		counts := b.bulkCounts()
+		if q := b.current.bulk; q.selection == nil || q.selection.mode != mode || counts.fallback != 1 || counts.fanout != 1 {
 			t.Fatalf("%s on a lane without subclients must fall back once", mode)
 		}
 		time.Sleep(bulkSampleWindow)
@@ -1055,7 +1063,8 @@ func checkConnectModeIsCapturedWithoutStartingSampler(t *testing.T, mode, alias 
 		_, err := b.dispatch([]byte(`{"cmd":"setBulkSendPolicy","mode":"fanout","concurrency":1}`))
 		requireOK(t, err)
 		send()
-		if q := b.current.bulk; q.selection != nil || q.counts.fallback != 0 || q.counts.fanout != 1 || q.concurrency != 1 {
+		counts = b.bulkCounts()
+		if q := b.current.bulk; q.selection != nil || counts.fallback != 0 || counts.fanout != 1 || q.concurrency != 1 {
 			t.Fatalf("explicit fanout did not replace the initial %s selection", mode)
 		}
 	})

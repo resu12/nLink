@@ -45,15 +45,7 @@ func TestFixtureTransportHealthBulkPolicyAcrossSwitchAndReconnect(t *testing.T) 
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
 			synctest.Test(t, func(t *testing.T) {
 				reader, input := io.Pipe()
-				var records []record
-				out := writeFunc(func(p []byte) (int, error) {
-					var r record
-					if err := json.Unmarshal(p, &r); err != nil {
-						return 0, err // No binary payloads expected.
-					}
-					records = append(records, r)
-					return len(p), nil
-				})
+				out := new(summaryRecorder)
 				var lanes []*heldSubclients
 				done := make(chan error, 1)
 				go func() {
@@ -72,10 +64,10 @@ func TestFixtureTransportHealthBulkPolicyAcrossSwitchAndReconnect(t *testing.T) 
 					{`{"cmd":"setBulkSendPolicy","mode":"round_robin","concurrency":6,"id":"step"}`, "round_robin", 6},
 					{`{"cmd":"connect","identifier":"peer","id":"step"}`, "fanout", 4},
 				} {
-					records = nil
 					_, err := io.WriteString(input, step.cmd+"\n")
 					requireOK(t, err)
 					synctest.Wait()
+					records := out.take()
 					if !slices.ContainsFunc(records, func(r record) bool { return r["event"] == "ok" && r["id"] == "step" }) {
 						t.Fatalf("step %d not acknowledged: %v", i+1, records)
 					}
@@ -84,11 +76,11 @@ func TestFixtureTransportHealthBulkPolicyAcrossSwitchAndReconnect(t *testing.T) 
 							requireOK(t, l.ready(l.id))
 						}
 					}
-					records = nil
+					out.take() // Exclude the readiness records from the next sampling window.
 					time.Sleep(2 * time.Second)
 					synctest.Wait()
 					summaries := 0
-					for _, r := range records {
+					for _, r := range out.take() {
 						switch r["event"] {
 						case "bridge_bulk_send_summary", "bulk_queue_state":
 							if i != 1 {
@@ -389,19 +381,14 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 				var control, bulk recordingLane
 				var media rejectingMediaLane
 				var diag bytes.Buffer
-				var windows []record
+				windows := &summaryRecorder{event: "bridge_transport_health_summary"}
 				var published [3]int
 				out := writeFunc(func(p []byte) (int, error) {
 					if p[0] == 0 {
 						published[p[3]]++
-					} else if bytes.Contains(p, []byte(`"event":"bridge_transport_health_summary"`)) {
-						var w record
-						if err := json.Unmarshal(p, &w); err != nil {
-							return 0, err
-						}
-						windows = append(windows, w)
+						return len(p), nil
 					}
-					return len(p), nil
+					return windows.Write(p)
 				})
 				done := make(chan error, 1)
 				go func() {
@@ -446,9 +433,7 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 				}
 				time.Sleep(1999 * time.Millisecond)
 				synctest.Wait()
-				if len(windows) != 0 {
-					t.Fatal("transport health emitted before its first two-second tick")
-				}
+				windows.checkCount(t, 0)
 				for i, expected := range []int{wantSent, 0} {
 					delay := 2 * time.Second
 					if i == 0 {
@@ -457,14 +442,13 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 					time.Sleep(delay) // Virtual time only: no IPC or SDK sends.
 					synctest.Wait()
 					if mode == "" {
-						if len(windows) != 0 {
-							t.Fatalf("default fixture published partial health: %v", windows)
-						}
+						windows.checkCount(t, 0)
 						continue
 					}
-					if len(windows) != i+1 || windows[i]["sample_window_ms"] != float64(2000) ||
-						windows[i]["frames_sent_since_last"] != float64(expected) || len(windows[i]) != 34 {
-						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, windows)
+					w := windows.checkCount(t, i+1)
+					if w["sample_window_ms"] != float64(2000) ||
+						w["frames_sent_since_last"] != float64(expected) || len(w) != 34 {
+						t.Fatalf("window %d: want 2000 ms, %d successful sends, receive counts, ages and readiness; got %v", i+1, expected, w)
 					}
 					for j, lane := range []string{"control", "media", "bulk", "total"} {
 						want := wantReceived[j]
@@ -473,14 +457,13 @@ func testFixtureTransportHealth(t *testing.T, receiveOnly bool) {
 							if want[0] != 0 { // All callbacks in this fixture arrive at time zero.
 								age = (i + 1) * 2000
 							}
-							if got := windows[i][lane+"_last_received_age_ms"]; got != float64(age) {
+							if got := w[lane+"_last_received_age_ms"]; got != float64(age) {
 								t.Fatalf("window %d: %s age %v, want %d", i+1, lane, got, age)
 							}
 						}
 						if i == 1 {
 							want = [2]int{}
 						}
-						w := windows[i]
 						if w[lane+"_messages_received_since_last"] != float64(want[0]) || w[lane+"_bytes_received_since_last"] != float64(want[1]) {
 							t.Fatalf("window %d, %s: want %d messages / %d bytes; got %v", i+1, lane, want[0], want[1], w)
 						}
@@ -593,25 +576,8 @@ func TestFixtureTransportHealthReadinessAgeStartsWithLastLaneWithoutTraffic(t *t
 			synctest.Test(t, func(t *testing.T) {
 				reader, input := io.Pipe()
 				var lanes []*recordingLane
-				var windows []record
+				out := new(summaryRecorder)
 				ready := 0
-				out := writeFunc(func(p []byte) (int, error) {
-					if p[0] == 0 {
-						t.Error("unexpected inbound payload")
-					} else {
-						var r record
-						if err := json.Unmarshal(p, &r); err != nil {
-							return 0, err
-						}
-						switch r["event"] {
-						case "ready":
-							ready++
-						case "bridge_transport_health_summary":
-							windows = append(windows, r)
-						}
-					}
-					return len(p), nil
-				})
 				done := make(chan error, 1)
 				go func() {
 					done <- Run(reader, out, bufferSink{io.Discard}, func(id string) Lane {
@@ -635,6 +601,15 @@ func TestFixtureTransportHealthReadinessAgeStartsWithLastLaneWithoutTraffic(t *t
 						time.Sleep(2 * time.Second)
 					}
 					synctest.Wait()
+					var windows []record
+					for _, r := range out.take() {
+						switch r["event"] {
+						case "ready":
+							ready++
+						case "bridge_transport_health_summary":
+							windows = append(windows, r)
+						}
+					}
 					wantReady := 1
 					if i == 0 {
 						wantReady = 0
@@ -648,13 +623,13 @@ func TestFixtureTransportHealthReadinessAgeStartsWithLastLaneWithoutTraffic(t *t
 						}
 						continue
 					}
-					if len(windows) != i+1 {
+					if len(windows) != 1 {
 						t.Fatalf("tick %d: got %d summaries", i+1, len(windows))
 					}
 					for field, want := range map[string]int{"control_ready": 1, "media_ready": 1, "bulk_ready": wantReady,
 						"ready_emitted": wantReady, "client_ready_age_ms": wantAge, "sample_window_ms": 2000,
 						"frames_sent_since_last": 0, "total_messages_received_since_last": 0, "total_bytes_received_since_last": 0} {
-						if got := windows[i][field]; got != float64(want) {
+						if got := windows[0][field]; got != float64(want) {
 							t.Errorf("tick %d: %s = %v, want %d", i+1, field, got, want)
 						}
 					}
@@ -675,7 +650,8 @@ func TestFixtureTransportHealthOnlyControlLossCountsAndReasonSurvivesIdle(t *tes
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
 			synctest.Test(t, func(t *testing.T) {
 				reader, input := io.Pipe()
-				var out, diag bytes.Buffer
+				var out summaryRecorder
+				var diag bytes.Buffer
 				var lanes []*recordingLane
 				done := make(chan error, 1)
 				go func() {
@@ -707,13 +683,7 @@ func TestFixtureTransportHealthOnlyControlLossCountsAndReasonSurvivesIdle(t *tes
 					time.Sleep(time.Second)
 					synctest.Wait()
 					var summaries []record
-					for dec := json.NewDecoder(&out); ; {
-						var r record
-						err := dec.Decode(&r)
-						if err == io.EOF {
-							break
-						}
-						requireOK(t, err) // No binary payload may be published.
+					for _, r := range out.take() {
 						switch r["event"] {
 						case "disconnected":
 							reasons = append(reasons, r["reason"])

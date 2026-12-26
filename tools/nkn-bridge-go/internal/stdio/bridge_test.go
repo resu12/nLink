@@ -63,24 +63,32 @@ func (b *bridge) takePublished(out *bytes.Buffer) []byte {
 
 // Run owns its bridge, so observe its timer-driven summaries at the writer.
 type summaryRecorder struct {
-	event   string
+	event   string // Empty: keep every record and reject non-JSON output.
 	mu      sync.Mutex
 	records []record
 }
 
 func (s *summaryRecorder) Write(p []byte) (int, error) {
-	if len(p) > 0 && p[0] == '{' {
+	if s.event == "" || (len(p) > 0 && p[0] == '{') {
 		var r record
 		if err := json.Unmarshal(p, &r); err != nil {
 			return 0, err
 		}
-		if r["event"] == s.event {
+		if s.event == "" || r["event"] == s.event {
 			s.mu.Lock()
 			s.records = append(s.records, r)
 			s.mu.Unlock()
 		}
 	}
 	return len(p), nil
+}
+
+func (s *summaryRecorder) take() []record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	records := s.records
+	s.records = nil
+	return records
 }
 
 func (s *summaryRecorder) checkCount(t *testing.T, want int) record {

@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,6 +25,53 @@ import (
 type countedLane struct {
 	*fixtureLane
 	closes int
+}
+
+// synctest.Wait finishes the current tick. Take snapshots under the writers'
+// lock so reads are also ordered before callbacks on the next tick.
+type timedFixture struct {
+	mu    sync.Mutex
+	lanes []*fixtureLane
+	out   []byte
+}
+
+func (f *timedFixture) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.out = append(f.out, p...)
+	return len(p), nil
+}
+
+func (f *timedFixture) snapshot() ([]*fixtureLane, []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.lanes), bytes.Clone(f.out)
+}
+
+func startTimedFixture(t *testing.T) (*io.PipeWriter, *timedFixture, func()) {
+	in, input := io.Pipe()
+	stderr, diagnostic := io.Pipe()
+	go io.Copy(io.Discard, stderr)
+	f := new(timedFixture)
+	factory := newFixtureLanes()
+	done := make(chan error, 1)
+	go func() {
+		done <- stdio.Run(in, f, diagnostic, func(id string) stdio.Lane {
+			l := factory(id).(*fixtureLane)
+			f.mu.Lock()
+			f.lanes = append(f.lanes, l)
+			f.mu.Unlock()
+			return l
+		})
+	}()
+	return input, f, func() {
+		input.Close()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+		diagnostic.Close()
+		stderr.Close()
+	}
 }
 
 func TestFixtureOneTLSFallbackWithoutTraffic(t *testing.T) {
@@ -71,28 +120,8 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
 			t.Setenv(stimulus, a)
 			synctest.Test(t, func(t *testing.T) {
-				in, input := io.Pipe()
-				stderr, diagnostic := io.Pipe()
-				defer stderr.Close()
-				go io.Copy(io.Discard, stderr)
-				var out bytes.Buffer
-				var lanes []*fixtureLane
-				factory := newFixtureLanes()
-				done := make(chan error, 1)
-				go func() {
-					done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
-						l := factory(id).(*fixtureLane)
-						lanes = append(lanes, l)
-						return l
-					})
-				}()
-				defer func() {
-					input.Close()
-					if err := <-done; err != nil {
-						t.Error(err)
-					}
-					diagnostic.Close()
-				}()
+				input, fixture, stop := startTimedFixture(t)
+				defer stop()
 				options := ""
 				if tc.preflight || tc.name == "enabled" {
 					options = fmt.Sprintf(`,"preflightRpcEnabled":%t,"preflightTimeoutMs":700,"preflightConcurrency":8,"preflightCacheTtlMs":600000`, tc.preflight)
@@ -112,15 +141,18 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 				if tc.name == "preflight-timeout" {
 					time.Sleep(999 * time.Millisecond)
 					synctest.Wait()
+					lanes, _ := fixture.snapshot()
 					if len(lanes) != 3 {
 						t.Fatalf("999 ms: got %d lanes, want only the initial three", len(lanes))
 					}
 					time.Sleep(time.Millisecond)
 					synctest.Wait()
+					lanes, _ = fixture.snapshot()
 					if len(lanes) != 6 {
 						t.Fatalf("1000 ms: got %d lanes, want one TLS retry (six lanes total)", len(lanes))
 					}
 				}
+				offset := 0
 				var transcript []map[string]any
 				acks, ready, pongs := 0, 0, 0
 				for i, want := range ticks {
@@ -137,6 +169,7 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 					}
 					time.Sleep(time.Until(started.Add(time.Duration(i+1) * 2 * time.Second)))
 					synctest.Wait()
+					lanes, out := fixture.snapshot()
 					if len(lanes) != want.clients {
 						t.Fatalf("tick %d: got %d lanes, want %d", i+1, len(lanes), want.clients)
 					}
@@ -160,7 +193,9 @@ func checkFixtureRPCFallback(t *testing.T, multiple bool) {
 						}
 					}
 					summaries := 0
-					for dec := json.NewDecoder(&out); ; {
+					dec := json.NewDecoder(bytes.NewReader(out[offset:]))
+					offset = len(out)
+					for {
 						var r map[string]any
 						err := dec.Decode(&r)
 						if err == io.EOF {
@@ -239,28 +274,8 @@ func TestFixtureReconnectCancelsPendingRPCFallback(t *testing.T) {
 	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")
 	t.Setenv("NLINK_FIXTURE_TLS_ONLY_RPC", rpc)
 	synctest.Test(t, func(t *testing.T) {
-		in, input := io.Pipe()
-		stderr, diagnostic := io.Pipe()
-		defer stderr.Close()
-		go io.Copy(io.Discard, stderr)
-		var out bytes.Buffer
-		var lanes []*fixtureLane
-		factory := newFixtureLanes()
-		done := make(chan error, 1)
-		go func() {
-			done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
-				l := factory(id).(*fixtureLane)
-				lanes = append(lanes, l)
-				return l
-			})
-		}()
-		defer func() {
-			input.Close()
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-			diagnostic.Close()
-		}()
+		input, fixture, stop := startTimedFixture(t)
+		defer stop()
 		start := time.Now()
 		connect := func(peer string) {
 			t.Helper()
@@ -273,6 +288,7 @@ func TestFixtureReconnectCancelsPendingRPCFallback(t *testing.T) {
 			t.Helper()
 			time.Sleep(time.Until(start.Add(time.Duration(ms) * time.Millisecond)))
 			synctest.Wait()
+			lanes, out := fixture.snapshot()
 			if len(lanes) != count {
 				t.Fatalf("%d ms: got %d lanes, want %d", ms, len(lanes), count)
 			}
@@ -280,7 +296,7 @@ func TestFixtureReconnectCancelsPendingRPCFallback(t *testing.T) {
 			if ms >= 4500 {
 				wantReady = 1
 			}
-			if ready := bytes.Count(out.Bytes(), []byte(`"event":"ready"`)); ready != wantReady {
+			if ready := bytes.Count(out, []byte(`"event":"ready"`)); ready != wantReady {
 				t.Fatalf("%d ms: got %d ready events, want %d", ms, ready, wantReady)
 			}
 			for i, l := range lanes {
@@ -314,7 +330,8 @@ func TestFixtureReconnectCancelsPendingRPCFallback(t *testing.T) {
 
 		var attempts []any
 		var events []string
-		for dec := json.NewDecoder(&out); ; {
+		_, out := fixture.snapshot()
+		for dec := json.NewDecoder(bytes.NewReader(out)); ; {
 			var r map[string]any
 			err := dec.Decode(&r)
 			if err == io.EOF {
@@ -364,28 +381,8 @@ func TestFixtureOneTLSFallbackDuringHeldJSONSend(t *testing.T) {
 	t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", "1")
 	t.Setenv("NLINK_FIXTURE_TLS_ONLY_RPC", rpc)
 	synctest.Test(t, func(t *testing.T) {
-		in, input := io.Pipe()
-		stderr, diagnostic := io.Pipe()
-		defer stderr.Close()
-		go io.Copy(io.Discard, stderr)
-		var out bytes.Buffer
-		var lanes []*fixtureLane
-		factory := newFixtureLanes()
-		done := make(chan error, 1)
-		go func() {
-			done <- stdio.Run(in, &out, diagnostic, func(id string) stdio.Lane {
-				l := factory(id).(*fixtureLane)
-				lanes = append(lanes, l)
-				return l
-			})
-		}()
-		defer func() {
-			input.Close()
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-			diagnostic.Close()
-		}()
+		input, fixture, stop := startTimedFixture(t)
+		defer stop()
 		write := func(line string) {
 			t.Helper()
 			if _, err := io.WriteString(input, line+"\n"); err != nil {
@@ -395,24 +392,28 @@ func TestFixtureOneTLSFallbackDuringHeldJSONSend(t *testing.T) {
 		}
 		write(`{"cmd":"connect","id":"bootstrap","identifier":"peer","connectId":"attempt-A","seedRpc":"https://rpc-a.test","fallbackDelayMs":2500}`)
 		write(`{"cmd":"send","id":"held","destination":"hold-control.fixture","payloadBase64":"YQ=="}`)
-		if bytes.Count(out.Bytes(), []byte("entered-control.fixture")) != 1 || strings.Contains(out.String(), `"event":"ready"`) {
-			t.Fatalf("expected one send entry before readiness: %q", out.Bytes())
+		_, entry := fixture.snapshot()
+		if bytes.Count(entry, []byte("entered-control.fixture")) != 1 || bytes.Contains(entry, []byte(`"event":"ready"`)) {
+			t.Fatalf("expected one send entry before readiness: %q", entry)
 		}
-		out.Reset() // Discard the connect ACK and binary entry marker.
+		offset := len(entry) // Discard the connect ACK and binary entry marker.
 		write(`{"cmd":"ping","id":"queued"}`)
 		time.Sleep(2499 * time.Millisecond)
 		synctest.Wait()
+		lanes, out := fixture.snapshot()
 		if len(lanes) != 3 || len(lanes[0].gates["control"]) != 1 ||
-			strings.Contains(out.String(), `"id":`) || strings.Contains(out.String(), `"event":"ready"`) {
-			t.Fatalf("send did not stay pending until fallback: %s", &out)
+			bytes.Contains(out[offset:], []byte(`"id":`)) || bytes.Contains(out[offset:], []byte(`"event":"ready"`)) {
+			t.Fatalf("send did not stay pending until fallback: %s", out[offset:])
 		}
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
-		if ready := strings.Count(out.String(), `"event":"ready"`); len(lanes) != 6 || ready != 1 {
+		lanes, out = fixture.snapshot()
+		if ready := bytes.Count(out[offset:], []byte(`"event":"ready"`)); len(lanes) != 6 || ready != 1 {
 			t.Fatalf("at 2500 ms: got %d lanes and %d ready events, want 6 and 1", len(lanes), ready)
 		}
 		time.Sleep(3500 * time.Millisecond)
 		synctest.Wait()
+		lanes, out = fixture.snapshot()
 		if len(lanes) != 6 {
 			t.Fatalf("unexpected additional bootstrap: %d lanes", len(lanes))
 		}
@@ -423,7 +424,7 @@ func TestFixtureOneTLSFallbackDuringHeldJSONSend(t *testing.T) {
 		}
 		var attempts []any
 		var replies []map[string]any
-		for dec := json.NewDecoder(&out); ; {
+		for dec := json.NewDecoder(bytes.NewReader(out[offset:])); ; {
 			var r map[string]any
 			err := dec.Decode(&r)
 			if err == io.EOF {
@@ -453,30 +454,21 @@ func TestFixtureSDKErrorHealthWindows(t *testing.T) {
 			t.Setenv("NLINK_FIXTURE_TRANSPORT_HEALTH", tc.optIn)
 			t.Setenv("NLINK_FIXTURE_HEALTH_SDK_ERRORS", "1")
 			synctest.Test(t, func(t *testing.T) {
-				in, input := io.Pipe()
-				stderr, diagnostic := io.Pipe()
-				defer stderr.Close()
-				go io.Copy(io.Discard, stderr)
-				var out bytes.Buffer
-				done := make(chan error, 1)
-				go func() { done <- stdio.Run(in, &out, diagnostic, newFixtureLanes()) }()
-				defer func() {
-					input.Close()
-					if err := <-done; err != nil {
-						t.Error(err)
-					}
-					diagnostic.Close()
-				}()
+				input, fixture, stop := startTimedFixture(t)
+				defer stop()
 				if _, err := io.WriteString(input, "{\"cmd\":\"connect\",\"identifier\":\"peer\"}\n"); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				ready := 0
+				ready, offset := 0, 0
 				for i, counts := range [][2]int{{1, 2}, {0, 0}} {
 					time.Sleep(2 * time.Second)
 					synctest.Wait()
 					summaries := 0
-					for dec := json.NewDecoder(&out); ; {
+					_, out := fixture.snapshot()
+					dec := json.NewDecoder(bytes.NewReader(out[offset:]))
+					offset = len(out)
+					for {
 						var r map[string]any
 						err := dec.Decode(&r)
 						if err == io.EOF {
@@ -698,23 +690,18 @@ func checkFanoutRetryAtReconnect(t *testing.T, boundary string) {
 			write(append(append(h, dst...), 42))
 		}
 		write([]byte("{\"cmd\":\"connect\",\"identifier\":\"round-robin-fixture\"}\n{\"cmd\":\"setBulkSendPolicy\",\"mode\":\"round_robin\",\"concurrency\":4}\n"))
-		send(2, "rr-reject-all.fixture") // An independent fanout really succeeded.
-		send(2, "rr-fanout-not-ready-once.fixture")
-		send(0, "release-bulk-fanout.fixture")
 		if old == nil {
 			t.Fatal("round-robin bulk lane did not start")
 		}
 		var release func()
 		var atMarker bool
-		if boundary == "admission" {
-			old.fanout.lock()
-			release = old.fanout.unlock
-		} else {
+		var retry atomic.Bool
+		if boundary != "admission" {
 			allow := make(chan struct{})
 			release = func() { close(allow) }
 			publish := old.message
 			old.message = func(src, topic string, data []byte, arrived time.Time) (bool, error) {
-				if src != "bulk-fanout-call.fixture" {
+				if src != "bulk-fanout-call.fixture" || !retry.Load() {
 					return publish(src, topic, data, arrived)
 				}
 				atMarker = true
@@ -727,6 +714,15 @@ func checkFanoutRetryAtReconnect(t *testing.T, boundary string) {
 				}
 				return published, err
 			}
+		}
+		send(2, "rr-reject-all.fixture") // An independent fanout really succeeded.
+		send(2, "rr-fanout-not-ready-once.fixture")
+		send(0, "release-bulk-fanout.fixture")
+		if boundary == "admission" {
+			old.fanout.lock()
+			release = old.fanout.unlock
+		} else {
+			retry.Store(true)
 		}
 		defer func() {
 			if release != nil {
