@@ -1,3 +1,4 @@
+// Modified by nLink: distinguish unregistered clients from failed sends.
 package nkn
 
 import (
@@ -51,6 +52,7 @@ var (
 	ErrAddrNotAllowed       = errors.New("address not allowed")
 	ErrCreateClientFailed   = errors.New("failed to create client")
 	ErrNilClient            = errors.New("client is nil")
+	ErrClientNotReady       = errors.New("client not ready")
 	ErrNotNanoPay           = errors.New("not nano pay transaction")
 	ErrWrongRecipient       = errors.New("wrong nano pay recipient")
 	ErrNanoPayClosed        = errors.New("use of closed nano pay claimer")

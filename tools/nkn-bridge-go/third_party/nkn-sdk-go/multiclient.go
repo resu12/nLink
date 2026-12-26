@@ -1,4 +1,4 @@
-// Modified by nLink: cancellable lane initialization and shutdown.
+// Modified by nLink: cancellable lanes and registered subclient readiness.
 package nkn
 
 import (
@@ -71,8 +71,9 @@ func removeIdentifier(src string) (string, string) {
 // reliable streaming protocol similar to TCP based on ncp
 // (https://github.com/nknorg/ncp-go).
 type MultiClient struct {
-	OnConnect *OnConnect // Event emitting channel when at least one client connects to node and becomes ready to send messages. One should only use the first event of the channel.
-	OnMessage *OnMessage // Event emitting channel when at least one client receives a message (not including reply or ACK).
+	ReadyChanged chan struct{} // Coalescing wakeup. Inspect Client.IsReady for the current set.
+	OnConnect    *OnConnect    // Event emitting channel when at least one client connects to node and becomes ready to send messages. One should only use the first event of the channel.
+	OnMessage    *OnMessage    // Event emitting channel when at least one client receives a message (not including reply or ACK).
 
 	config        *ClientConfig
 	offset        int
@@ -133,6 +134,7 @@ func NewMultiClientContext(parent context.Context, account *Account, baseIdentif
 
 	ctx, cancel := context.WithCancel(parent)
 	m := &MultiClient{
+		ReadyChanged:  make(chan struct{}, 1),
 		cancel:        cancel,
 		createDone:    make(chan struct{}),
 		config:        config,
@@ -156,7 +158,7 @@ func NewMultiClientContext(parent context.Context, account *Account, baseIdentif
 	for i := -offset; i < numSubClients; i++ {
 		wg.Add(1)
 		go func(i int) {
-			client, err := newClient(ctx, account, addIdentifier(baseIdentifier, i), config)
+			client, err := newClient(ctx, account, addIdentifier(baseIdentifier, i), config, m.ReadyChanged)
 			if err != nil {
 				log.Println(err)
 				wg.Done()
@@ -204,6 +206,8 @@ func NewMultiClientContext(parent context.Context, account *Account, baseIdentif
 							return
 						}
 						m.OnConnect.receive(node)
+						// Registration can beat installation in the clients map.
+						client.signalReadyChange()
 						m.lock.RUnlock()
 					case <-m.onClose:
 						return
@@ -418,6 +422,9 @@ func (m *MultiClient) sendWithClient(clientID int, dests []string, payload *payl
 	client := m.GetClient(clientID)
 	if client == nil {
 		return ErrNilClient
+	}
+	if !client.IsReady() {
+		return ErrClientNotReady
 	}
 
 	return client.send(addMultiClientPrefix(dests, clientID), payload, encrypted, maxHoldingSeconds)
@@ -887,8 +894,8 @@ func (m *MultiClient) GetNonceByAddress(address string, txPool bool) (int64, err
 // SeedRPCServerAddr if failed.
 func (m *MultiClient) GetNonceByAddressContext(ctx context.Context, address string, txPool bool) (int64, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetNonceContext(ctx, address, txPool, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetNonceContext(ctx, address, txPool, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -907,8 +914,8 @@ func (m *MultiClient) GetHeight() (int32, error) {
 // SeedRPCServerAddr if failed.
 func (m *MultiClient) GetHeightContext(ctx context.Context) (int32, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetHeightContext(ctx, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetHeightContext(ctx, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -939,8 +946,8 @@ func (m *MultiClient) BalanceByAddress(address string) (*Amount, error) {
 // SeedRPCServerAddr if failed.
 func (m *MultiClient) BalanceByAddressContext(ctx context.Context, address string) (*Amount, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetBalanceContext(ctx, address, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetBalanceContext(ctx, address, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -959,8 +966,8 @@ func (m *MultiClient) GetSubscribers(topic string, offset, limit int, meta, txPo
 // SeedRPCServerAddr if failed.
 func (m *MultiClient) GetSubscribersContext(ctx context.Context, topic string, offset, limit int, meta, txPool bool, subscriberHashPrefix []byte) (*Subscribers, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetSubscribersContext(ctx, topic, offset, limit, meta, txPool, subscriberHashPrefix, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetSubscribersContext(ctx, topic, offset, limit, meta, txPool, subscriberHashPrefix, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -979,8 +986,8 @@ func (m *MultiClient) GetSubscription(topic string, subscriber string) (*Subscri
 // SeedRPCServerAddr if failed.
 func (m *MultiClient) GetSubscriptionContext(ctx context.Context, topic string, subscriber string) (*Subscription, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetSubscriptionContext(ctx, topic, subscriber, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetSubscriptionContext(ctx, topic, subscriber, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -999,8 +1006,8 @@ func (m *MultiClient) GetSubscribersCount(topic string, subscriberHashPrefix []b
 // followed by this multiclient's SeedRPCServerAddr if failed.
 func (m *MultiClient) GetSubscribersCountContext(ctx context.Context, topic string, subscriberHashPrefix []byte) (int, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetSubscribersCountContext(ctx, topic, subscriberHashPrefix, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetSubscribersCountContext(ctx, topic, subscriberHashPrefix, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -1019,8 +1026,8 @@ func (m *MultiClient) GetRegistrant(name string) (*Registrant, error) {
 // SeedRPCServerAddr if failed.
 func (m *MultiClient) GetRegistrantContext(ctx context.Context, name string) (*Registrant, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := GetRegistrantContext(ctx, name, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := GetRegistrantContext(ctx, name, cfg)
 			if err == nil {
 				return res, err
 			}
@@ -1039,8 +1046,8 @@ func (m *MultiClient) SendRawTransaction(txn *transaction.Transaction) (string, 
 // followed by this multiclient's SeedRPCServerAddr if failed.
 func (m *MultiClient) SendRawTransactionContext(ctx context.Context, txn *transaction.Transaction) (string, error) {
 	for _, c := range m.GetClients() {
-		if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-			res, err := SendRawTransactionContext(ctx, txn, c.wallet.config)
+		if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+			res, err := SendRawTransactionContext(ctx, txn, cfg)
 			if err == nil {
 				return res, err
 			}

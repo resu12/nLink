@@ -22,3 +22,6 @@ replacement in the Tuna sidecar.
   I/O, retry waits and shutdown to the owning lane. Base startup success on
   an installed client, cancel unfinished sibling dials and wait for their
   constructors to leave before closing. Synchronize node and block-hash reads.
+- `client.go`, `multiclient.go`, `error.go`: expose registered subclients
+  and signal readiness changes. Bind registration, challenges, reconnects
+  and writes to the original socket. Snapshot the node RPC across reconnect.

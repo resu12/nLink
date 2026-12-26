@@ -67,7 +67,7 @@ func openSDKPipes(t *testing.T, cfg *nkn.ClientConfig, account *nkn.Account, id,
 }
 
 func configureSDKPipes(t *testing.T, cfg *nkn.ClientConfig, nodeKey string, count int,
-	subscribers func(json.RawMessage) any) <-chan *websocket.Conn {
+	lookup func(string, json.RawMessage) any) <-chan *websocket.Conn {
 	t.Helper()
 	cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
 	cfg.ConnectRetries, cfg.RPCConcurrency = 1, 1
@@ -87,8 +87,8 @@ func configureSDKPipes(t *testing.T, cfg *nkn.ClientConfig, nodeKey string, coun
 			if json.NewDecoder(req.Body).Decode(&rpc) != nil {
 				return
 			}
-			if rpc.Method == "getsubscribers" && subscribers != nil {
-				result := subscribers(rpc.Params)
+			if rpc.Method != "getwsaddr" && lookup != nil {
+				result := lookup(rpc.Method, rpc.Params)
 				fmt.Fprint(server, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
 				if result == nil {
 					fmt.Fprint(server, `{"error":{"code":1,"message":"fixture page limit"}}`)
@@ -130,7 +130,12 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 	subscribers func(json.RawMessage) any) (*nkn.MultiClient, []*websocket.Conn) {
 	t.Helper()
 	count := max(1, subClients)
-	sockets := configureSDKPipes(t, cfg, nodeKey, count, subscribers)
+	sockets := configureSDKPipes(t, cfg, nodeKey, count, func(method string, params json.RawMessage) any {
+		if method == "getsubscribers" && subscribers != nil {
+			return subscribers(params)
+		}
+		return nil
+	})
 	// Either the unprefixed original alone, or only numbered subclients.
 	mc, err := nkn.NewMultiClient(account, id, subClients, subClients == 0, cfg)
 	if err != nil {
@@ -157,15 +162,8 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 	})
 	for range count {
 		ws := <-sockets
-		if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": "0123"}); err != nil {
-			t.Fatal(err)
-		}
-		var hello struct{ Action, Addr string }
-		if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" {
-			t.Fatal("invalid SDK registration")
-		}
 		// Subclients can dial in either order. Bind each socket by its registration.
-		slot := slices.Index(addresses, hello.Addr)
+		slot := slices.Index(addresses, readRegistration(t, ws))
 		if slot < 0 || pipes[slot] != nil {
 			t.Fatal("unexpected or repeated SDK address")
 		}
@@ -180,6 +178,18 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 		}
 	}
 	return mc, pipes
+}
+
+func readRegistration(t *testing.T, ws *websocket.Conn) string {
+	t.Helper()
+	if err := ws.WriteJSON(map[string]any{"Action": "authChallenge", "Error": 0, "Challenge": "0123"}); err != nil {
+		t.Fatal(err)
+	}
+	var hello struct{ Action, Addr, ClientSalt, Signature string }
+	if err := ws.ReadJSON(&hello); err != nil || hello.Action != "setClient" || hello.ClientSalt == "" || hello.Signature == "" {
+		t.Fatal("invalid SDK registration")
+	}
+	return hello.Addr
 }
 
 func newSendLane(t *testing.T, account *nkn.Account, id, nodeKey string) *sdkSendLane {

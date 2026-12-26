@@ -1,4 +1,4 @@
-// Modified by nLink: WSS and cancellable connection/reconnect lifetime.
+// Modified by nLink: WSS, cancellable lifetime and socket-owned readiness.
 package nkn
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nknorg/nkngomobile"
@@ -89,19 +90,20 @@ type Client struct {
 	addressID         []byte
 	sigChainBlockHash string
 	reconnectChan     chan *Node
+	ready             uint32
+	readyChanged      chan<- struct{}
 	responseChannels  *cache.Cache
 	resolvers         []Resolver
 
-	lock       sync.RWMutex
-	isClosed   bool
-	conn       wsConn
-	node       *Node
-	sharedKeys map[string]*[sharedKeySize]byte
-	wallet     *Wallet
+	lock         sync.RWMutex
+	isClosed     bool
+	reconnecting bool
+	conn         wsConn
+	node         *Node
+	sharedKeys   map[string]*[sharedKeySize]byte
+	wallet       *Wallet
 
-	// client auth
-	chChallengeSignature chan *stSaltAndSignature
-	peer                 *webrtc.Peer
+	peer *webrtc.Peer
 }
 
 // client auth
@@ -127,10 +129,10 @@ type setClientResult struct {
 // client config value will be used. If config is nil, the default client config
 // will be used.
 func NewClient(account *Account, identifier string, config *ClientConfig) (*Client, error) {
-	return newClient(context.Background(), account, identifier, config)
+	return newClient(context.Background(), account, identifier, config, nil)
 }
 
-func newClient(parent context.Context, account *Account, identifier string, config *ClientConfig) (*Client, error) {
+func newClient(parent context.Context, account *Account, identifier string, config *ClientConfig, readyChanged chan<- struct{}) (*Client, error) {
 	config, err := MergeClientConfig(config)
 	if err != nil {
 		return nil, err
@@ -160,22 +162,22 @@ func newClient(parent context.Context, account *Account, identifier string, conf
 
 	ctx, cancel := context.WithCancel(parent)
 	c := Client{
-		ctx:                  ctx,
-		cancel:               cancel,
-		config:               config,
-		account:              account,
-		publicKey:            pk,
-		curveSecretKey:       curveSecretKey,
-		address:              addr,
-		addressID:            addressToID(addr),
-		OnConnect:            NewOnConnect(1, nil),
-		OnMessage:            NewOnMessage(int(config.MsgChanLen), nil),
-		reconnectChan:        make(chan *Node),
-		responseChannels:     cache.New(time.Duration(config.MsgCacheExpiration)*time.Millisecond, time.Duration(config.MsgCacheCleanupInterval)*time.Millisecond),
-		sharedKeys:           make(map[string]*[sharedKeySize]byte),
-		wallet:               w,
-		chChallengeSignature: make(chan *stSaltAndSignature, 1), // client auth
-		resolvers:            resolvers,
+		ctx:              ctx,
+		cancel:           cancel,
+		config:           config,
+		account:          account,
+		publicKey:        pk,
+		curveSecretKey:   curveSecretKey,
+		address:          addr,
+		addressID:        addressToID(addr),
+		OnConnect:        NewOnConnect(1, nil),
+		OnMessage:        NewOnMessage(int(config.MsgChanLen), nil),
+		reconnectChan:    make(chan *Node, 1),
+		readyChanged:     readyChanged,
+		responseChannels: cache.New(time.Duration(config.MsgCacheExpiration)*time.Millisecond, time.Duration(config.MsgCacheCleanupInterval)*time.Millisecond),
+		sharedKeys:       make(map[string]*[sharedKeySize]byte),
+		wallet:           w,
+		resolvers:        resolvers,
 	}
 
 	go c.handleReconnect()
@@ -225,6 +227,25 @@ func (c *Client) Address() string {
 	return c.address
 }
 
+// IsReady reports successful setClient on the current socket, not just a
+// completed WebSocket handshake. Sends must not wait on a blocked writer.
+func (c *Client) IsReady() bool {
+	return atomic.LoadUint32(&c.ready) != 0 && c.ctx.Err() == nil
+}
+
+func (c *Client) signalReadyChange() {
+	select {
+	case c.readyChanged <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) clearReadyLocked() {
+	if atomic.SwapUint32(&c.ready, 0) != 0 {
+		c.signalReadyChange()
+	}
+}
+
 // IsClosed returns whether the client is closed and should not be used anymore.
 func (c *Client) IsClosed() bool {
 	c.lock.RLock()
@@ -237,12 +258,16 @@ func (c *Client) Close() error {
 	c.cancel() // Interrupt the socket even if an SDK writer holds the lock.
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	return c.closeLocked()
+}
 
+func (c *Client) closeLocked() error {
 	if c.isClosed {
 		return nil
 	}
 
 	c.isClosed = true
+	c.clearReadyLocked()
 
 	c.OnConnect.close()
 	c.OnMessage.close()
@@ -421,8 +446,8 @@ func (c *Client) decryptPayload(msg *payloads.Message, srcAddr string) ([]byte, 
 	return decrypted, nil
 }
 
-func (c *Client) handleMessage(msgType int, data []byte) error {
-	if c.IsClosed() {
+func (c *Client) handleMessage(conn wsConn, signatures chan<- *stSaltAndSignature, msgType int, data []byte) error {
+	if c.ctx.Err() != nil || c.GetConn() != conn {
 		return nil
 	}
 
@@ -446,11 +471,14 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 				if err := json.Unmarshal(*msg["Result"], &node); err != nil {
 					return err
 				}
-				go func() {
-					c.Reconnect(&node)
-				}()
+				c.reconnectSocket(conn, &node)
 			} else if action == setClientAction {
-				c.Close()
+				c.lock.Lock()
+				if c.conn == conn && !c.reconnecting {
+					c.cancel()
+					c.closeLocked()
+				}
+				c.lock.Unlock()
 			}
 			return errorWithCode{
 				err:  errors.New(errcode.ErrMessage[errCode]),
@@ -465,10 +493,11 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 			}
 			c.lock.Lock()
 			defer c.lock.Unlock()
-			if c.isClosed || c.ctx.Err() != nil {
+			if c.isClosed || c.ctx.Err() != nil || c.conn != conn || c.reconnecting {
 				return nil
 			}
 			c.sigChainBlockHash = result.SigChainBlockHash
+			atomic.StoreUint32(&c.ready, 1)
 			c.OnConnect.receive(c.node)
 		case "updateSigChainBlockHash":
 			var sigChainBlockHash string
@@ -476,7 +505,9 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 				return err
 			}
 			c.lock.Lock()
-			c.sigChainBlockHash = sigChainBlockHash
+			if c.conn == conn {
+				c.sigChainBlockHash = sigChainBlockHash
+			}
 			c.lock.Unlock()
 
 		// client auth
@@ -505,7 +536,7 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 
 			saltAndSig := &stSaltAndSignature{ClientSalt: clientSalt, Signature: signature}
 			select {
-			case c.chChallengeSignature <- saltAndSig:
+			case signatures <- saltAndSig:
 			default:
 			}
 
@@ -524,7 +555,7 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 
 			if len(inboundMsg.PrevHash) > 0 {
 				go func() {
-					if err := c.sendReceipt(inboundMsg.PrevHash); err != nil {
+					if err := c.sendReceipt(conn, inboundMsg.PrevHash); err != nil {
 						log.Println(err)
 					}
 				}()
@@ -604,7 +635,7 @@ func (c *Client) handleMessage(msgType int, data []byte) error {
 
 			c.lock.RLock()
 			defer c.lock.RUnlock()
-			if c.isClosed {
+			if c.isClosed || c.conn != conn || c.ctx.Err() != nil || c.reconnecting {
 				return nil
 			}
 
@@ -702,6 +733,9 @@ func (c *Client) connectToNode(node *Node) error {
 		return ErrClosed
 	}
 	prevConn := c.conn
+	c.clearReadyLocked()
+	c.reconnecting = false
+	c.sigChainBlockHash = ""
 	c.conn = conn
 	c.node = node
 	if len(rpcAddr) > 0 {
@@ -735,7 +769,7 @@ func (c *Client) connectToNode(node *Node) error {
 				c.lock.Unlock()
 				if err != nil {
 					log.Println(err)
-					c.Reconnect(nil)
+					c.reconnectSocket(conn, nil)
 					return
 				}
 			case <-done:
@@ -744,6 +778,8 @@ func (c *Client) connectToNode(node *Node) error {
 		}
 	}()
 
+	// A delayed challenge or signature must stay on the socket that owns it.
+	challenge := make(chan *stSaltAndSignature, 1)
 	go func() { // setClient Action function
 		// client auth
 		timer := time.NewTimer(waitForChallengeTimeout)
@@ -755,7 +791,7 @@ func (c *Client) connectToNode(node *Node) error {
 		case <-done:
 			return
 		case <-timer.C:
-		case saltAndSig = <-c.chChallengeSignature:
+		case saltAndSig = <-challenge:
 		}
 
 		req := make(map[string]interface{})
@@ -769,11 +805,15 @@ func (c *Client) connectToNode(node *Node) error {
 		}
 
 		c.lock.Lock()
+		if c.ctx.Err() != nil || c.conn != conn || c.reconnecting {
+			c.lock.Unlock()
+			return
+		}
 		err := conn.WriteJSON(req)
 		c.lock.Unlock()
 		if err != nil {
 			log.Println(err)
-			c.Reconnect(nil)
+			c.reconnectSocket(conn, nil)
 			return
 		}
 	}()
@@ -789,13 +829,13 @@ func (c *Client) connectToNode(node *Node) error {
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
 				log.Println(err)
-				c.Reconnect(nil)
+				c.reconnectSocket(conn, nil)
 				return
 			}
 
 			conn.SetReadDeadline(time.Now().Add(pongTimeout))
 
-			err = c.handleMessage(msgType, data)
+			err = c.handleMessage(conn, challenge, msgType, data)
 			if err != nil {
 				log.Println(err)
 				continue
@@ -877,9 +917,17 @@ func (c *Client) connect(maxRetries int, node *Node) error {
 
 // Reconnect forces the client to find node and connect again.
 func (c *Client) Reconnect(node *Node) {
-	if c.IsClosed() {
+	c.reconnectSocket(c.GetConn(), node)
+}
+
+func (c *Client) reconnectSocket(conn wsConn, node *Node) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.ctx.Err() != nil || c.reconnecting || c.conn != conn {
 		return
 	}
+	c.reconnecting = true
+	c.clearReadyLocked()
 	select {
 	case c.reconnectChan <- node:
 	default:
@@ -911,26 +959,30 @@ func (c *Client) handleReconnect() {
 	}
 }
 
-func (c *Client) writeMessage(buf []byte, writeTimeout time.Duration) error {
+func (c *Client) writeMessage(conn wsConn, buf []byte, writeTimeout time.Duration) error {
 	c.lock.Lock()
 	if c.isClosed || c.ctx.Err() != nil {
 		c.lock.Unlock()
 		return ErrClosed
+	}
+	if !c.IsReady() || c.conn != conn {
+		c.lock.Unlock()
+		return ErrClientNotReady
 	}
 	if writeTimeout == 0 {
 		c.conn.SetWriteDeadline(zeroTime)
 	} else {
 		c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	}
-	err := c.conn.WriteMessage(websocket.BinaryMessage, buf)
+	err := conn.WriteMessage(websocket.BinaryMessage, buf)
 	c.lock.Unlock()
 	if err != nil {
-		c.Reconnect(nil)
+		c.reconnectSocket(conn, nil)
 	}
 	return err
 }
 
-func (c *Client) sendReceipt(prevSignature []byte) error {
+func (c *Client) sendReceipt(conn wsConn, prevSignature []byte) error {
 	sigChainElem := &pb.SigChainElem{}
 	buff := bytes.NewBuffer(nil)
 	if err := sigChainElem.SerializationUnsigned(buff); err != nil {
@@ -964,7 +1016,7 @@ func (c *Client) sendReceipt(prevSignature []byte) error {
 		return err
 	}
 
-	return c.writeMessage(buf, time.Duration(c.config.WsWriteTimeout)*time.Millisecond)
+	return c.writeMessage(conn, buf, time.Duration(c.config.WsWriteTimeout)*time.Millisecond)
 }
 
 // Send sends bytes or string data to one or multiple destinations with an
@@ -1210,6 +1262,7 @@ func (c *Client) newClientMessage(outboundMsg *pb.OutboundMessage) (*pb.ClientMe
 }
 
 func (c *Client) sendTimeout(dests []string, payload *payloads.Payload, encrypted bool, maxHoldingSeconds int32, writeTimeout time.Duration) error {
+	conn := c.GetConn()
 	if maxHoldingSeconds < 0 {
 		maxHoldingSeconds = 0
 	}
@@ -1288,7 +1341,7 @@ func (c *Client) sendTimeout(dests []string, payload *payloads.Payload, encrypte
 			return err
 		}
 
-		err = c.writeMessage(buf, writeTimeout)
+		err = c.writeMessage(conn, buf, writeTimeout)
 		if err != nil {
 			return err
 		}
@@ -1401,6 +1454,16 @@ func (c *Client) NewNanoPayClaimer(recipientAddress string, claimIntervalMs, lin
 	return NewNanoPayClaimer(c, recipientAddress, claimIntervalMs, lingerMs, minFlushAmount, onError)
 }
 
+// Snapshot the current node under the same lock as connectToNode, never
+// holding that lock across an RPC.
+func (c *Client) nodeRPC() *WalletConfig {
+	c.lock.RLock()
+	cfg := *c.wallet.config
+	c.lock.RUnlock()
+	cfg.HttpDialContext = c.config.HttpDialContext
+	return &cfg
+}
+
 // GetNonce wraps GetNonceContext with background context.
 func (c *Client) GetNonce(txPool bool) (int64, error) {
 	return c.GetNonceContext(context.Background(), txPool)
@@ -1422,8 +1485,8 @@ func (c *Client) GetNonceByAddress(address string, txPool bool) (int64, error) {
 // using connected node as the RPC server, followed by this client's
 // SeedRPCServerAddr if failed.
 func (c *Client) GetNonceByAddressContext(ctx context.Context, address string, txPool bool) (int64, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetNonceContext(ctx, address, txPool, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetNonceContext(ctx, address, txPool, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1440,8 +1503,8 @@ func (c *Client) GetHeight() (int32, error) {
 // connected node as the RPC server, followed by this client's SeedRPCServerAddr
 // if failed.
 func (c *Client) GetHeightContext(ctx context.Context) (int32, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetHeightContext(ctx, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetHeightContext(ctx, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1470,8 +1533,8 @@ func (c *Client) BalanceByAddress(address string) (*Amount, error) {
 // using connected node as the RPC server, followed by this client's
 // SeedRPCServerAddr if failed.
 func (c *Client) BalanceByAddressContext(ctx context.Context, address string) (*Amount, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetBalanceContext(ctx, address, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetBalanceContext(ctx, address, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1488,8 +1551,8 @@ func (c *Client) GetSubscribers(topic string, offset, limit int, meta, txPool bo
 // using connected node as the RPC server, followed by this client's
 // SeedRPCServerAddr if failed.
 func (c *Client) GetSubscribersContext(ctx context.Context, topic string, offset, limit int, meta, txPool bool, subscriberHashPrefix []byte) (*Subscribers, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetSubscribersContext(ctx, topic, offset, limit, meta, txPool, subscriberHashPrefix, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetSubscribersContext(ctx, topic, offset, limit, meta, txPool, subscriberHashPrefix, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1506,8 +1569,8 @@ func (c *Client) GetSubscription(topic string, subscriber string) (*Subscription
 // but using connected node as the RPC server, followed by this client's
 // SeedRPCServerAddr if failed.
 func (c *Client) GetSubscriptionContext(ctx context.Context, topic string, subscriber string) (*Subscription, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetSubscriptionContext(ctx, topic, subscriber, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetSubscriptionContext(ctx, topic, subscriber, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1524,8 +1587,8 @@ func (c *Client) GetSubscribersCount(topic string, subscriberHashPrefix []byte) 
 // GetSubscribersCountContext, but using connected node as the RPC server,
 // followed by this client's SeedRPCServerAddr if failed.
 func (c *Client) GetSubscribersCountContext(ctx context.Context, topic string, subscriberHashPrefix []byte) (int, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetSubscribersCountContext(ctx, topic, subscriberHashPrefix, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetSubscribersCountContext(ctx, topic, subscriberHashPrefix, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1542,8 +1605,8 @@ func (c *Client) GetRegistrant(name string) (*Registrant, error) {
 // using connected node as the RPC server, followed by this client's
 // SeedRPCServerAddr if failed.
 func (c *Client) GetRegistrantContext(ctx context.Context, name string) (*Registrant, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := GetRegistrantContext(ctx, name, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := GetRegistrantContext(ctx, name, cfg)
 		if err == nil {
 			return res, err
 		}
@@ -1560,8 +1623,8 @@ func (c *Client) SendRawTransaction(txn *transaction.Transaction) (string, error
 // SendRawTransactionContext, but using connected node as the RPC server,
 // followed by this client's SeedRPCServerAddr if failed.
 func (c *Client) SendRawTransactionContext(ctx context.Context, txn *transaction.Transaction) (string, error) {
-	if c.wallet.config.SeedRPCServerAddr.Len() > 0 {
-		res, err := SendRawTransactionContext(ctx, txn, c.wallet.config)
+	if cfg := c.nodeRPC(); cfg.SeedRPCServerAddr.Len() > 0 {
+		res, err := SendRawTransactionContext(ctx, txn, cfg)
 		if err == nil {
 			return res, err
 		}
