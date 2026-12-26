@@ -17,6 +17,11 @@ on:
         required: false
         default: false
         type: boolean
+      run_go_bridge_candidate:
+        description: Qualify a separate Go bridge candidate after all Node gates
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   runtime_contracts:
@@ -512,3 +517,119 @@ jobs:
           }
 
           Write-Host "Silent installer smoke passed for version $env:NLINK_VERSION"
+
+  go_bridge_candidate:
+    name: Go bridge candidate (offline)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_go_bridge_candidate }}
+    needs: installer_smoke
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      NLINK_BRIDGE_RUNTIME_DIR: artifacts/bridge/win-x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Setup pinned Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache-dependency-path: |
+            tools/nkn-bridge-go/go.sum
+            tools/nkn-tuna-sidecar/go.sum
+
+      - name: Download verified Node reference
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-bridge-bundle
+          path: artifacts/bridge/win-x64
+
+      - name: Prepare build dependencies
+        shell: pwsh
+        run: |
+          choco install innosetup -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm ci --prefix tools/nkn-bridge --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go -C tools/nkn-bridge-go mod download
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go -C tools/nkn-tuna-sidecar mod download
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build and verify the isolated Go portable and installer
+        shell: pwsh
+        run: |
+          ./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly
+          $version = (Get-Content VERSION -Raw).Trim()
+          "GO_SETUP_SHA256=$((Get-FileHash "artifacts/go-candidate/installer/nLink-Setup-win-x64-$version.exe").Hash)" >> $env:GITHUB_ENV
+          "GO_ZIP_SHA256=$((Get-FileHash "artifacts/go-candidate/portable/nLink-Portable-win-x64-$version.zip").Hash)" >> $env:GITHUB_ENV
+          $stage = 'artifacts/go-candidate/portable/nLink/win-x64'
+          $image = "$stage/bridge/win-x64/nkn-bridge.exe"
+          $hash = (Get-FileHash -LiteralPath $image).Hash
+          ./build/test-go-bridge-bundle.ps1 -ExpectedSha256 $hash
+          ./build/test-go-bridge-upgrade.ps1 -StageDir $stage -ExpectedGoBridgeSha256 $hash
+          Copy-Item -LiteralPath $image -Destination artifacts/bridge-go/nkn-bridge.exe
+          "GO_BRIDGE_SHA256=$hash" >> $env:GITHUB_ENV
+
+      - name: Exercise the packaged bridge offline
+        shell: pwsh
+        run: |
+          $env:GOPROXY = 'off'
+          go -C tools/nkn-bridge-go test -mod=readonly -buildvcs=false -trimpath -c -o ../../artifacts/bridge-go/sdk-node.test.exe ./testdata/identity
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $relay = (Get-FileHash artifacts/bridge-go/sdk-node.test.exe).Hash
+          ./build/test-go-bridge-executable.ps1 -ExpectedGoBridgeSha256 $env:GO_BRIDGE_SHA256 -ExpectedRelaySha256 $relay
+
+      - name: Verify the exact upgrade from published 0.7.1 and uninstall
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $root = 'artifacts/go-candidate'
+          $old = Join-Path $env:RUNNER_TEMP 'nLink-Setup-win-x64-0.7.1.exe'
+          Invoke-WebRequest 'https://github.com/resu12/nLink/releases/download/v0.7.1/nLink-Setup-win-x64-0.7.1.exe' -OutFile $old
+          $setup = "$root/installer/nLink-Setup-win-x64-$version.exe"
+          $zip = "$root/portable/nLink-Portable-win-x64-$version.zip"
+          $setupHash = $env:GO_SETUP_SHA256
+          $zipHash = $env:GO_ZIP_SHA256
+          ./build/validate-upgrade-uninstall.ps1 -OldInstallerPath $old -NewInstallerPath $setup -BridgeEngine Go `
+              -ExpectedNewInstallerSha256 $setupHash -ExpectedGoBridgeSha256 $env:GO_BRIDGE_SHA256 `
+              -ReferenceStage "$root/portable/nLink/win-x64" -InstallDir (Join-Path $env:RUNNER_TEMP 'nLink Go upgrade')
+          if ((Get-FileHash $setup).Hash -ne $setupHash -or (Get-FileHash $zip).Hash -ne $zipHash) {
+            throw 'The tested artifacts changed during qualification.'
+          }
+          $out = New-Item -ItemType Directory -Path "$root/verified"
+          Copy-Item -LiteralPath $zip,$setup -Destination $out.FullName
+          if ((Get-FileHash (Join-Path $out.FullName (Split-Path $setup -Leaf))).Hash -ne $setupHash -or
+              (Get-FileHash (Join-Path $out.FullName (Split-Path $zip -Leaf))).Hash -ne $zipHash) {
+            throw 'Retained files do not match the candidate pins.'
+          }
+          @("$zipHash  $(Split-Path $zip -Leaf)", "$setupHash  $(Split-Path $setup -Leaf)") |
+            Set-Content -LiteralPath (Join-Path $out.FullName 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Retain Go candidate separately from release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-bridge-candidate
+          path: artifacts/go-candidate/verified/
+          if-no-files-found: error
+
+      - name: Retain offline Go checks
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-bridge-results
+          path: artifacts/go-candidate/results/
+          if-no-files-found: warn

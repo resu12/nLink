@@ -70,6 +70,31 @@ public sealed class CiAnalyzerWorkflowTests : FileTransferOpsScriptsTestBase
     }
 
     [Fact]
+    public void GoCandidate_IsOptInAfterNodeGates_AndOnlyRetainsVerifiedPackages()
+    {
+        Assert.Matches(@"(?ms)^      run_go_bridge_candidate:\s*\r?\n        description:[^\n]*\n        required: false\r?\n        default: false\r?\n        type: boolean", Workflow());
+        var job = Job("go_bridge_candidate");
+        Assert.Contains("github.event_name == 'workflow_dispatch' && inputs.run_go_bridge_candidate", job);
+        Assert.Contains("needs: installer_smoke", job);
+        Assert.Contains("Build-Installer.ps1 -BridgeEngine Go -LocalOnly", job);
+        Assert.Contains("name: go-bridge-candidate", job);
+        Assert.DoesNotContain("name: release-assets", job);
+        Assert.DoesNotContain("continue-on-error:", job);
+        var previous = -1;
+        foreach (var required in new[]
+        {
+            "GO_SETUP_SHA256=", "GO_ZIP_SHA256=", "test-go-bridge-executable.ps1",
+            "validate-upgrade-uninstall.ps1", "Retained files do not match", "SHA256SUMS.txt",
+            "name: go-bridge-candidate",
+        })
+        {
+            var index = job.IndexOf(required, StringComparison.Ordinal);
+            Assert.True(index > previous, $"Missing or out-of-order Go qualification step: {required}");
+            previous = index;
+        }
+    }
+
+    [Fact]
     public void AcceptanceMatrix_RunsBothSublanesAwayFromPackaging()
     {
         var acceptance = Job("file_transfer_acceptance");
