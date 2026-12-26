@@ -97,6 +97,11 @@ func (n *localNode) connect(t *testing.T, p *bridgeChild, id, base, key string, 
 	if r := p.event(t, "ok"); r["cmd"] != "connect" || r["id"] != id {
 		t.Fatal("missing connect ACK")
 	}
+	return n.register(t, p, id, base, key)
+}
+
+func (n *localNode) register(t *testing.T, p *bridgeChild, id, base, key string) [3][2]*websocket.Conn {
+	t.Helper()
 	peers := make(map[string]*websocket.Conn)
 	for range 6 {
 		ws := n.accept(t)

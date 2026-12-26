@@ -27,3 +27,5 @@ replacement in the Tuna sidecar.
   and writes to the original socket. Snapshot the node RPC across reconnect.
 - `multiclient.go`: claim each received message ID atomically across
   subclients, before publication to the existing SDK queue.
+- `rpc.go`: disable idle keep-alives on single-use transports. No subsequent
+  RPC can reuse a previous call's private transport.

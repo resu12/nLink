@@ -18,6 +18,45 @@ import (
 	nkn "github.com/nknorg/nkn-sdk-go"
 )
 
+func TestSDKCompletedDiscoveryReleasesRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := nkn.GetDefaultClientConfig()
+		cfg.SeedRPCServerAddr = nkn.NewStringArray("http://127.0.0.1:1")
+		dial, server := net.Pipe()
+		defer server.Close()
+		cfg.HttpDialContext = func(context.Context, string, string) (net.Conn, error) { return dial, nil }
+		closed := make(chan error, 1)
+		go func() {
+			r := bufio.NewReader(server)
+			req, err := http.ReadRequest(r)
+			if err != nil {
+				closed <- err
+				return
+			}
+			io.Copy(io.Discard, req.Body)
+			req.Body.Close()
+			// Normal HTTP/1.1 response, no server-initiated close.
+			const body = `{"result":{"addr":"local"}}`
+			fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			_, err = r.ReadByte()
+			closed <- err
+		}()
+		node, err := nkn.GetWsAddrContext(t.Context(), "probe", cfg)
+		if err != nil || node.Addr != "local" {
+			t.Fatal("discovery did not complete")
+		}
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			if err != io.EOF {
+				t.Fatalf("unexpected socket result: %v", err)
+			}
+		default:
+			t.Fatal("completed SDK discovery left a private HTTP connection open")
+		}
+	})
+}
+
 func TestSDKCloseJoinsSiblingDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v, account, _, _ := sdkSendKeys(t)

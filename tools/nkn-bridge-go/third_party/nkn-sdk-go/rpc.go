@@ -1,3 +1,4 @@
+// Modified by nLink: close private per-request HTTP transports after use.
 package nkn
 
 import (
@@ -155,7 +156,8 @@ func httpPost(ctx context.Context, addr string, reqBody []byte, timeout time.Dur
 	client := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			DialContext: dialContext,
+			DialContext:       dialContext,
+			DisableKeepAlives: true, // This transport belongs to only this RPC.
 		},
 	}
 	resp, err := client.Do(req)
