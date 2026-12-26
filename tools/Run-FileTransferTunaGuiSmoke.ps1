@@ -34,6 +34,7 @@ if ($PayerMode -eq 'helper-to-helpee' -and
 }
 
 . (Join-Path $PSScriptRoot 'FileTransferSoak\RetainedAnalysisEvidence.ps1')
+. (Join-Path $PSScriptRoot 'PackagedNknRuntime.ps1')
 
 function ConvertTo-TunaGuiProcessArgument {
     param([AllowEmptyString()][string]$Value)
@@ -2590,7 +2591,8 @@ try {
     $resolvedExe = (Resolve-Path -LiteralPath $ExePath).Path
     $exeDirectory = [System.IO.Path]::GetDirectoryName($resolvedExe)
     $bundledBridge = Join-Path $exeDirectory 'bridge\win-x64\index.js'
-    if (-not (Test-Path -LiteralPath $bundledBridge)) {
+    if (-not (Test-VerifiedPackagedGoBridge -BridgeDir (Split-Path -Parent $bundledBridge)) -and
+        -not (Test-Path -LiteralPath $bundledBridge)) {
         $repoBridgeDir = Join-Path $repoRoot 'artifacts\bridge\win-x64'
         $repoBridge = Join-Path $repoBridgeDir 'index.js'
         if (-not (Test-Path -LiteralPath $repoBridge)) {

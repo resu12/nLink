@@ -247,6 +247,7 @@ function Ensure-NknBridgeRuntimeForExe {
         throw "Could not resolve app directory for executable: $ResolvedExePath"
     }
 
+    if (Test-VerifiedPackagedGoBridge -BridgeDir (Join-Path $appDir 'bridge\win-x64')) { return }
     $buildRepoRoot = Resolve-NLinkRepoRootForPath -CandidatePath $appDir -FallbackRepoRoot $RepoRoot
     $repoLocalBuild = Test-IsPathWithinRoot -RootPath $buildRepoRoot -CandidatePath $appDir
     if (-not $repoLocalBuild) {

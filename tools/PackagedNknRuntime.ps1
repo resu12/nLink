@@ -75,9 +75,33 @@ function Assert-PackagedNknOutputPath {
     }
 }
 
+function Test-VerifiedPackagedGoBridge {
+    param([Parameter(Mandatory = $true)][string]$BridgeDir)
+
+    # This is an acceptance input, never a runtime override. Do not repair a Go package with Node.
+    $pin = $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256
+    if (-not $pin -and -not (Test-Path -LiteralPath (Join-Path $BridgeDir 'nkn-bridge.exe')) -and
+        -not (Test-Path -LiteralPath (Join-Path $BridgeDir 'THIRD-PARTY-NOTICES.txt'))) {
+        $manifestPath = Join-Path $BridgeDir 'bridge-manifest.json'
+        if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $false }
+        Assert-PackagedNknPathNoReparsePoint -Path $manifestPath
+        $json = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop
+        if ($json -notmatch '"engine"\s*:\s*"go"') { return $false }
+    }
+    if ($pin -notmatch '^[a-f0-9]{64}$') {
+        throw 'Go acceptance requires the independent NLINK_ACCEPTANCE_GO_BRIDGE_SHA256 artifact pin.'
+    }
+    Assert-PackagedNknPathNoReparsePoint -Path $BridgeDir -Recurse
+    . (Join-Path $PSScriptRoot '../build/GoBridgeBundle.ps1')
+    $appVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../VERSION') -Raw).Trim()
+    Assert-GoBridgeBundle -BridgeDir $BridgeDir -ExpectedAppVersion $appVersion -ExpectedSha256 $pin
+    return $true
+}
+
 function Assert-PackagedNknBridgeRuntime {
     param([Parameter(Mandatory = $true)][string]$BridgeDir)
 
+    if (Test-VerifiedPackagedGoBridge -BridgeDir $BridgeDir) { return }
     Assert-PackagedNknPathNoReparsePoint -Path $BridgeDir -Recurse
     foreach ($name in @('index.js', 'node.exe', 'bridge-manifest.json',
             'bridge-dependencies.json', 'package.json', 'package-lock.json')) {

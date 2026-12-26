@@ -1,4 +1,4 @@
-param([string]$RepoRoot, [string]$OutputRoot, [ValidateSet('Preparation','Paths','ShortPaths','Entry','Development','Dispatch')][string]$Lane)
+param([string]$RepoRoot, [string]$OutputRoot, [ValidateSet('Preparation','Go','Paths','ShortPaths','Entry','Development','Dispatch')][string]$Lane)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 function Check([bool]$Value, [string]$Message) { if (-not $Value) { throw $Message } }
@@ -62,7 +62,49 @@ Write-File (Join-Path $fixtureRepo 'tools/nkn-bridge/index.js')
 $cache = Join-Path $fixtureRepo 'artifacts/bridge/win-x64'
 foreach ($file in $required) { Write-File (Join-Path $cache $file) ('cache-' + $file) }
 
-if ($Lane -eq 'Preparation') {
+$env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256 = $null
+if ($Lane -eq 'Go') {
+    . (Join-Path $RepoRoot 'build/GoBridgeBundle.ps1')
+    $app = Join-Path $fixtureRepo 'packages/go'
+    $exe = Join-Path $app 'nLink.exe'
+    $dir = Join-Path $app 'bridge/win-x64'
+    $image = Join-Path $dir 'nkn-bridge.exe'
+    $notices = Join-Path $dir 'THIRD-PARTY-NOTICES.txt'
+    $deps = Join-Path $dir 'bridge-dependencies.json'
+    Write-File $exe
+    Write-File $image 'test Go bridge'
+    Write-File $notices
+    Write-File $deps (@{
+        sourceCommit = 'a' * 40; goVersion = $GoBridgeVersion; modules = @{ $GoBridgeSdk = $GoBridgeSdkTree }
+        goModSha256 = 'c' * 64; goSumSha256 = 'd' * 64
+    } | ConvertTo-Json)
+    Write-File (Join-Path $dir 'bridge-manifest.json') (@{
+        manifestVersion = 2; runtime = 'win-x64'; engine = 'go'; goVersion = $GoBridgeVersion
+        appVersion = (Get-Content -LiteralPath (Join-Path $RepoRoot 'VERSION') -Raw).Trim()
+        sourceCommit = 'a' * 40; sdk = $GoBridgeSdk; sdkTree = $GoBridgeSdkTree
+        dependenciesSha256 = Get-GoBridgeHash $deps; noticesSha256 = Get-GoBridgeHash $notices
+        bridgeExecutableSha256 = Get-GoBridgeHash $image
+        capabilities = @{ ownerPidWatchdog = $true; killOnCloseJob = $true }
+    } | ConvertTo-Json)
+    $before = Inventory $app
+    Expect-Failure { Assert-PackagedNknBridgeRuntime $dir } '*independent*pin*'
+    $broken = Join-Path $fixtureRepo 'packages/missing'
+    Write-File (Join-Path $broken 'nLink.exe')
+    Write-File (Join-Path $broken 'bridge/win-x64/bridge-manifest.json') '{"engine":"go"}'
+    Expect-Failure { Ensure-NknBridgeRuntimeForExe $fixtureRepo (Join-Path $broken 'nLink.exe') } '*independent*pin*'
+    $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256 = '0' * 64
+    Expect-Failure { Ensure-NknBridgeRuntimeForExe $fixtureRepo $exe } '*does not match*'
+    $env:NLINK_ACCEPTANCE_GO_BRIDGE_SHA256 = Get-GoBridgeHash $image
+    Ensure-NknBridgeRuntimeForExe $fixtureRepo $exe -RuntimeIntent Packaged
+    Ensure-NknBridgeRuntimeForExe $fixtureRepo $exe -RuntimeIntent Development
+    $bridge = Ensure-RouteAcceptancePackagedBridgeRuntime $fixtureRepo $exe (Join-Path $OutputRoot 'go-parent')
+    Check ($bridge -eq $dir) 'Wrong Go bridge directory'
+    Check ((Inventory $app) -ceq $before) 'Go package changed'
+    Write-File (Join-Path $dir 'node.exe')
+    Expect-Failure { Assert-PackagedNknBridgeRuntime $dir } '*Unexpected Go bridge entry*'
+    Check ($script:buildCalls -eq 0) 'Go preparation attempted build'
+}
+elseif ($Lane -eq 'Preparation') {
     foreach ($external in @($false, $true)) {
         $exe = New-Package "complete-$external" -External:$external
         $app = Split-Path -Parent $exe

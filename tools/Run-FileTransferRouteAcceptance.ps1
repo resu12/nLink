@@ -8364,7 +8364,8 @@ function Invoke-Phase5BridgeReadinessPreflight {
             $exeDirectory = [System.IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $ResolvedExePath).Path)
             $bundledBridge = Join-Path $exeDirectory 'bridge\win-x64\index.js'
             $bundledNode = Join-Path $exeDirectory 'bridge\win-x64\node.exe'
-            if (-not (Test-Path -LiteralPath $bundledBridge) -or -not (Test-Path -LiteralPath $bundledNode)) {
+            if (-not (Test-VerifiedPackagedGoBridge -BridgeDir (Split-Path -Parent $bundledBridge)) -and
+                (-not (Test-Path -LiteralPath $bundledBridge) -or -not (Test-Path -LiteralPath $bundledNode))) {
                 $candidateBridgeDirs = @(
                     (Join-Path $RepoRoot 'artifacts\bridge\win-x64'),
                     (Join-Path $RepoRoot 'artifacts\portable\nLink\win-x64\bridge\win-x64')

@@ -10,6 +10,8 @@ public sealed class FileTransferPackagedRuntimeTests : FileTransferOpsScriptsTes
     [Theory]
     [InlineData("powershell", "Preparation")]
     [InlineData("pwsh", "Preparation")]
+    [InlineData("powershell", "Go")]
+    [InlineData("pwsh", "Go")]
     [InlineData("powershell", "Paths")]
     [InlineData("pwsh", "Paths")]
     [InlineData("powershell", "ShortPaths")]
