@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using NLink.Infra.Nkn;
 
@@ -13,12 +14,26 @@ internal sealed class GoSdkTestRelay(Process child, CancellationToken ct)
     private readonly HashSet<string> sdkIds = new();
     internal int SendCount => sdkIds.Count;
 
+    private static bool UseRaceBuild => Environment.GetEnvironmentVariable("NLINK_TEST_GO_RACE") == "1";
+
+    internal static string Pinned(string name, string variable)
+    {
+        var variant = UseRaceBuild ? "race" : "";
+        var path = Path.IsPathFullyQualified(name) ? name : CoreSmokeTestsBase.ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", variant, name));
+        using var image = File.OpenRead(path);
+        Assert.Equal(Environment.GetEnvironmentVariable(variable), Convert.ToHexString(SHA256.HashData(image)), ignoreCase: true);
+        return path;
+    }
+
     internal static async Task RunAsync(string fixture, string testName, string loss,
         Func<GoSdkTestRelay, Peers, CancellationToken, Task> check)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
-        var start = new ProcessStartInfo(CoreSmokeTestsBase.ResolvePathFromRepoRoot($"artifacts/bridge-go/sdk-{fixture}.test.exe"))
+        var image = UseRaceBuild
+            ? Pinned("sdk-node.test.exe", "NLINK_TEST_GO_NODE_SHA256")
+            : CoreSmokeTestsBase.ResolvePathFromRepoRoot($"artifacts/bridge-go/sdk-{fixture}.test.exe");
+        var start = new ProcessStartInfo(image)
         {
             WorkingDirectory = CoreSmokeTestsBase.ResolvePathFromRepoRoot("tools/nkn-bridge-go/testdata/identity"),
             UseShellExecute = false, CreateNoWindow = true,

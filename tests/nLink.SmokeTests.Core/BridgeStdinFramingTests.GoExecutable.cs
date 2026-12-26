@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using NLink.Infra.Nkn;
@@ -27,17 +26,8 @@ public sealed partial class BridgeStdinFramingTests
 
     private static async Task ExchangeAsync(bool mixed)
     {
-        static string Pinned(string name, string variable)
-        {
-            var variant = Environment.GetEnvironmentVariable("NLINK_TEST_GO_RACE") == "1" ? "race" : "";
-            var path = Path.IsPathFullyQualified(name) ? name : ResolvePathFromRepoRoot(Path.Combine("artifacts", "bridge-go", variant, name));
-            using var image = File.OpenRead(path);
-            Assert.Equal(Environment.GetEnvironmentVariable(variable), Convert.ToHexString(SHA256.HashData(image)), ignoreCase: true);
-            return path;
-        }
-
-        var bridge = Pinned("nkn-bridge.exe", "NLINK_TEST_GO_BRIDGE_SHA256");
-        var start = new ProcessStartInfo(Pinned("sdk-node.test.exe", "NLINK_TEST_GO_NODE_SHA256"))
+        var bridge = GoSdkTestRelay.Pinned("nkn-bridge.exe", "NLINK_TEST_GO_BRIDGE_SHA256");
+        var start = new ProcessStartInfo(GoSdkTestRelay.Pinned("sdk-node.test.exe", "NLINK_TEST_GO_NODE_SHA256"))
         {
             WorkingDirectory = ResolvePathFromRepoRoot("tools/nkn-bridge-go/testdata/identity"),
             UseShellExecute = false, CreateNoWindow = true,
@@ -63,7 +53,7 @@ public sealed partial class BridgeStdinFramingTests
             var firstChild = mixed ? NodeReference() : new ProcessStartInfo(bridge);
             if (mixed)
             {
-                Pinned(firstChild.FileName, "NLINK_TEST_NODE_SHA256");
+                GoSdkTestRelay.Pinned(firstChild.FileName, "NLINK_TEST_NODE_SHA256");
                 firstChild.Environment["NLINK_BRIDGE_FAKE_NKN_RUNTIME"] = "0";
                 firstChild.Environment["NLINK_TEST_LOOPBACK_RPC"] = rpc.AbsoluteUri;
                 firstChild.Environment["NO_PROXY"] = "*";
