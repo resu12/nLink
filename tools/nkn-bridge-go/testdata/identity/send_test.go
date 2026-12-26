@@ -91,6 +91,10 @@ func openSDKPipesWithSubscribers(t *testing.T, cfg *nkn.ClientConfig, account *n
 			if rpc.Method == "getsubscribers" && subscribers != nil {
 				result := subscribers(rpc.Params)
 				fmt.Fprint(server, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+				if result == nil {
+					fmt.Fprint(server, `{"error":{"code":1,"message":"fixture page limit"}}`)
+					return
+				}
 				json.NewEncoder(server).Encode(map[string]any{"result": result})
 				return
 			}

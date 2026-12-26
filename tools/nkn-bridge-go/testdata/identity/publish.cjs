@@ -71,6 +71,16 @@ async function check() {
       assert.equal(Boolean(msg.isTopic || msg.isTopicMessage), false);
       console.log('Node publish:', pending ? 'pending' : 'confirmed', 'one encrypted delivery, exact bytes and source, no topic');
     }
+    let queries = 0;
+    tx.getSubscribers = async () => {
+      queries++;
+      return { subscribers: [], subscribersInTxPool: [] };
+    };
+    await assert.rejects(tx.publish(topic, data, { txPool: true }),
+      { name: 'InvalidDestinationError', message: 'no destinations' });
+    assert.equal(queries, 1);
+    assert.equal(packets.length, 0);
+    console.log('Node publish: no subscribers, rejected with zero packets');
   } finally {
     await Promise.all([tx.close(), rx.close()]);
   }

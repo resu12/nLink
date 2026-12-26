@@ -13,6 +13,15 @@ import (
 )
 
 func TestSDKPublish(t *testing.T) {
+	testPublishDelivery(t, false)
+}
+
+func TestSDKPagedPublisherDelivery(t *testing.T) {
+	testPublishDelivery(t, true)
+}
+
+func testPublishDelivery(t *testing.T, usePager bool) {
+	t.Helper()
 	v, sender, pub, priv := sdkSendKeys(t)
 	_, b := identitySeeds()
 	receiver, err := nkn.NewAccount(b)
@@ -24,7 +33,7 @@ func TestSDKPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, source := range []string{"subscribers", "subscribersInTxPool"} {
+	for _, source := range []string{"subscribers", "subscribersInTxPool", "empty"} {
 		t.Run(source, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := nkn.GetDefaultClientConfig()
@@ -41,7 +50,9 @@ func TestSDKPublish(t *testing.T) {
 						t.Error("unexpected subscriber lookup")
 					}
 					page := map[string][]string{"subscribers": {}, "subscribersInTxPool": {}}
-					page[source] = []string{rx.Address()}
+					if source != "empty" {
+						page[source] = []string{rx.Address()}
+					}
 					return page
 				}
 				cfg = nkn.GetDefaultClientConfig()
@@ -51,10 +62,27 @@ func TestSDKPublish(t *testing.T) {
 				if tx.Address() != control.Sender+"."+v.PublicKey || rx.Address() != control.Recipient+"."+v.PublicKeyB {
 					t.Fatal("unexpected SDK addresses")
 				}
-				if err := tx.Publish(topic, data, &nkn.MessageConfig{TxPool: true}); err != nil {
-					t.Fatal(err)
+				var publishErr error
+				if usePager {
+					publishErr = (pagedPublisher{tx}).Publish(topic, data, true)
+				} else {
+					publishErr = tx.Publish(topic, data, &nkn.MessageConfig{TxPool: true})
 				}
 				synctest.Wait()
+				if source == "empty" {
+					// v1.4.8 returns nil. The Node-compatible pager must reject.
+					var want error
+					if usePager {
+						want = nkn.ErrNoDestination
+					}
+					if publishErr != want || queries != 1 || len(writes.packet) != 0 {
+						t.Fatalf("no subscribers: error=%v lookups=%d writes=%d", publishErr, queries, len(writes.packet))
+					}
+					return
+				}
+				if publishErr != nil {
+					t.Fatal(publishErr)
+				}
 				if queries != 1 || len(writes.packet) != 1 {
 					t.Fatalf("lookups=%d sends=%d", queries, len(writes.packet))
 				}
