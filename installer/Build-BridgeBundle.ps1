@@ -1,7 +1,8 @@
 param(
     [string]$Runtime = "win-x64",
     [string]$OutDir = "artifacts/bridge/win-x64",
-    [switch]$UseSystemNode
+    [switch]$UseSystemNode,
+    [ValidateSet('Node', 'Go')][string]$BridgeEngine = 'Node'
 )
 
 Set-StrictMode -Version Latest
@@ -561,6 +562,13 @@ function Test-BridgeBundleHealth {
 
         try { $proc.Dispose() } catch {}
     }
+}
+
+if ($BridgeEngine -eq 'Go') {
+    if ($Runtime -ne 'win-x64' -or $UseSystemNode) { throw 'Go bridge requires win-x64 without Node.' }
+    if (!$PSBoundParameters.ContainsKey('OutDir')) { $OutDir = 'artifacts/bridge-go/bundle/win-x64' }
+    & (Join-Path $PSScriptRoot 'Build-GoBridgeBundle.ps1') -OutDir $OutDir
+    return
 }
 
 $runtimeConfig = Get-BridgeRuntimeConfig -Runtime $Runtime -NodeVersion $PinnedNodeVersion
