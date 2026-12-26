@@ -3,11 +3,16 @@ param(
     [Parameter(Mandatory = $true)][string]$NewInstallerPath,
     [string]$InstallDir = "",
     [string]$UserDataRoot = "",
-    [switch]$SkipSelfTest
+    [switch]$SkipSelfTest,
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [string]$ReferenceStage = '',
+    [string]$ExpectedGoBridgeSha256 = '',
+    [string]$ExpectedNewInstallerSha256 = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'BridgeUpgrade.ps1')
 
 function Resolve-FullPath {
     param([Parameter(Mandatory = $true)][string]$PathValue)
@@ -35,8 +40,8 @@ function Invoke-Installer {
             '/VERYSILENT',
             '/SUPPRESSMSGBOXES',
             '/NORESTART',
-            "/DIR=$TargetDir"
-        ) -Wait -PassThru
+            ('/DIR="{0}"' -f $TargetDir)
+        ) -WindowStyle Hidden -Wait -PassThru
 
     if ($process.ExitCode -ne 0) {
         throw "Installer failed with exit code $($process.ExitCode): $InstallerPath"
@@ -55,7 +60,7 @@ function Invoke-Uninstaller {
             '/VERYSILENT',
             '/SUPPRESSMSGBOXES',
             '/NORESTART'
-        ) -Wait -PassThru
+        ) -WindowStyle Hidden -Wait -PassThru
 
     if ($process.ExitCode -ne 0) {
         throw "Uninstaller failed with exit code $($process.ExitCode): $($uninstaller.FullName)"
@@ -100,47 +105,9 @@ function Invoke-SelfTest {
     param([Parameter(Mandatory = $true)][string]$TargetDir)
 
     $appExe = Join-Path $TargetDir 'nLink.exe'
-    $process = Start-Process -FilePath $appExe -ArgumentList @('--self-test') -WorkingDirectory $TargetDir -Wait -PassThru
+    $process = Start-Process -FilePath $appExe -ArgumentList @('--self-test') -WorkingDirectory $TargetDir -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 0) {
         throw "Installed app self-test failed with exit code $($process.ExitCode): $appExe"
-    }
-}
-
-function Start-BridgeNodeLock {
-    param([Parameter(Mandatory = $true)][string]$TargetDir)
-
-    $nodeExe = Join-Path $TargetDir 'bridge\win-x64\node.exe'
-    if (-not (Test-Path $nodeExe)) {
-        throw "Bundled node.exe not found: $nodeExe"
-    }
-
-    $process = Start-Process -FilePath $nodeExe -ArgumentList @(
-            '-e',
-            'setInterval(() => {}, 1000 * 60);'
-        ) -WorkingDirectory (Split-Path -Parent $nodeExe) -WindowStyle Hidden -PassThru
-
-    Start-Sleep -Milliseconds 750
-    if ($process.HasExited) {
-        throw "Failed to keep bundled node.exe running for installer lock validation: $nodeExe"
-    }
-
-    return $process
-}
-
-function Stop-TestProcess {
-    param($Process)
-
-    if ($null -eq $Process) {
-        return
-    }
-
-    try {
-        if (-not $Process.HasExited) {
-            $Process.Kill(entireProcessTree: $true)
-            $Process.WaitForExit()
-        }
-    }
-    catch {
     }
 }
 
@@ -224,7 +191,20 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 $resolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $resolvedUserDataRoot = [System.IO.Path]::GetFullPath((Get-UserDataRoot -ConfiguredRoot $UserDataRoot))
 
-if (Test-Path $resolvedInstallDir) {
+if ($BridgeEngine -eq 'Go') {
+    # Published v0.7.1, not a local review build. Use a disposable Windows runner.
+    $baselineSha = '3f08330e6968a2955dca52562b3a94727783e0e0cd7fe9047064ef02900b99d3'
+    if ($SkipSelfTest -or !$ReferenceStage -or (Test-Path -LiteralPath $resolvedInstallDir)) {
+        throw 'Go upgrade requires self-test, the verified stage and a fresh install directory.'
+    }
+    if ((Get-FileHash -LiteralPath $resolvedOldInstaller).Hash -ne $baselineSha -or
+        (Get-FileHash -LiteralPath $resolvedNewInstaller).Hash -ne $ExpectedNewInstallerSha256) {
+        throw 'Upgrade installer pin mismatch.'
+    }
+    & (Join-Path $PSScriptRoot 'verify-package-manifest.ps1') -StageDir $ReferenceStage -BridgeEngine Go `
+        -ExpectedGoBridgeSha256 $ExpectedGoBridgeSha256
+}
+elseif (Test-Path $resolvedInstallDir) {
     $existingUninstaller = Get-ChildItem -Path $resolvedInstallDir -Filter "unins*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($existingUninstaller) {
         Invoke-Uninstaller -TargetDir $resolvedInstallDir
@@ -244,21 +224,34 @@ if (-not $SkipSelfTest) {
     Invoke-SelfTest -TargetDir $resolvedInstallDir
 }
 
-Write-Host "[nLink] Create or confirm minimal user state now, then press Enter to continue with the upgrade." -ForegroundColor Yellow
-Read-Host | Out-Null
+if ($BridgeEngine -eq 'Go') {
+    New-Item -ItemType Directory -Force -Path $resolvedUserDataRoot | Out-Null
+    $probe = Join-Path $resolvedUserDataRoot ("identity-upgrade-" + [guid]::NewGuid().ToString('N') + ".json")
+    New-Item -ItemType File -Path $probe -Value '{"syntheticUpgradeMarker":true}' | Out-Null
+    $probeHash = (Get-FileHash -LiteralPath $probe).Hash
+} else {
+    Write-Host "[nLink] Create or confirm minimal user state now, then press Enter to continue with the upgrade." -ForegroundColor Yellow
+    Read-Host | Out-Null
+}
 
 $beforeUpgradeUserData = Get-UserDataSnapshot -RootDir $resolvedUserDataRoot
 
 Write-Host "[nLink] Upgrading in place to: $resolvedNewInstaller" -ForegroundColor Cyan
 $upgradeLockProcess = $null
 try {
-    $upgradeLockProcess = Start-BridgeNodeLock -TargetDir $resolvedInstallDir
+    $upgradeLockProcess = Start-BridgeLock $resolvedInstallDir Node
     Invoke-Installer -InstallerPath $resolvedNewInstaller -TargetDir $resolvedInstallDir
+    Assert-BridgeLockReleased $upgradeLockProcess
 }
 finally {
     Stop-TestProcess -Process $upgradeLockProcess
 }
-Assert-InstalledLayout -TargetDir $resolvedInstallDir
+if ($BridgeEngine -eq 'Go') {
+    Assert-GoInstalledLayout $resolvedInstallDir $ReferenceStage $ExpectedGoBridgeSha256
+    if ((Get-FileHash -LiteralPath $probe).Hash -ne $probeHash) { throw 'Upgrade changed user data.' }
+} else {
+    Assert-InstalledLayout -TargetDir $resolvedInstallDir
+}
 if (-not $SkipSelfTest) {
     Invoke-SelfTest -TargetDir $resolvedInstallDir
 }
@@ -269,8 +262,9 @@ Assert-UserDataPreserved -Before $beforeUpgradeUserData -After $afterUpgradeUser
 Write-Host "[nLink] Uninstalling upgraded build..." -ForegroundColor Cyan
 $uninstallLockProcess = $null
 try {
-    $uninstallLockProcess = Start-BridgeNodeLock -TargetDir $resolvedInstallDir
+    $uninstallLockProcess = Start-BridgeLock $resolvedInstallDir $BridgeEngine
     Invoke-Uninstaller -TargetDir $resolvedInstallDir
+    Assert-BridgeLockReleased $uninstallLockProcess
 }
 finally {
     Stop-TestProcess -Process $uninstallLockProcess
@@ -279,6 +273,13 @@ Assert-NoProcessesUnderInstallDir -TargetDir $resolvedInstallDir
 
 $afterUninstallUserData = Get-UserDataSnapshot -RootDir $resolvedUserDataRoot
 Assert-UserDataPreserved -Before $beforeUpgradeUserData -After $afterUninstallUserData
+if ($BridgeEngine -eq 'Go') {
+    if ((Get-FileHash -LiteralPath $probe).Hash -ne $probeHash) { throw 'Uninstall changed user data.' }
+    if (Test-Path -LiteralPath (Join-Path $resolvedInstallDir 'bridge/win-x64/nkn-bridge.exe')) {
+        throw 'Go bridge remains after uninstall.'
+    }
+    Remove-Item -LiteralPath $probe
+}
 
 if (Test-Path (Join-Path $resolvedInstallDir 'nLink.exe')) {
     throw "Installed app executable still exists after uninstall: $(Join-Path $resolvedInstallDir 'nLink.exe')"
