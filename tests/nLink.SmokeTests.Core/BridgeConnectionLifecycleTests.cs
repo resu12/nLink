@@ -8220,8 +8220,7 @@ public sealed class BridgeConnectionLifecycleTests : SessionRuntimeConnectionTes
 
             await WaitUntilAsync(
                 () =>
-                    File.Exists(countFile) &&
-                    int.TryParse(File.ReadAllText(countFile).Trim(), out var count) &&
+                    TryReadIntFileShared(countFile, out var count) &&
                     count >= 3 &&
                     GetRecentLogTextSince(logBaseline).Contains(
                         "event=nkn_bridge_receive_stall_recovery_soft_failed_hard_restart",
