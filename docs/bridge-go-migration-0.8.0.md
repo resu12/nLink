@@ -32,6 +32,38 @@ From a clean checkout with the Go 1.25.14 toolchain, locked module cache, .NET S
 ./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly
 ```
 
+**Smaller installer (local opt-in only).** Keep the self-contained app uncompressed
+(`DownloadSize`) and compress the complete installer with solid LZMA2. The compact
+FFmpeg build retains H.264 software decoding and pixel conversion; Windows Media
+Foundation still encodes. The default Node and Go packages keep their original DLLs.
+
+Use the WinLibs x64 UCRT r3 toolchain pinned below, Git for Windows, the unmodified
+[FFmpeg 7.1.6 archive](https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz)
+([verify signature](https://ffmpeg.org/download.html)) and
+[winpthreads COPYING](https://raw.githubusercontent.com/mingw-w64/mingw-w64/v14.0.0/mingw-w64-libraries/winpthreads/COPYING).
+From the repo root, with the two inputs under `artifacts/inputs`:
+
+```powershell
+pwsh -NoProfile -File build/Build-CompactFfmpeg.ps1 -SourceArchive artifacts/inputs/ffmpeg-7.1.6.tar.xz -WinpthreadsLicense artifacts/inputs/COPYING -ToolchainBin artifacts/bridge-go/race/mingw64/bin
+# Use the verified directory printed above. Choose fresh output paths.
+$ff = 'artifacts/ffmpeg-h264/<build-id>/ffmpeg'
+$out = 'artifacts/go-candidate/compact'
+./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly -OptimizeFor DownloadSize -CompactFfmpegDir $ff `
+    -CanonicalPortableOutDir "$out/stage" -BridgeBundleDir "$out/bundle" -InstallerOutDir "$out/setup" `
+    -PortableZipPath "$out/nLink-Portable-win-x64-0.8.0.zip"
+```
+
+The [pins](../build/ffmpeg-h264-win-x64.psd1) cover four DLLs and both notices.
+Compare two fresh copies of the Release ScreenShare test output, each with its
+package's `ffmpeg` folder next to the test assembly. In separate processes run
+`dotnet vstest NLink.SmokeTests.ScreenShare.dll --TestCaseFilter:FullyQualifiedName~PackagedFfmpegTests --Logger:"console;verbosity=detailed"`.
+Require a pass (not a skip) and identical seven BGRA hashes in order on the same
+machine. The test checks the loaded modules and replays again after decoder reset.
+The [128 MiB dictionary](https://jrsoftware.org/ishelp/topic_setup_compression.htm)
+costs memory during setup, not during app use. Before distribution, provide matching
+[source and notices](https://ffmpeg.org/legal.html) and qualify the new artifacts;
+the previous Go CI result does not cover this profile.
+
 The [builder](../installer/Build-GoBridgeBundle.ps1) checks the committed SDK tree, Go modules and licenses. The win-x64 bridge directory contains the Go executable, a v2 manifest, dependency evidence and notices, with no Node runtime or script. The application embeds the expected SHA-256 at publish time, separately from the manifest. The [supervisor](../src/nLink.Infra.Nkn/BridgeSupervisor.cs) verifies the package and holds the verified file through launch. No runtime switch, Node override or PATH lookup selects Go. Normal .NET outputs are separate from `artifacts/go-candidate/dotnet`.
 
 The [portable check](../build/test-go-bridge-portable.ps1) compares the extracted ZIP with staging, requires automatic NKN selection with no transport override, runs hello/ping/shutdown without connecting and rejects a substituted image even with a rewritten manifest. Outputs under `artifacts/go-candidate/portable` and `artifacts/go-candidate/installer` are **not release assets**. Do not install on the development host to test an upgrade.

@@ -15,7 +15,8 @@ param(
     [switch]$CopyHelperAlias,
     [switch]$CopyHelpeeAlias,
     [switch]$LocalOnly,
-    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node'
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [string]$CompactFfmpegDir = ''
 )
 
 Set-StrictMode -Version Latest
@@ -421,6 +422,20 @@ if ([string]::IsNullOrWhiteSpace($ZipOutPath)) {
     $ZipOutPath = "artifacts/portable/nLink-Portable-$Runtime-$resolvedVersion.zip"
 }
 $canonicalOutAbs = Join-Path $repoRoot $CanonicalOutDir
+if ($CompactFfmpegDir) {
+    if ($BridgeEngine -ne 'Go') { throw 'Compact FFmpeg is for local Go candidates only.' }
+    $CompactFfmpegDir = (Resolve-Path -LiteralPath $CompactFfmpegDir).Path
+    $stagePrefix = [IO.Path]::GetFullPath($canonicalOutAbs).TrimEnd('\') + '\'
+    if (("$CompactFfmpegDir\").StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Compact FFmpeg input must be outside the portable output directory.'
+    }
+    $ffmpegPins = Import-PowerShellDataFile "$repoRoot/build/ffmpeg-h264-win-x64.psd1"
+    foreach ($name in $ffmpegPins.Keys) {
+        if ((Get-FileHash -LiteralPath "$CompactFfmpegDir/$name").Hash -ne $ffmpegPins[$name]) {
+            throw "Unexpected compact FFmpeg input: $name"
+        }
+    }
+}
 $zipOutAbs = Join-Path $repoRoot $ZipOutPath
 $bridgeBundleAbs = Join-Path $repoRoot $BridgeBundleDir
 $releasesRootAbs = Join-Path $repoRoot $ReleasesRootDir
@@ -508,6 +523,17 @@ if (-not $SkipTunaSidecarBundle) {
 }
 
 Ensure-PortableConfigFile -RepoRoot $repoRoot -StageDir $canonicalOutAbs
+
+if ($CompactFfmpegDir) {
+    # Replace only the staged copies. Never modify the SDK, NuGet cache or app build output.
+    foreach ($name in $ffmpegPins.Keys) {
+        $staged = Join-Path $canonicalOutAbs "ffmpeg/$name"
+        Copy-Item -LiteralPath "$CompactFfmpegDir/$name" -Destination $staged -Force
+        if ((Get-FileHash -LiteralPath $staged).Hash -ne $ffmpegPins[$name]) {
+            throw "Unexpected compact FFmpeg payload: $name"
+        }
+    }
+}
 
 # Safe size reduction in final artifact only (keep bin/obj untouched).
 Remove-StagedDebugFiles -RootDir $canonicalOutAbs

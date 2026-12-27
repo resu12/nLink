@@ -29,7 +29,15 @@ DefaultGroupName=nLink
 DisableProgramGroupPage=yes
 OutputDir={#OutDir}
 OutputBaseFilename=nLink-Setup-win-x64-{#AppVersion}
+#ifdef CompactGoInstaller
+Compression=lzma2/ultra64
+LZMADictionarySize=131072
+LZMANumFastBytes=273
+LZMANumBlockThreads=1
+LZMAUseSeparateProcess=yes
+#else
 Compression=lzma
+#endif
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible

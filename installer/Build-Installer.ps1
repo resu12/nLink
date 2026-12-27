@@ -12,7 +12,8 @@ param(
     [string]$OptimizeFor = "DownloadSize",
     [switch]$CopyHelperAlias,
     [switch]$LocalOnly,
-    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node'
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [string]$CompactFfmpegDir = ''
 )
 
 Set-StrictMode -Version Latest
@@ -368,6 +369,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $resolvedVersion = Get-ReleaseVersion -RepoRoot $repoRoot -OverrideVersion $AppVersion
 $AppVersion = $resolvedVersion
 $bridgeSelection = @{ BridgeEngine = $BridgeEngine; ExpectedGoBridgeSha256 = '' }
+if ($CompactFfmpegDir -and $BridgeEngine -ne 'Go') { throw 'Compact FFmpeg is for local Go candidates only.' }
 if ($BridgeEngine -eq 'Go') {
     if (!$LocalOnly -or $Runtime -ne 'win-x64') { throw 'Go installers require -LocalOnly and win-x64.' }
     if (!$PSBoundParameters.ContainsKey('CanonicalPortableOutDir')) { $CanonicalPortableOutDir = 'artifacts/go-candidate/portable/nLink/win-x64' }
@@ -413,6 +415,7 @@ Write-Host "[nLink] Building canonical portable app output + ZIP..." -Foreground
     -Version $resolvedVersion `
     -HelperAliasOutDir $HelperPortableOutDir `
     -OptimizeFor $OptimizeFor `
+    -CompactFfmpegDir $CompactFfmpegDir `
     -CopyHelperAlias:$CopyHelperAlias `
     -LocalOnly:$LocalOnly
 if ($LASTEXITCODE -ne 0) {
@@ -440,7 +443,11 @@ if (-not $isccPath) {
 }
 
 Write-Host "[nLink] Building installer with Inno Setup..." -ForegroundColor Cyan
-& $isccPath "/DSourceDir=$installerStageAbs" "/DOutDir=$installerOutAbs" "/DAppVersion=$AppVersion" $issPath
+$compressionArgs = @()
+if ($CompactFfmpegDir -and !$singleFileCompressionEnabled) {
+    $compressionArgs += '/DCompactGoInstaller'
+}
+& $isccPath @compressionArgs "/DSourceDir=$installerStageAbs" "/DOutDir=$installerOutAbs" "/DAppVersion=$AppVersion" $issPath
 
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
