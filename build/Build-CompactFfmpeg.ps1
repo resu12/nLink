@@ -1,4 +1,4 @@
-# Local Windows x64 candidate. Build in a fresh directory without installing into the host.
+# Windows x64 candidate. Return the verified directory, keeping compiler output off the success stream.
 param(
     [Parameter(Mandatory)][string]$SourceArchive,
     [Parameter(Mandatory)][string]$ToolchainBin,
@@ -23,7 +23,7 @@ Copy-Item -LiteralPath $SourceArchive -Destination $archive
 if ((Get-FileHash -LiteralPath $archive).Hash -ne 'D1406DEA139DBA8B99409D78222272FE25FE30CC5DAD7E11C70874F45E4ED17F') {
     throw 'Expected the signed upstream FFmpeg 7.1.6 archive.'
 }
-& "$env:SystemRoot/System32/tar.exe" -xf $archive -C $work
+& "$env:SystemRoot/System32/tar.exe" -xf $archive -C $work | Out-Host
 if ($LASTEXITCODE) { throw 'FFmpeg extraction failed.' }
 
 $saved = @{}
@@ -46,17 +46,17 @@ try {
         '--enable-x86asm', '--disable-pthreads', '--enable-w32threads',
         '--extra-ldflags=-static-libgcc', '--extra-ldflags=-Wl,--no-insert-timestamp'
     )
-    & "$GitTools/bash.exe" --noprofile --norc ../ffmpeg-7.1.6/configure @options
+    & "$GitTools/bash.exe" --noprofile --norc ../ffmpeg-7.1.6/configure @options | Out-Host
     if ($LASTEXITCODE) { throw 'FFmpeg configure failed.' }
 
     # Use relative paths for native make. Link the MinGW clock helpers into avutil.
     $targets = foreach ($name in $pins.Keys -like '*.dll') { "lib$($name.Split('-')[0])/$name" }
     & "$tools/mingw32-make.exe" -j6 -f ../ffmpeg-7.1.6/Makefile SHELL=sh SRC_PATH=../ffmpeg-7.1.6 `
-        SRC_LINK=../ffmpeg-7.1.6 'EXTRALIBS=-l:libwinpthread.a' @targets
+        SRC_LINK=../ffmpeg-7.1.6 'EXTRALIBS=-l:libwinpthread.a' @targets | Out-Host
     if ($LASTEXITCODE) { throw 'FFmpeg build failed.' }
 
     foreach ($target in $targets) {
-        & "$tools/strip.exe" --strip-unneeded -o "$out/$(Split-Path -Leaf $target)" $target
+        & "$tools/strip.exe" --strip-unneeded -o "$out/$(Split-Path -Leaf $target)" $target | Out-Host
         if ($LASTEXITCODE) { throw "Cannot strip $target." }
     }
     Copy-Item -LiteralPath ../ffmpeg-7.1.6/COPYING.LGPLv2.1 -Destination $out
@@ -69,3 +69,4 @@ foreach ($name in $pins.Keys) {
     if ((Get-FileHash -LiteralPath "$out/$name").Hash -ne $pins[$name]) { throw "Unexpected FFmpeg build: $name" }
 }
 Write-Host "[nLink] Verified compact FFmpeg: $out"
+return $out

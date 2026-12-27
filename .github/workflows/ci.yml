@@ -568,12 +568,33 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet build tests/nLink.SmokeTests.Core/nLink.SmokeTests.Core.csproj -c Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build tests/nLink.SmokeTests.ScreenShare/nLink.SmokeTests.ScreenShare.csproj -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build pinned compact H.264 decoder for the Go candidate
+        shell: pwsh
+        run: |
+          $inputs = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/ffmpeg-inputs").FullName
+          $winlibs = 'https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip'
+          Invoke-WebRequest $winlibs -OutFile "$inputs/winlibs.zip"
+          if ((Get-FileHash "$inputs/winlibs.zip").Hash -ne '3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1') {
+            throw 'Unexpected WinLibs toolchain.'
+          }
+          & "$env:SystemRoot/System32/tar.exe" -xf "$inputs/winlibs.zip" -C $inputs
+          if ($LASTEXITCODE) { throw 'WinLibs extraction failed.' }
+          Invoke-WebRequest 'https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz' -OutFile "$inputs/ffmpeg-7.1.6.tar.xz"
+          Invoke-WebRequest 'https://raw.githubusercontent.com/mingw-w64/mingw-w64/v14.0.0/mingw-w64-libraries/winpthreads/COPYING' -OutFile "$inputs/COPYING"
+          $ffmpeg = ./build/Build-CompactFfmpeg.ps1 -SourceArchive "$inputs/ffmpeg-7.1.6.tar.xz" `
+              -ToolchainBin "$inputs/mingw64/bin" -WinpthreadsLicense "$inputs/COPYING"
+          if (!(Test-Path -LiteralPath $ffmpeg -PathType Container)) { throw 'Missing verified FFmpeg output.' }
+          "COMPACT_FFMPEG_DIR=$ffmpeg" >> $env:GITHUB_ENV
 
       - name: Build and verify the isolated Go portable and installer
         shell: pwsh
         run: |
-          ./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly
+          ./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly -OptimizeFor DownloadSize -CompactFfmpegDir $env:COMPACT_FFMPEG_DIR
           $version = (Get-Content VERSION -Raw).Trim()
+          Get-Content artifacts/go-candidate/installer/package-size-summary.txt
           "GO_SETUP_SHA256=$((Get-FileHash "artifacts/go-candidate/installer/nLink-Setup-win-x64-$version.exe").Hash)" >> $env:GITHUB_ENV
           "GO_ZIP_SHA256=$((Get-FileHash "artifacts/go-candidate/portable/nLink-Portable-win-x64-$version.zip").Hash)" >> $env:GITHUB_ENV
           $stage = 'artifacts/go-candidate/portable/nLink/win-x64'
@@ -592,6 +613,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $relay = (Get-FileHash artifacts/bridge-go/sdk-node.test.exe).Hash
           ./build/test-go-bridge-executable.ps1 -ExpectedGoBridgeSha256 $env:GO_BRIDGE_SHA256 -ExpectedRelaySha256 $relay
+
+      - name: Require stock and staged compact decoder pixel parity
+        shell: pwsh
+        run: ./build/test-compact-ffmpeg.ps1
 
       - name: Verify the exact upgrade from published 0.7.1 and uninstall
         shell: pwsh

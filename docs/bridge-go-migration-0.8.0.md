@@ -32,10 +32,11 @@ From a clean checkout with the Go 1.25.14 toolchain, locked module cache, .NET S
 ./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly
 ```
 
-**Smaller installer (local opt-in only).** Keep the self-contained app uncompressed
+**Smaller installer (opt-in Go CI and local candidates).** Keep the self-contained app uncompressed
 (`DownloadSize`) and compress the complete installer with solid LZMA2. The compact
 FFmpeg build retains H.264 software decoding and pixel conversion; Windows Media
-Foundation still encodes. The default Node and Go packages keep their original DLLs.
+Foundation still encodes. Ordinary Node builds and local Go builds without
+`-CompactFfmpegDir` keep their original DLLs.
 
 Use the WinLibs x64 UCRT r3 toolchain pinned below, Git for Windows, the unmodified
 [FFmpeg 7.1.6 archive](https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz)
@@ -44,21 +45,24 @@ Use the WinLibs x64 UCRT r3 toolchain pinned below, Git for Windows, the unmodif
 From the repo root, with the two inputs under `artifacts/inputs`:
 
 ```powershell
-pwsh -NoProfile -File build/Build-CompactFfmpeg.ps1 -SourceArchive artifacts/inputs/ffmpeg-7.1.6.tar.xz -WinpthreadsLicense artifacts/inputs/COPYING -ToolchainBin artifacts/bridge-go/race/mingw64/bin
-# Use the verified directory printed above. Choose fresh output paths.
-$ff = 'artifacts/ffmpeg-h264/<build-id>/ffmpeg'
+$ff = ./build/Build-CompactFfmpeg.ps1 -SourceArchive artifacts/inputs/ffmpeg-7.1.6.tar.xz -WinpthreadsLicense artifacts/inputs/COPYING -ToolchainBin artifacts/bridge-go/race/mingw64/bin
+# Choose fresh output paths.
 $out = 'artifacts/go-candidate/compact'
 ./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly -OptimizeFor DownloadSize -CompactFfmpegDir $ff `
     -CanonicalPortableOutDir "$out/stage" -BridgeBundleDir "$out/bundle" -InstallerOutDir "$out/setup" `
     -PortableZipPath "$out/nLink-Portable-win-x64-0.8.0.zip"
+dotnet build tests/nLink.SmokeTests.ScreenShare/nLink.SmokeTests.ScreenShare.csproj -c Release
+if ($LASTEXITCODE) { throw 'ScreenShare test build failed.' }
+./build/test-compact-ffmpeg.ps1 -CompactDir "$out/stage/ffmpeg" -ResultsDir "$out/results"
 ```
 
 The [pins](../build/ffmpeg-h264-win-x64.psd1) cover four DLLs and both notices.
-Compare two fresh copies of the Release ScreenShare test output, each with its
-package's `ffmpeg` folder next to the test assembly. In separate processes run
-`dotnet vstest NLink.SmokeTests.ScreenShare.dll --TestCaseFilter:FullyQualifiedName~PackagedFfmpegTests --Logger:"console;verbosity=detailed"`.
-Require a pass (not a skip) and identical seven BGRA hashes in order on the same
-machine. The test checks the loaded modules and replays again after decoder reset.
+The [decoder gate](../build/test-compact-ffmpeg.ps1) runs the normal app libraries
+and staged compact libraries in separate test hosts on the same machine. Both
+replays must pass without skips and produce the same seven BGRA hashes in order.
+The test checks the loaded modules and replays again after decoder reset.
+The opt-in Go CI job requires this comparison before the upgrade and retains
+both TRX reports in `go-bridge-results/decoder`.
 The [128 MiB dictionary](https://jrsoftware.org/ishelp/topic_setup_compression.htm)
 costs memory during setup, not during app use. Before distribution, provide matching
 [source and notices](https://ffmpeg.org/legal.html) and qualify the new artifacts;
