@@ -3,11 +3,9 @@ package identity
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"io"
 	"net"
 	"os"
-	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -111,39 +109,18 @@ func TestBridgeExecutableCallbackBrokenOutput(t *testing.T) {
 	if err := p.cmd.Wait(); err == nil || p.cmd.ProcessState.ExitCode() != 1 || p.stderr.String() != "Bridge stream failed.\n" {
 		t.Fatal("asynchronous stdout loss did not terminate with the fixed diagnostic")
 	}
-	for i, pair := range lanes {
-		for k, ws := range pair {
-			// Reject even a record that starts but is cut short by teardown.
-			if _, _, err := ws.NextReader(); !callbackSocketClosed(err) {
-				t.Fatalf("lane %d socket %d: expected close after broken stdout, got %v", i, k, err)
-			}
-		}
-	}
-}
-
-func callbackSocketClosed(err error) bool {
-	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-		return true
-	}
-	// After the verified error exit, Winsock can report a reset instead
-	// of the EOF that Gorilla translates to CloseAbnormalClosure.
-	const wsaConnReset = syscall.Errno(10054)
-	op, ok := err.(*net.OpError)
-	return runtime.GOOS == "windows" && ok && op.Op == "read" && op.Net == "tcp" && errors.Is(op.Err, wsaConnReset)
+	assertRetired(t, lanes)
 }
 
 func checkCallbackSocketClosed(t *testing.T) {
 	reset := os.NewSyscallError("wsarecv", syscall.Errno(10054))
-	if callbackSocketClosed(&net.OpError{Op: "read", Net: "tcp", Err: reset}) != (runtime.GOOS == "windows") {
-		t.Fatal("wrong classification of a Windows TCP read reset")
-	}
 	for _, err := range []error{
 		nil, os.ErrDeadlineExceeded, &websocket.CloseError{Code: websocket.CloseProtocolError},
 		&net.OpError{Op: "write", Net: "tcp", Err: reset},
 		&net.OpError{Op: "read", Net: "udp", Err: reset},
 		&net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded},
 	} {
-		if callbackSocketClosed(err) {
+		if matchesSocketClose(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 			t.Fatalf("accepted non-closure: %v", err)
 		}
 	}

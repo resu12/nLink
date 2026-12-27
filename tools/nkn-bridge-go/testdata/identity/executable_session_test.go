@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -147,15 +152,41 @@ func assertClosedWith(t *testing.T, lanes [3][2]*websocket.Conn, codes ...int) {
 	t.Helper()
 	for i, pair := range lanes {
 		for k, ws := range pair {
-			_, _, err := ws.ReadMessage()
-			if !websocket.IsCloseError(err, codes...) {
+			// Reject even a record that starts but is cut short by teardown.
+			_, _, err := ws.NextReader()
+			if !matchesSocketClose(err, codes...) {
 				t.Fatalf("lane %d socket %d: expected close, not another record, timeout or protocol error: %v", i, k, err)
 			}
 		}
 	}
 }
 
+func matchesSocketClose(err error, codes ...int) bool {
+	if websocket.IsCloseError(err, codes...) {
+		return true
+	}
+	// The Go SDK closes TCP directly. Winsock can report a reset instead
+	// of the EOF that Gorilla maps to CloseAbnormalClosure. Never accept
+	// that as the Node SDK's statusless WebSocket close.
+	const wsaConnReset = syscall.Errno(10054)
+	op, ok := err.(*net.OpError)
+	return runtime.GOOS == "windows" && ok && op.Op == "read" && op.Net == "tcp" &&
+		errors.Is(op.Err, wsaConnReset) && slices.Contains(codes, websocket.CloseAbnormalClosure)
+}
+
 func TestBridgeExecutableReconnect(t *testing.T) {
+	t.Run("retirement-policy", func(t *testing.T) {
+		reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", syscall.Errno(10054))}
+		if matchesSocketClose(reset, websocket.CloseAbnormalClosure) != (runtime.GOOS == "windows") {
+			t.Fatal("wrong classification of a Windows TCP read reset")
+		}
+		if matchesSocketClose(reset, websocket.CloseNoStatusReceived) || matchesSocketClose(reset, websocket.CloseNormalClosure) {
+			t.Fatal("a TCP reset is not a statusless or normal WebSocket close")
+		}
+		if !matchesSocketClose(&websocket.CloseError{Code: websocket.CloseNoStatusReceived}, websocket.CloseNoStatusReceived) {
+			t.Fatal("expected a statusless WebSocket close from Node")
+		}
+	})
 	v := readIdentityVectors(t)
 	a, b := identitySeeds()
 	node := newLocalNode(t, v.PublicKeyB)
