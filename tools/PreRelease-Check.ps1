@@ -40,17 +40,6 @@ function Assert-PathExists {
     }
 }
 
-function Assert-PathNotExists {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Description
-    )
-
-    if (Test-Path $Path) {
-        throw "$Description must not be present: $Path"
-    }
-}
-
 function Get-LatestBenchMetricsJsonPath {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot
@@ -95,7 +84,6 @@ function Write-ReliabilitySummary {
         [Parameter(Mandatory = $true)][string]$BenchJsonPath,
         [Parameter(Mandatory = $true)][string]$Version,
         [Parameter(Mandatory = $true)][string]$Runtime,
-        [Parameter(Mandatory = $true)][string]$ReleaseDir,
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
 
@@ -174,7 +162,10 @@ function Write-ReliabilitySummary {
         ("Benchmark metrics JSON: {0}" -f (Resolve-Path $BenchJsonPath).Path)
     )
 
-    $releaseSummaryPath = Join-Path $ReleaseDir "reliability-summary.txt"
+    # Keep diagnostic evidence outside the three release assets.
+    $evidenceDir = Join-Path $RepoRoot "artifacts\release\$Version"
+    New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+    $releaseSummaryPath = Join-Path $evidenceDir "reliability-summary.txt"
     Set-Content -Path $releaseSummaryPath -Value ($lines -join [Environment]::NewLine) -Encoding UTF8
 
     $latestSummaryDir = Join-Path $RepoRoot "artifacts\release"
@@ -300,17 +291,11 @@ try {
         }
     }
 
-    Invoke-Step -Name "Build bridge bundle" -Action {
-        & powershell -ExecutionPolicy Bypass -File ".\installer\Build-BridgeBundle.ps1" -Runtime $Runtime
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-
-    Invoke-Step -Name "Build portable ZIP" -Action {
-        & powershell -ExecutionPolicy Bypass -File ".\installer\Build-Portable.ps1" -Runtime $Runtime
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-
     if ($RunFileTransferRouteAcceptanceGate) {
+        Invoke-Step -Name "Build portable ZIP" -Action {
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File ".\installer\Build-Portable.ps1" -Runtime $Runtime
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
         Invoke-Step -Name "File transfer route acceptance gate" -Action {
             $acceptancePassword = $FileTransferRouteAcceptanceWalletPassword
             if ([string]::IsNullOrWhiteSpace($acceptancePassword)) {
@@ -344,7 +329,7 @@ try {
     }
 
     Invoke-Step -Name "Build installer" -Action {
-        & powershell -ExecutionPolicy Bypass -File ".\installer\Build-Installer.ps1" -Runtime $Runtime -CopyHelperAlias
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File ".\installer\Build-Installer.ps1" -Runtime $Runtime -CopyHelperAlias
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }
@@ -359,6 +344,7 @@ $installerExe = Join-Path $releaseDir ("nLink-Setup-{0}-{1}.exe" -f $Runtime, $v
 Assert-PathExists -Path $releaseDir -Description "Release folder"
 Assert-PathExists -Path $portableZip -Description "Portable ZIP"
 Assert-PathExists -Path $installerExe -Description "Installer EXE"
+& "$repoRoot/build/verify-release-assets.ps1" -Version $version -Runtime $Runtime
 
 $portableStage = Join-Path $repoRoot ("artifacts\portable\nLink\win-x64")
 $helperStage = Join-Path $repoRoot ("artifacts\portable\helper\win-x64")
@@ -366,17 +352,11 @@ $helperStage = Join-Path $repoRoot ("artifacts\portable\helper\win-x64")
 $portableBridgeRid = Join-Path $portableStage (Join-Path "bridge" $Runtime)
 $helperBridgeRid = Join-Path $helperStage (Join-Path "bridge" $Runtime)
 
-Assert-PathExists -Path (Join-Path $portableBridgeRid "index.js") -Description "Portable bridge index.js"
-Assert-PathExists -Path (Join-Path $portableBridgeRid "node.exe") -Description "Portable bridge node.exe"
-Assert-PathExists -Path (Join-Path $portableBridgeRid "package-lock.json") -Description "Portable bridge package-lock.json"
-Assert-PathExists -Path (Join-Path $portableBridgeRid "bridge-dependencies.json") -Description "Portable bridge dependency evidence"
-Assert-PathNotExists -Path (Join-Path $portableBridgeRid "node_modules") -Description "Portable bridge node_modules"
-
-Assert-PathExists -Path (Join-Path $helperBridgeRid "index.js") -Description "Helper staging bridge index.js"
-Assert-PathExists -Path (Join-Path $helperBridgeRid "node.exe") -Description "Helper staging bridge node.exe"
-Assert-PathExists -Path (Join-Path $helperBridgeRid "package-lock.json") -Description "Helper staging bridge package-lock.json"
-Assert-PathExists -Path (Join-Path $helperBridgeRid "bridge-dependencies.json") -Description "Helper staging bridge dependency evidence"
-Assert-PathNotExists -Path (Join-Path $helperBridgeRid "node_modules") -Description "Helper staging bridge node_modules"
+$pin = (Get-FileHash -LiteralPath "$repoRoot/artifacts/bridge-go/bundle/$Runtime/nkn-bridge.exe").Hash
+foreach ($stage in $portableStage, $helperStage) {
+    & "$repoRoot/build/verify-package-manifest.ps1" -StageDir $stage -ExpectedAppVersion $version `
+        -ExpectedGoBridgeSha256 $pin -RequireCompactFfmpeg
+}
 
 $portableZipAbs = (Resolve-Path $portableZip).Path
 $installerExeAbs = (Resolve-Path $installerExe).Path
@@ -385,7 +365,7 @@ $portableBridgeRidAbs = (Resolve-Path $portableBridgeRid).Path
 $helperBridgeRidAbs = (Resolve-Path $helperBridgeRid).Path
 $reliabilitySummaryInfo = $null
 if ($null -ne $reliabilityBenchJsonPath) {
-    $reliabilitySummaryInfo = Write-ReliabilitySummary -BenchJsonPath $reliabilityBenchJsonPath -Version $version -Runtime $Runtime -ReleaseDir $releaseDir -RepoRoot $repoRoot
+    $reliabilitySummaryInfo = Write-ReliabilitySummary -BenchJsonPath $reliabilityBenchJsonPath -Version $version -Runtime $Runtime -RepoRoot $repoRoot
 }
 
 Write-Host "" 

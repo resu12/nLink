@@ -81,7 +81,9 @@ dotnet build
 dotnet run --project src/nLink.App
 ```
 
-To build a Windows x64 portable package, use the Go toolchain and `installer\Build-Portable.ps1`. For the installer, use `installer\Build-Installer.ps1` with Inno Setup 6. The packager bundles the regular NKN bridge and Tuna sidecar; end users don't install either separately.
+**0.8.0 development branch:** Windows x64 packages use a standalone Go bridge for regular NKN and a separate Tuna sidecar. Live sessions between v0.7.1 and 0.8.0 were not tested. The downloads above are still the published v0.7.1 packages.
+
+To package this branch, use PowerShell 7, Go 1.25.14 and the [pinned compact FFmpeg build](docs/bridge-go-migration-0.8.0.md#verified-windows-candidate). Set `COMPACT_FFMPEG_DIR` to its verified output, then run `installer\Build-Portable.ps1` or, with Inno Setup 6, `installer\Build-Installer.ps1`. Node is used for reference tests, not shipped in the Go package.
 
 Run focused checks with `tools\Test-Lanes.ps1`; see the [test lane matrix](docs/test-lanes.md). For screen-share diagnostics, use `tools\ScreenShare-Ops.ps1` and the [operator guide](docs/screenshare-operability.md). Packaging and release sign-off are covered by the [release runbook](docs/ReleaseRunbook.md) and [RC checklist](docs/release/rc-validation-checklist.md).
 

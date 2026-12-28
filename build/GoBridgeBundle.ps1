@@ -1,4 +1,4 @@
-# Shared by the opt-in builder, staging and installed-package checks.
+# Shared by the release builder, staging and installed-package checks.
 $GoBridgeVersion = 'go1.25.14'
 $GoBridgeSdkTree = 'db7bde17fffedcc2d21d53ebd82a921c7fd48f3a'
 $GoBridgeSdk = 'github.com/nknorg/nkn-sdk-go@v1.4.8'

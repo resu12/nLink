@@ -14,6 +14,22 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
         var preReleaseScript = File.ReadAllText(RequireRepoFile(Path.Combine("tools", "PreRelease-Check.ps1")));
         var betaReadinessScript = File.ReadAllText(RequireRepoFile(Path.Combine("tools", "BetaReadiness-Check.ps1")));
 
+        foreach (var script in new[] { portableScript, installerScript })
+        {
+            Assert.Contains("[string]$BridgeEngine = 'Go'", script);
+            Assert.Contains("$env:COMPACT_FFMPEG_DIR", script);
+            Assert.Contains("if (!$LocalOnly -and !$CompactFfmpegDir)", script);
+            Assert.Contains("artifacts/bridge-go/bundle/win-x64", script);
+        }
+        Assert.Contains("/DCompactGoInstaller", installerScript);
+        Assert.Contains("Compression=lzma2/ultra64", File.ReadAllText(RequireRepoFile("installer/nLink.iss")));
+        foreach (var script in new[] { preReleaseScript, betaReadinessScript })
+        {
+            Assert.Contains("-ExpectedGoBridgeSha256 $pin -RequireCompactFfmpeg", script);
+            Assert.Contains("verify-release-assets.ps1", script);
+            Assert.DoesNotContain("bridge index.js", script);
+        }
+
         Assert.Contains("[switch]$LocalOnly", portableScript, StringComparison.Ordinal);
         Assert.Contains("[ValidateSet(\"DownloadSize\", \"InstalledSize\")]", portableScript, StringComparison.Ordinal);
         Assert.Contains("[string]$OptimizeFor = \"DownloadSize\"", portableScript, StringComparison.Ordinal);
@@ -29,7 +45,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
         Assert.Contains("[string]$OptimizeFor = \"DownloadSize\"", installerScript, StringComparison.Ordinal);
         Assert.Contains("-OptimizeFor $OptimizeFor", installerScript, StringComparison.Ordinal);
         Assert.Contains("-CopyHelperAlias:$CopyHelperAlias", installerScript, StringComparison.Ordinal);
-        Assert.Contains("-LocalOnly:$LocalOnly", installerScript, StringComparison.Ordinal);
+        Assert.Contains("-CopyHelperAlias:$CopyHelperAlias `\n    -LocalOnly\n", installerScript.ReplaceLineEndings("\n"));
         Assert.Contains("optimize_for=$OptimizeFor", installerScript, StringComparison.Ordinal);
         Assert.Contains("single_file_compression=$singleFileCompressionValue", installerScript, StringComparison.Ordinal);
         Assert.Contains("-SingleFileCompression:$singleFileCompressionEnabled", installerScript, StringComparison.Ordinal);
@@ -44,6 +60,50 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
 
         Assert.Contains("Build-Installer.ps1\" -Runtime $Runtime -CopyHelperAlias", preReleaseScript, StringComparison.Ordinal);
         Assert.Contains("Build-Installer.ps1\" -Runtime $Runtime -CopyHelperAlias", betaReadinessScript, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task VerifyReleaseAssets_RequiresBothExactDownloadsAndChecksums()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var script = RequireRepoFile("build/verify-release-assets.ps1");
+        var root = Directory.CreateTempSubdirectory("nlink-release-assets-").FullName;
+        try
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(root, "artifacts", "releases", "1.2.3")).FullName;
+            var setup = Path.Combine(dir, "nLink-Setup-win-x64-1.2.3.exe");
+            var zip = Path.Combine(dir, "nLink-Portable-win-x64-1.2.3.zip");
+            var sums = Path.Combine(dir, "SHA256SUMS.txt");
+            File.WriteAllText(setup, "installer");
+            File.WriteAllText(zip, "portable");
+            string Entry(string file) => $"{ComputeSha256(file)}  {Path.GetFileName(file)}";
+            File.WriteAllLines(sums, [Entry(zip), Entry(setup)]);
+            Task<(int ExitCode, string Stdout, string Stderr)> Verify() =>
+                RunScriptAsync("pwsh", script, "-Version", "1.2.3", "-RepoRoot", root);
+            var valid = await Verify();
+            Assert.True(valid.ExitCode == 0, valid.Stderr);
+
+            var extra = Directory.CreateDirectory(Path.Combine(dir, "stale"));
+            var unexpected = await Verify();
+            Assert.NotEqual(0, unexpected.ExitCode);
+            Assert.Contains("Release assets mismatch", unexpected.Stderr);
+            extra.Delete();
+
+            File.AppendAllText(setup, "stale");
+            var changed = await Verify();
+            Assert.NotEqual(0, changed.ExitCode);
+            Assert.Contains("SHA256SUMS.txt does not match", changed.Stderr);
+
+            File.WriteAllLines(sums, [Entry(setup), Entry(setup)]);
+            var duplicate = await Verify();
+            Assert.NotEqual(0, duplicate.ExitCode);
+            Assert.Contains("SHA256SUMS.txt does not match", duplicate.Stderr);
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
     }
 
     [Fact]
@@ -84,6 +144,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             WriteBridgeManifest(bridgeDir, appVersion: "1.2.2");
             var stale = await RunPowerShellAsync(
                 scriptPath,
+                "-BridgeEngine", "Node",
                 "-StageDir",
                 stageDir,
                 "-ManifestPath",
@@ -97,6 +158,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             WriteBridgeManifest(bridgeDir, appVersion: "1.2.3");
             var current = await RunPowerShellAsync(
                 scriptPath,
+                "-BridgeEngine", "Node",
                 "-StageDir",
                 stageDir,
                 "-ManifestPath",
@@ -109,6 +171,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
 
             File.WriteAllText(Path.Combine(bridgeDir, "nkn-bridge.exe"), "unexpected second engine");
             var mixed = await RunPowerShellAsync(scriptPath, "-StageDir", stageDir,
+                "-BridgeEngine", "Node",
                 "-ManifestPath", manifestPath, "-ExpectedAppVersion", "1.2.3");
             Assert.NotEqual(0, mixed.ExitCode);
             Assert.Contains("mixed", mixed.Stdout + mixed.Stderr, StringComparison.OrdinalIgnoreCase);
@@ -165,6 +228,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             WriteTunaSidecarManifest(tunaDir, appVersion: "1.2.2", sidecarVersion: "1.2.2");
             var stale = await RunPowerShellAsync(
                 scriptPath,
+                "-BridgeEngine", "Node",
                 "-StageDir",
                 stageDir,
                 "-ManifestPath",
@@ -179,6 +243,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             File.WriteAllBytes(sidecarExe, [9, 9, 9, 9]);
             var hashMismatch = await RunPowerShellAsync(
                 scriptPath,
+                "-BridgeEngine", "Node",
                 "-StageDir",
                 stageDir,
                 "-ManifestPath",
@@ -192,6 +257,7 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
             WriteTunaSidecarManifest(tunaDir, appVersion: "1.2.3", sidecarVersion: "1.2.3");
             var current = await RunPowerShellAsync(
                 scriptPath,
+                "-BridgeEngine", "Node",
                 "-StageDir",
                 stageDir,
                 "-ManifestPath",
@@ -332,16 +398,20 @@ public sealed class PackagingScriptTests : CoreSmokeTestsBase
         return Convert.ToHexString(sha256.ComputeHash(stream)).ToLowerInvariant();
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunPowerShellAsync(string scriptPath, params string[] arguments)
+    private static Task<(int ExitCode, string Stdout, string Stderr)> RunPowerShellAsync(string scriptPath, params string[] arguments) =>
+        RunScriptAsync("powershell", scriptPath, arguments);
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunScriptAsync(string host, string scriptPath, params string[] arguments)
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = "powershell",
+            FileName = host,
             RedirectStandardError = true,
             RedirectStandardOutput = true,
             UseShellExecute = false,
         };
         startInfo.ArgumentList.Add("-NoProfile");
+        startInfo.Environment.Remove("PSModulePath");
         startInfo.ArgumentList.Add("-ExecutionPolicy");
         startInfo.ArgumentList.Add("Bypass");
         startInfo.ArgumentList.Add("-File");

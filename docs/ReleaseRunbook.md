@@ -6,7 +6,11 @@ It is the canonical release process; use [rc-validation-checklist.md](release/rc
 
 ## 0.8.0 Go bridge candidate
 
-Node remains the release default. The [opt-in Windows Go package and qualification steps](bridge-go-migration-0.8.0.md#verified-windows-candidate) are separate from release assets. Require the exact CI upgrade/uninstall and mixed-peer checks before cutover. A local package or an offline handshake is not release approval.
+Windows x64 release builds now use the [pinned Go bridge and compact H.264 decoder](bridge-go-migration-0.8.0.md#verified-windows-candidate). Node is the development and offline reference. The package change is **not** release approval.
+
+- **0.8.0 scope decision:** skip live v0.7.1 Node ↔ 0.8.0 Go sessions in both role arrangements. Record **not tested**, not pass. This does not cover future releases or remove offline reference tests, CI smoke tests, or the real v0.7.1 installer upgrade.
+- **Before cutover:** [CI #133](https://github.com/resu12/nLink/actions/runs/52176447209), commit `d6affef6`, qualified the opt-in compact Go package, including upgrade/uninstall from published v0.7.1. On its exact portable, two local Windows peers over regular NKN passed approved chat, a separate 30-second screen-share check (176 Helper frames at the measurement cutoff; clean stop), and a 1 MiB Helpee → Helper file transfer (matching SHA-256, both completed on `regular_nkn_v4_fast`). These checks did not exercise paid Tuna, fallback or the seven-scenario gate.
+- **Next release build:** require green CI including `go_release` and `installer_smoke`. Use the ZIP, installer and `SHA256SUMS.txt` from **release-assets** and the independent `BRIDGE-SHA256.txt` from **go-bridge-results** in the same run. Compare hashes to the qualified payload before reusing evidence. Require the remaining [RC checks](release/rc-validation-checklist.md) and a signing decision before publication. Case 10323 remains unpassed; the v0.7.1 decision does not apply to 0.8.0.
 
 ## Published 0.7.1 (2026-11-22)
 
@@ -235,18 +239,19 @@ File-transfer release gate:
 
 ## Packaging
 
-Build the portable payload before GUI qualification:
+Use PowerShell 7, .NET 8, Go 1.25.14 and the [pinned decoder inputs](bridge-go-migration-0.8.0.md#verified-windows-candidate). Before packaging (including Beta Readiness), set `COMPACT_FFMPEG_DIR` to the verified compact output. Do not silently substitute the stock decoder. Build the portable payload before GUI qualification:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\installer\Build-Portable.ps1 -Runtime win-x64
+$env:COMPACT_FFMPEG_DIR = $ff  # directory returned by Build-CompactFfmpeg.ps1
+./installer/Build-Portable.ps1 -Runtime win-x64
 ```
 
-The portable builder publishes the app, builds the pinned bridge and Go Tuna sidecar, validates the package, and creates the ZIP by default. It needs .NET 8 and Go; installer compilation also needs Inno Setup 6. Helper/helpee alias folders are optional. A standalone `Build-Installer.ps1 -Runtime win-x64` calls the portable builder again before compiling, rather than merely packaging the prior stage.
+The portable builder publishes the app and stages the pinned regular Go bridge and separate Tuna sidecar. For installer creation run `./installer/Build-Installer.ps1 -CopyHelperAlias` with Inno Setup 6. The installer rebuilds the portable; compare final hashes. `-LocalOnly` outputs are not release assets. The release default is `DownloadSize` (uncompressed app bundle inside a solid LZMA2 installer).
 
-Planned one-shot validation and packaging path:
+For a separately approved one-shot validation, set `NLINK_ACCEPTANCE_GO_BRIDGE_SHA256` in the acceptance shell to the independently verified bridge digest. Use the same CI run’s `go-bridge-results/BRIDGE-SHA256.txt` for an exact CI package. For a local gate, use the matching clean build output (`artifacts/bridge-go/bundle/win-x64/nkn-bridge.exe`), never the stage being tested. A different digest must stop the gate.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\PreRelease-Check.ps1 -RunGuiSmoke -RunBetaReadiness -RunFileTransferRouteAcceptanceGate
+.\tools\PreRelease-Check.ps1 -RunGuiSmoke -RunBetaReadiness -RunFileTransferRouteAcceptanceGate
 ```
 
 Use this one-shot path for a planned final regression gate, not repeated diagnostic batches. During bounded qualification, retain applicable evidence for unchanged code and contracts and run only missing or affected checks through their named tools; mandatory security and route proofs still require sign-off.
@@ -270,21 +275,18 @@ Get-Content .\artifacts\releases\<version>\SHA256SUMS.txt
 Packaging robustness checks:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build\verify-package-manifest.ps1 -StageDir .\artifacts\portable\nLink\win-x64 -ManifestPath .\installer\package-manifest.win-x64.txt
+# $bridgePin is the independent Go build SHA-256, not a hash read from the stage.
+./build/verify-package-manifest.ps1 -StageDir ./artifacts/portable/nLink/win-x64 -ExpectedGoBridgeSha256 $bridgePin -RequireCompactFfmpeg
+./build/verify-release-assets.ps1 -Version (Get-Content VERSION -Raw).Trim()
 Get-AuthenticodeSignature .\artifacts\releases\<version>\nLink-Setup-win-x64-<version>.exe | Format-List Status,StatusMessage,SignerCertificate
 Get-AuthenticodeSignature .\artifacts\portable\nLink\win-x64\nLink.exe | Format-List Status,StatusMessage,SignerCertificate
 ```
 
 Bridge supply-chain checks:
-- `installer\Build-BridgeBundle.ps1` must use the pinned Node runtime path unless `-UseSystemNode` is intentionally used for local experiments
-- the Node archive SHA-256 must match the pinned value before extraction
-- `tools\nkn-bridge\package-lock.json` is required; there is no `npm install` fallback
-- bridge dependencies restore with clean `npm ci --ignore-scripts --no-audit --no-fund`
-- packaged bridge output must include `package-lock.json`, `bridge-manifest.json`, and `bridge-dependencies.json`
-- packaged bridge output must have no shipped `node_modules`
-- `bridge-manifest.json` must record `nodeModulesShipped=false`, the package-lock hash, Node archive hash, npm version, ncc version, and bridge package version
-- `bridge-manifest.json` must record `appVersion=<version>` from `VERSION`; packaging must fail if this field is stale after a version bump
-- optional online evidence may include `npm audit --omit=dev`, but advisory lookup is not mandatory for offline/local release builds
+- Build the regular Go bridge from clean committed sources with Go 1.25.14, the pinned SDK tree and verified modules. Retain the v2 `bridge-manifest.json`, `bridge-dependencies.json` and `THIRD-PARTY-NOTICES.txt`. Check version, commit, module hashes, executable pin and both evidence hashes.
+- Require the independent bridge hash in the published application, the ZIP and both installed layouts. Reject missing, mixed or modified bundles. Never use an installation to generate its own acceptance pin.
+- Check all four compact FFmpeg DLLs and both notices against `build/ffmpeg-h264-win-x64.psd1`; retain the stock/compact decoder comparison and [matching source and notices](bridge-go-migration-0.8.0.md#verified-windows-candidate).
+- The separate offline Node reference still requires the pinned Node archive SHA-256, `tools/nkn-bridge/package-lock.json` and clean `npm ci --ignore-scripts --no-audit --no-fund`; there is no `npm install` fallback. Never ship this test bundle with Go.
 
 Signing policy:
 - preferred public release artifacts are Authenticode-signed before publish
@@ -297,7 +299,7 @@ Signing policy:
 Expected outcome:
 - package manifest checks pass
 - release staging contains no `.pdb`, `.xml`, `Avalonia.Diagnostics.dll`, or `nLink.runtimeconfig.dev.json`
-- packaged app contains and uses the bundled `bridge\win-x64\node.exe` and `bridge\win-x64\index.js` without relying on `NLINK_NKN_NODE_PATH` or `NLINK_NKN_BRIDGE_PATH`
+- packaged app uses the pinned `bridge\win-x64\nkn-bridge.exe` without Node, a runtime override or a PATH lookup
 - packaged app uses the documented file-transfer queue bounds and bridge binary caps
 - Authenticode status is `Valid` for the public installer and installed app binary, or the unsigned-artifact exception is explicitly recorded for this release
 - installer remains per-user and non-admin (`{localappdata}\Programs\nLink`, `PrivilegesRequired=lowest`)
@@ -389,12 +391,13 @@ Expand-Archive .\artifacts\releases\<version>\nLink-Portable-win-x64-<version>.z
 Start-Process .\artifacts\portable-smoke\nLink.exe
 ```
 
-Upgrade sanity check:
+Upgrade sanity check on a disposable Windows runner only. Use the published v0.7.1 installer, the candidate installer’s verified SHA-256 and the extracted, verified portable from the same run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build\validate-upgrade-uninstall.ps1 `
-  -OldInstallerPath <previous-signed-installer-path> `
-  -NewInstallerPath .\artifacts\releases\<version>\nLink-Setup-win-x64-<version>.exe
+./build/validate-upgrade-uninstall.ps1 `
+  -OldInstallerPath $published071Installer -NewInstallerPath $candidateInstaller `
+  -ExpectedNewInstallerSha256 $setupPin -ExpectedGoBridgeSha256 $bridgePin `
+  -ReferenceStage $extractedPortable -InstallDir $freshInstallDir
 ```
 
 ## Rollback Notes

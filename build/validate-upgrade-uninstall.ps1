@@ -4,7 +4,7 @@ param(
     [string]$InstallDir = "",
     [string]$UserDataRoot = "",
     [switch]$SkipSelfTest,
-    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Go',
     [string]$ReferenceStage = '',
     [string]$ExpectedGoBridgeSha256 = '',
     [string]$ExpectedNewInstallerSha256 = ''
@@ -202,7 +202,7 @@ if ($BridgeEngine -eq 'Go') {
         throw 'Upgrade installer pin mismatch.'
     }
     & (Join-Path $PSScriptRoot 'verify-package-manifest.ps1') -StageDir $ReferenceStage -BridgeEngine Go `
-        -ExpectedGoBridgeSha256 $ExpectedGoBridgeSha256
+        -ExpectedGoBridgeSha256 $ExpectedGoBridgeSha256 -RequireCompactFfmpeg
 }
 elseif (Test-Path $resolvedInstallDir) {
     $existingUninstaller = Get-ChildItem -Path $resolvedInstallDir -Filter "unins*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1

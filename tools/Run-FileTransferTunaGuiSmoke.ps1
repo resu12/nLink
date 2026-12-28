@@ -2573,6 +2573,7 @@ try {
 
     if ($Build) {
         & "$env:ProgramFiles\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File ".\installer\Build-Portable.ps1" -Runtime win-x64
+        if ($LASTEXITCODE -ne 0) { throw "Build-Portable.ps1 failed with exit code $LASTEXITCODE." }
     }
 
     $resolvedWallet = (Resolve-Path -LiteralPath $WalletPath).Path

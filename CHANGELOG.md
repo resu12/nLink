@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.0] - Unreleased
+
+- Windows x64 packages now use a standalone Go bridge for regular NKN. Optional paid Tuna remains a separate component.
+- The installer uses a smaller H.264 decoder package and solid LZMA2 compression. Screen sharing still uses Windows Media Foundation to encode.
+- **Compatibility:** live 0.7.1 ↔ 0.8.0 sessions were not tested. The in-place upgrade from 0.7.1 remains a separate release check. See the [candidate notes](docs/releases/0.8.0.md).
+
 ## [0.7.1] - 2026-11-22
 
 [Release notes and downloads](https://github.com/resu12/nLink/releases/tag/v0.7.1) · [Validation record](docs/ReleaseRunbook.md#published-071-2026-11-22)

@@ -457,7 +457,7 @@ function Build-FileTransferPortableIfNeeded {
     }
 
     Write-Host "Building portable nLink app for live file-transfer NKN soak..." -ForegroundColor Cyan
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $portableScript -Runtime 'win-x64'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $portableScript -Runtime 'win-x64'
     if ($LASTEXITCODE -ne 0) {
         throw "Build-Portable.ps1 failed with exit code $LASTEXITCODE."
     }

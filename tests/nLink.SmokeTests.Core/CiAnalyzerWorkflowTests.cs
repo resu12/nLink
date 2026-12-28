@@ -52,12 +52,11 @@ public sealed class CiAnalyzerWorkflowTests : FileTransferOpsScriptsTestBase
         Assert.Contains("${{ needs.file_transfer_acceptance.result }}", smoke);
         Assert.True(smoke.IndexOf("Require runtime, analyzer and file-transfer acceptance", StringComparison.Ordinal) <
             smoke.IndexOf("- name: Checkout", StringComparison.Ordinal));
-        foreach (var gate in new[] { "-Lane Smoke ", "--reliability-gate",
-                     "Build installer + portable release assets", "Verify staged package manifests", "Verify release assets", "-Lane GuiSmoke " })
-        {
+        foreach (var gate in new[] { "-Lane Smoke ", "--reliability-gate", "-Lane GuiSmoke " })
             Assert.Contains(gate, smoke);
-        }
-        Assert.Contains("needs: smoke", Job("installer_smoke"));
+        Assert.DoesNotContain("name: release-assets", smoke);
+        Assert.Contains("needs: smoke", Job("go_release"));
+        Assert.Contains("needs: go_release", Job("installer_smoke"));
         Assert.DoesNotContain("-Lane FileTransferAnalyzer ", Workflow());
         Assert.Contains("console;verbosity=detailed", analyzer);
         Assert.Contains("trx;LogFilePrefix=filetransfer-analyzer-results", analyzer);
@@ -70,29 +69,48 @@ public sealed class CiAnalyzerWorkflowTests : FileTransferOpsScriptsTestBase
     }
 
     [Fact]
-    public void GoCandidate_IsOptInAfterNodeGates_AndOnlyRetainsVerifiedPackages()
+    public void GoRelease_QualifiesOneCompactPayloadBeforeRetainingAssetsAndInstalling()
     {
-        Assert.Matches(@"(?ms)^      run_go_bridge_candidate:\s*\r?\n        description:[^\n]*\n        required: false\r?\n        default: false\r?\n        type: boolean", Workflow());
-        var job = Job("go_bridge_candidate");
-        Assert.Contains("github.event_name == 'workflow_dispatch' && inputs.run_go_bridge_candidate", job);
-        Assert.Contains("needs: installer_smoke", job);
-        Assert.Contains("Build-Installer.ps1 -BridgeEngine Go -LocalOnly", job);
-        Assert.Contains("name: go-bridge-candidate", job);
-        Assert.DoesNotContain("name: release-assets", job);
+        var job = Job("go_release");
+        Assert.DoesNotContain("run_go_bridge_candidate", Workflow());
+        Assert.DoesNotContain("workflow_dispatch", job);
         Assert.DoesNotContain("continue-on-error:", job);
+        Assert.DoesNotContain("-LocalOnly", job);
+        Assert.Single(Regex.Matches(Workflow(), @"Build-Installer\.ps1").Cast<Match>());
+        Assert.Contains("-BridgeEngine Node", Job("runtime_contracts"));
+        Assert.Contains("name: go-bridge-results", job);
         var previous = -1;
         foreach (var required in new[]
         {
-            "GO_SETUP_SHA256=", "GO_ZIP_SHA256=", "test-go-bridge-executable.ps1",
-            "validate-upgrade-uninstall.ps1", "Retained files do not match", "SHA256SUMS.txt",
+            "Build-CompactFfmpeg.ps1", "Build-Installer.ps1 -CopyHelperAlias -CompactFfmpegDir",
+            "GO_SETUP_SHA256=", "GO_ZIP_SHA256=", "GO_BRIDGE_SHA256=",
+            "Verify staged package manifests", "artifacts/portable/helper/win-x64", "-RequireCompactFfmpeg",
+            "test-go-bridge-bundle.ps1", "test-go-bridge-upgrade.ps1", "test-go-bridge-executable.ps1",
+            "test-compact-ffmpeg.ps1 -CompactDir artifacts/portable/nLink/win-x64/ffmpeg",
+            "validate-upgrade-uninstall.ps1", "verify-release-assets.ps1", "Retained files do not match",
             "Expected exactly one packaged Go bridge", "$bridgeHash -ne $env:GO_BRIDGE_SHA256", "BRIDGE-SHA256.txt",
-            "name: go-bridge-candidate",
+            "name: release-assets", "path: artifacts/releases/",
         })
         {
             var index = job.IndexOf(required, StringComparison.Ordinal);
             Assert.True(index > previous, $"Missing or out-of-order Go qualification step: {required}");
             previous = index;
         }
+        var install = Job("installer_smoke");
+        foreach (var hash in new[] { "setup", "zip", "bridge" })
+        {
+            Assert.Contains($"{hash}_sha256: ${{{{ steps.pins.outputs.{hash} }}}}", job);
+            Assert.Contains($"needs.go_release.outputs.{hash}_sha256", install);
+        }
+        Assert.Contains("verify-release-assets.ps1 -Version $env:NLINK_VERSION", install);
+        Assert.Contains("(Get-FileHash $installerExe).Hash -ne $env:GO_SETUP_SHA256", install);
+        Assert.Contains("(Get-FileHash $zip).Hash -ne $env:GO_ZIP_SHA256", install);
+        Assert.Contains("Downloaded release files differ", install);
+        Assert.Contains("Assert-GoInstalledLayout $dir $stage $env:GO_BRIDGE_SHA256", install);
+        Assert.Contains("--self-test", install);
+        Assert.Contains("Silent uninstall failed", install);
+        Assert.Contains("Go bridge remains after uninstall", install);
+        Assert.DoesNotContain("node.exe", install);
     }
 
     [Fact]

@@ -1,4 +1,4 @@
-# Opt-in Go regular bridge; the paid Tuna sidecar remains separate.
+# Default Windows release bridge; the paid Tuna sidecar remains separate.
 nLink.exe
 appsettings.json
 bridge/win-x64/

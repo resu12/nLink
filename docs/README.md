@@ -18,7 +18,7 @@ Start with the [Windows Quick Start](../README.md#quick-start) and [0.7.1 downlo
 
 ## Release And Validation
 
-- [0.8.0 Go bridge migration plan](bridge-go-migration-0.8.0.md): proposed implementation order, compatibility gates and rollback; not a released runtime.
+- [0.8.0 candidate notes](releases/0.8.0.md) and [Go bridge migration](bridge-go-migration-0.8.0.md): compact Windows packaging, verification, live compatibility scope and rollback. Not yet released.
 - [Published hotfix-1 notes](releases/0.7.0-hotfix.1.md) and [original 0.7.0 notes](releases/0.7.0.md).
 - [Published hotfix-2 record](ReleaseRunbook.md#published-070-hotfix-revision-2-2026-11-17) and [historical hotfix-2 review notes](releases/0.7.0-hotfix.2.md).
 - [Screenshot gallery and provenance](images/README.md): the image used in the README, additional UI views, and privacy edits.

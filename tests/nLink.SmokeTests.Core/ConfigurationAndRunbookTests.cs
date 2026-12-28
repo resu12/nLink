@@ -142,13 +142,18 @@ public sealed class ConfigurationAndRunbookTests : CoreSmokeTestsBase
         var checklist = File.ReadAllText(Path.Combine(repoRoot, "docs", "release", "rc-validation-checklist.md"));
         var releaseNotes = File.ReadAllText(Path.Combine(repoRoot, "docs", "releases", "0.7.0.md"));
         var githubNotes = File.ReadAllText(Path.Combine(repoRoot, "docs", "releases", "0.7.0-github.md"));
+        var runbook = File.ReadAllText(Path.Combine(repoRoot, "docs", "ReleaseRunbook.md"));
+        var candidate = File.ReadAllText(Path.Combine(repoRoot, "docs", "releases", "0.8.0.md"));
         var readme = File.ReadAllText(Path.Combine(repoRoot, "README.md"));
 
         Assert.Contains("NLINK_UNSAFE_DEVELOPER_MODE", checklist, StringComparison.Ordinal);
         Assert.Contains("512` frames / `32 MiB", checklist, StringComparison.Ordinal);
         Assert.Contains("64 KiB", checklist, StringComparison.Ordinal);
         Assert.Contains("live NKN file-transfer soak", checklist, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("bundled `bridge/win-x64/node.exe`", checklist, StringComparison.Ordinal);
+        Assert.Contains("bundled `bridge/win-x64/nkn-bridge.exe`", checklist, StringComparison.Ordinal);
+        Assert.Contains("go-bridge-results/BRIDGE-SHA256.txt", checklist);
+        Assert.Contains("compatibility was skipped in both role arrangements, not passed", checklist);
+        Assert.Contains("does not skip the Windows upgrade test from 0.7.1", candidate);
         Assert.Contains("package-lock.json", checklist, StringComparison.Ordinal);
         Assert.Contains("bridge-dependencies.json", checklist, StringComparison.Ordinal);
         Assert.Contains("no shipped `node_modules`", checklist, StringComparison.OrdinalIgnoreCase);
@@ -173,15 +178,14 @@ public sealed class ConfigurationAndRunbookTests : CoreSmokeTestsBase
         Assert.DoesNotContain("V6-only", githubNotes, StringComparison.Ordinal);
         Assert.Contains("explicit accept/decline", githubNotes, StringComparison.Ordinal);
         Assert.Contains("session envelope", githubNotes, StringComparison.Ordinal);
-        Assert.Contains("Release exception: Windows artifacts for this release are unsigned", githubNotes, StringComparison.Ordinal);
+        Assert.Contains("These Windows artifacts are unsigned, as explicitly accepted for 0.7.0", githubNotes, StringComparison.Ordinal);
 
-        Assert.Contains("NLINK_UNSAFE_DEVELOPER_MODE=1", readme, StringComparison.Ordinal);
-        Assert.Contains("session envelope", readme, StringComparison.Ordinal);
-        Assert.Contains("source/session validation", readme, StringComparison.Ordinal);
-        Assert.Contains("Release exception: Windows artifacts for `0.7.0` are unsigned", readme, StringComparison.Ordinal);
-        Assert.Contains("no shipped `node_modules`", readme, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("package-lock.json", readme, StringComparison.Ordinal);
-        Assert.Contains("bridge-dependencies.json", readme, StringComparison.Ordinal);
+        Assert.Contains("NLINK_UNSAFE_DEVELOPER_MODE=1", runbook, StringComparison.Ordinal);
+        Assert.Contains("session envelope/source validation", runbook, StringComparison.Ordinal);
+        Assert.Contains("package-lock.json", runbook, StringComparison.Ordinal);
+        Assert.Contains("bridge-dependencies.json", runbook, StringComparison.Ordinal);
+        Assert.Contains("Live sessions between v0.7.1 and 0.8.0 were not tested", readme);
+        Assert.Contains("COMPACT_FFMPEG_DIR", readme);
     }
 
 [Trait("Category", "LegacySmoke")]
@@ -222,8 +226,10 @@ public sealed class ConfigurationAndRunbookTests : CoreSmokeTestsBase
 
         Assert.DoesNotContain("artifacts/bridge/win-x64/node_modules", readme, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("bridge/win-x64/node_modules", readme, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("clean `npm ci`", readme, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("no shipped `node_modules`", readme, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Node is used for reference tests, not shipped in the Go package", readme);
+        var checklist = File.ReadAllText(Path.Combine(repoRoot, "docs", "release", "rc-validation-checklist.md"));
+        Assert.Contains("clean `npm ci --ignore-scripts --no-audit --no-fund`", checklist, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no shipped `node_modules`", checklist, StringComparison.OrdinalIgnoreCase);
 
         Assert.Contains("nodeModulesShipped=false", report, StringComparison.Ordinal);
         Assert.Contains("nkn-sdk` `1.3.6", report, StringComparison.Ordinal);

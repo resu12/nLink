@@ -25,7 +25,7 @@ $expectedFiles = @(
     "SHA256SUMS.txt"
 )
 
-$actualFiles = @(Get-ChildItem -Path $releaseDir -File | Select-Object -ExpandProperty Name | Sort-Object)
+$actualFiles = @(Get-ChildItem -LiteralPath $releaseDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
 $expectedSorted = @($expectedFiles | Sort-Object)
 
 if (@($actualFiles).Count -ne @($expectedSorted).Count) {
@@ -33,14 +33,14 @@ if (@($actualFiles).Count -ne @($expectedSorted).Count) {
 }
 
 for ($i = 0; $i -lt $expectedSorted.Count; $i++) {
-    if ($actualFiles[$i] -ne $expectedSorted[$i]) {
+    if ($actualFiles[$i] -cne $expectedSorted[$i]) {
         throw "Release assets mismatch in '$releaseDir'. Expected: $($expectedSorted -join ', '). Actual: $($actualFiles -join ', ')"
     }
 }
 
 foreach ($fileName in $expectedFiles) {
     $filePath = Join-Path $releaseDir $fileName
-    if (-not (Test-Path $filePath)) {
+    if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
         throw "Expected release asset not found: $filePath"
     }
 
@@ -51,13 +51,15 @@ foreach ($fileName in $expectedFiles) {
 }
 
 $checksumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
-$checksums = Get-Content $checksumsPath -Raw
+$checksums = @(Get-Content -LiteralPath $checksumsPath)
+if ($checksums.Count -ne 2) { throw 'Expected exactly two release checksums.' }
 foreach ($requiredName in @(
         "nLink-Portable-$Runtime-$Version.zip",
         "nLink-Setup-win-x64-$Version.exe"
     )) {
-    if ($checksums -notmatch [regex]::Escape($requiredName)) {
-        throw "SHA256SUMS.txt is missing an entry for '$requiredName'."
+    $hash = (Get-FileHash -LiteralPath (Join-Path $releaseDir $requiredName) -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($checksums -cnotcontains "$hash  $requiredName") {
+        throw "SHA256SUMS.txt does not match '$requiredName'."
     }
 }
 

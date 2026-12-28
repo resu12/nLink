@@ -32,16 +32,6 @@ function Assert-PathExists {
     }
 }
 
-function Assert-PathNotExists {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Description
-    )
-    if (Test-Path $Path) {
-        throw "$Description must not be present: $Path"
-    }
-}
-
 function New-SectionResult {
     param(
         [string]$Name,
@@ -532,16 +522,8 @@ try {
     # F Packaging promotion
     $s = New-SectionResult -Name "Packaging Promotion"
     try {
-        Invoke-Step "Build bridge bundle" {
-            & powershell -ExecutionPolicy Bypass -File ".\installer\Build-BridgeBundle.ps1" -Runtime $Runtime
-            if ($LASTEXITCODE -ne 0) { throw "Build-BridgeBundle.ps1 failed (exit $LASTEXITCODE)" }
-        }
-        Invoke-Step "Build portable" {
-            & powershell -ExecutionPolicy Bypass -File ".\installer\Build-Portable.ps1" -Runtime $Runtime
-            if ($LASTEXITCODE -ne 0) { throw "Build-Portable.ps1 failed (exit $LASTEXITCODE)" }
-        }
-        Invoke-Step "Build installer" {
-            & powershell -ExecutionPolicy Bypass -File ".\installer\Build-Installer.ps1" -Runtime $Runtime -CopyHelperAlias
+        Invoke-Step "Build installer and portable" {
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File ".\installer\Build-Installer.ps1" -Runtime $Runtime -CopyHelperAlias
             if ($LASTEXITCODE -ne 0) { throw "Build-Installer.ps1 failed (exit $LASTEXITCODE)" }
         }
 
@@ -552,25 +534,15 @@ try {
         Assert-PathExists -Path $portableZip -Description "Portable ZIP"
         Assert-PathExists -Path $installerExe -Description "Installer EXE"
         Assert-PathExists -Path $checksumsPath -Description "SHA256SUMS.txt"
+        & "$repoRoot/build/verify-release-assets.ps1" -Version $version -Runtime $Runtime
 
         $portableStage = Join-Path $repoRoot "artifacts\portable\nLink\win-x64"
         $helperStage = Join-Path $repoRoot "artifacts\portable\helper\win-x64"
-        $portableBridgeRid = Join-Path $portableStage (Join-Path "bridge" $Runtime)
-        $helperBridgeRid = Join-Path $helperStage (Join-Path "bridge" $Runtime)
-        foreach ($p in @(
-            (Join-Path $portableBridgeRid "node.exe"),
-            (Join-Path $portableBridgeRid "index.js"),
-            (Join-Path $portableBridgeRid "package-lock.json"),
-            (Join-Path $portableBridgeRid "bridge-dependencies.json"),
-            (Join-Path $helperBridgeRid "node.exe"),
-            (Join-Path $helperBridgeRid "index.js"),
-            (Join-Path $helperBridgeRid "package-lock.json"),
-            (Join-Path $helperBridgeRid "bridge-dependencies.json")
-        )) {
-            Assert-PathExists -Path $p -Description "Bridge bundle entry"
+        $pin = (Get-FileHash -LiteralPath "$repoRoot/artifacts/bridge-go/bundle/$Runtime/nkn-bridge.exe").Hash
+        foreach ($stage in $portableStage, $helperStage) {
+            & "$repoRoot/build/verify-package-manifest.ps1" -StageDir $stage -ExpectedAppVersion $version `
+                -ExpectedGoBridgeSha256 $pin -RequireCompactFfmpeg
         }
-        Assert-PathNotExists -Path (Join-Path $portableBridgeRid "node_modules") -Description "Portable bridge node_modules"
-        Assert-PathNotExists -Path (Join-Path $helperBridgeRid "node_modules") -Description "Helper staging bridge node_modules"
 
         $checksumCheck = Verify-ChecksumsFile -ChecksumsPath $checksumsPath -AssetDir $releaseDir
         if (-not $checksumCheck.Passed) {

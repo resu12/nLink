@@ -12,7 +12,7 @@ param(
     [string]$OptimizeFor = "DownloadSize",
     [switch]$CopyHelperAlias,
     [switch]$LocalOnly,
-    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Go',
     [string]$CompactFfmpegDir = ''
 )
 
@@ -335,9 +335,7 @@ function Publish-ReleaseAssets {
 
     $copiedAssets = @()
     foreach ($assetPath in $AssetPaths) {
-        if ([string]::IsNullOrWhiteSpace($assetPath) -or -not (Test-Path $assetPath)) {
-            continue
-        }
+        if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) { throw "Missing release asset: $assetPath" }
 
         $destPath = Join-Path $releaseDir (Split-Path -Leaf $assetPath)
         Copy-Item -Force $assetPath $destPath
@@ -345,10 +343,7 @@ function Publish-ReleaseAssets {
     }
 
     $checksumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
-    $checksumTargets = @(Get-ChildItem -Path $releaseDir -File | Where-Object {
-            $_.Name -ne "SHA256SUMS.txt" -and
-            ($_.Name -like "nLink-Portable-*.zip" -or $_.Name -like "nLink-Setup-*.exe")
-        } | Sort-Object Name)
+    $checksumTargets = Get-Item -LiteralPath $copiedAssets | Sort-Object Name
 
     $lines = @()
     foreach ($file in $checksumTargets) {
@@ -369,12 +364,15 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $resolvedVersion = Get-ReleaseVersion -RepoRoot $repoRoot -OverrideVersion $AppVersion
 $AppVersion = $resolvedVersion
 $bridgeSelection = @{ BridgeEngine = $BridgeEngine; ExpectedGoBridgeSha256 = '' }
-if ($CompactFfmpegDir -and $BridgeEngine -ne 'Go') { throw 'Compact FFmpeg is for local Go candidates only.' }
 if ($BridgeEngine -eq 'Go') {
-    if (!$LocalOnly -or $Runtime -ne 'win-x64') { throw 'Go installers require -LocalOnly and win-x64.' }
+    if ($Runtime -ne 'win-x64') { throw 'Go installers require win-x64.' }
+    if (!$CompactFfmpegDir) { $CompactFfmpegDir = $env:COMPACT_FFMPEG_DIR }
+    if (!$LocalOnly -and !$CompactFfmpegDir) { throw 'Go releases require the pinned decoder from build/Build-CompactFfmpeg.ps1. Set COMPACT_FFMPEG_DIR or pass -CompactFfmpegDir.' }
+    if (!$PSBoundParameters.ContainsKey('BridgeBundleDir')) { $BridgeBundleDir = 'artifacts/bridge-go/bundle/win-x64' }
+}
+if ($BridgeEngine -eq 'Go' -and $LocalOnly) {
     if (!$PSBoundParameters.ContainsKey('CanonicalPortableOutDir')) { $CanonicalPortableOutDir = 'artifacts/go-candidate/portable/nLink/win-x64' }
     if (!$PSBoundParameters.ContainsKey('HelperPortableOutDir')) { $HelperPortableOutDir = 'artifacts/go-candidate/portable/helper/win-x64' }
-    if (!$PSBoundParameters.ContainsKey('BridgeBundleDir')) { $BridgeBundleDir = 'artifacts/bridge-go/bundle/win-x64' }
     if (!$PSBoundParameters.ContainsKey('InstallerOutDir')) { $InstallerOutDir = 'artifacts/go-candidate/installer' }
     if (!$PortableZipPath) { $PortableZipPath = "artifacts/go-candidate/portable/nLink-Portable-$Runtime-$resolvedVersion.zip" }
 }
@@ -405,6 +403,7 @@ if (-not $LocalOnly) {
 $singleFileCompressionEnabled = [string]::Equals($OptimizeFor, "InstalledSize", [System.StringComparison]::OrdinalIgnoreCase)
 
 Write-Host "[nLink] Building canonical portable app output + ZIP..." -ForegroundColor Cyan
+# Copy release assets once, only after both the ZIP and installer are ready.
 & $portableScriptPath `
     -BridgeEngine $BridgeEngine `
     -BridgeBundleDir $BridgeBundleDir `
@@ -417,7 +416,7 @@ Write-Host "[nLink] Building canonical portable app output + ZIP..." -Foreground
     -OptimizeFor $OptimizeFor `
     -CompactFfmpegDir $CompactFfmpegDir `
     -CopyHelperAlias:$CopyHelperAlias `
-    -LocalOnly:$LocalOnly
+    -LocalOnly
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
@@ -431,7 +430,8 @@ Assert-BridgeBundleRuntime -BridgeDir $bridgeBundleAbs -ExpectedAppVersion $reso
 
 $installerStageAbs = $canonicalPortableOutAbs
 Assert-InstallerStagePayload -StageDir $installerStageAbs -Runtime $Runtime -ExpectedAppVersion $resolvedVersion
-& $verifyPackageManifestPath -StageDir $installerStageAbs -ManifestPath $packageManifestPath -ExpectedAppVersion $resolvedVersion @bridgeSelection
+& $verifyPackageManifestPath -StageDir $installerStageAbs -ManifestPath $packageManifestPath -ExpectedAppVersion $resolvedVersion @bridgeSelection `
+    -RequireCompactFfmpeg:([bool]$CompactFfmpegDir)
 
 $isccPath = Resolve-IsccPath
 if (-not $isccPath) {

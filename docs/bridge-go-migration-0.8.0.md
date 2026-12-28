@@ -1,8 +1,8 @@
 # 0.8.0 plan: migrate the regular NKN bridge to Go
 
-**Decision:** replace the Node child process with a standalone Go executable behind the existing .NET stdio protocol. Keep the Node bridge as the reference and shipping default until the Go bridge passes interoperability and packaging gates. Do not embed Go in .NET or merge the regular bridge with the paid Tuna sidecar: neither is necessary for this migration.
+**Decision:** Windows x64 release packages now use a standalone Go child behind the existing .NET stdio protocol. Keep Node for development and offline reference tests. The regular bridge is separate from the paid Tuna sidecar.
 
-The original 0.7.1 comparison used `93a69486` (PR #9). The 0.8.0 branch integrated main at `7c1490fa`. Windows x64 can now build a separately verified Go candidate. Ordinary builds and release assets still use Node.
+The initial comparison used `93a69486` (PR #9). The 0.8.0 branch integrated main at `7c1490fa`. See the [release record](ReleaseRunbook.md#080-go-bridge-candidate) for the pre-cutover checks, the 0.8.0-only mixed-version skip and the remaining release gates.
 
 ## What needs porting
 
@@ -22,21 +22,11 @@ Two SDK differences deserve an early decision. Go's `MultiClient.OnConnect` sign
 | 1. Freeze the executable contract | Extend the existing [stdio fixture](../tests/nLink.SmokeTests.Core/BridgeStdinFramingTests.cs) to select a child **in tests only**. Record Node reference cases with synthetic inputs. Start with hello, ping, clean shutdown, fragmented and coalesced input, invalid lengths, EOF and a binary receive read through the real .NET mixed reader. | Repeatable offline reference: exact payloads, IDs, errors and causal order. Normalize only declared nondeterministic fields such as clocks. No SDK, live peer or production launcher change is needed for the first PR. |
 | 2. Implement the Go child against fakes | Add a separate `tools/nkn-bridge-go` module. Implement framing and lifecycle first, then the three SDK lanes, receive drains, send policies and queues. Run the same scripted inputs against Node and Go **sequentially**; never start both with one real identity. Reuse [connection lifecycle](../tests/nLink.SmokeTests.Core/BridgeConnectionLifecycleTests.cs) and screen-share receive/policy tests. | Both implementations satisfy the same transcripts and adapter assertions. Include stale connect IDs, failed lanes, duplicate messages, control during bulk saturation and cancellation/shutdown. Preserve per-lane and causal order without requiring an artificial ordering across independent lanes. |
 | 3. Integrate a verified Windows child | Adapt the [supervisor](../src/nLink.Infra.Nkn/BridgeSupervisor.cs) and [adapter](../src/nLink.Infra.Nkn/RealNknClientAdapter.cs) to launch exactly one packaged executable. Preserve restricted overrides, parent-exit cleanup and bounded stop; never look up the child on `PATH` or expose seeds on argv or in logs. Separate required evidence from Node/V8-specific diagnostics and document any unavailable counters. | [Windows lifetime tests](../tests/nLink.SmokeTests.Core/WindowsBridgeLifetimeTests.cs) cover normal and hung exit. A wrong or tampered binary fails before launch. No security, route or acceptance check depends on fabricated Go telemetry. |
-| 4. Qualify exact packages and peers before cutover | Replace the Node-specific bundle manifest and validators together: [bundle build](../installer/Build-BridgeBundle.ps1), [package allowlist](../installer/package-manifest.win-x64.txt), [installed-package checks](../build/verify-package-manifest.ps1), CI, upgrade checks and acceptance evidence consumers. An existing `nkn-bridge.exe` existence check in packaging is **not** runtime support. Pin Go, module checksums and licenses; record source, SDK, toolchain and binary SHA-256. | A release-candidate portable and installer contain the intended bridge only; missing, mixed and mismatched payloads fail. Installing over the released 0.7.1 removes obsolete Node bridge files, preserves the Tuna sidecar and user data, and passes installed/uninstall checks. Use the exact CI artifacts for the peer gate below. |
+| 4. Qualify exact packages and peers before publication | Replace the Node-specific bundle manifest and validators together: [bundle build](../installer/Build-GoBridgeBundle.ps1), [package allowlist](../installer/package-manifest.go.win-x64.txt), [installed-package checks](../build/verify-package-manifest.ps1), CI, upgrade checks and acceptance evidence consumers. An existing `nkn-bridge.exe` existence check in packaging is **not** runtime support. Pin Go, module checksums and licenses; record source, SDK, toolchain and binary SHA-256. | A release-candidate portable and installer contain the intended bridge only; missing, mixed and mismatched payloads fail. Installing over the released v0.7.1 removes obsolete Node bridge files, preserves the Tuna sidecar and user data, and passes installed/uninstall checks. Use the exact CI artifacts for the peer gate below. |
 
 ### Verified Windows candidate
 
-From a clean checkout with the Go 1.25.14 toolchain, locked module cache, .NET SDK, Windows packaging dependencies and Inno Setup available, run the following in PowerShell 7 **for an isolated local build only**:
-
-```powershell
-./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly
-```
-
-**Smaller installer (opt-in Go CI and local candidates).** Keep the self-contained app uncompressed
-(`DownloadSize`) and compress the complete installer with solid LZMA2. The compact
-FFmpeg build retains H.264 software decoding and pixel conversion; Windows Media
-Foundation still encodes. Ordinary Node builds and local Go builds without
-`-CompactFfmpegDir` keep their original DLLs.
+Use PowerShell 7 with Go 1.25.14, a verified module cache, the .NET SDK, Windows packaging dependencies and Inno Setup 6. The release default is `DownloadSize`: leave the self-contained app uncompressed and use solid LZMA2 on the installer. Compact FFmpeg supplies H.264 software decoding and pixel conversion; Windows Media Foundation still encodes.
 
 Use the WinLibs x64 UCRT r3 toolchain pinned below, Git for Windows, the unmodified
 [FFmpeg 7.1.6 archive](https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz)
@@ -46,14 +36,12 @@ From the repo root, with the two inputs under `artifacts/inputs`:
 
 ```powershell
 $ff = ./build/Build-CompactFfmpeg.ps1 -SourceArchive artifacts/inputs/ffmpeg-7.1.6.tar.xz -WinpthreadsLicense artifacts/inputs/COPYING -ToolchainBin artifacts/bridge-go/race/mingw64/bin
-# Choose fresh output paths.
-$out = 'artifacts/go-candidate/compact'
-./installer/Build-Installer.ps1 -BridgeEngine Go -LocalOnly -OptimizeFor DownloadSize -CompactFfmpegDir $ff `
-    -CanonicalPortableOutDir "$out/stage" -BridgeBundleDir "$out/bundle" -InstallerOutDir "$out/setup" `
-    -PortableZipPath "$out/nLink-Portable-win-x64-0.8.0.zip"
+$env:COMPACT_FFMPEG_DIR = $ff
+./installer/Build-Installer.ps1 -CopyHelperAlias
+if ($LASTEXITCODE) { throw 'Packaging failed.' }
 dotnet build tests/nLink.SmokeTests.ScreenShare/nLink.SmokeTests.ScreenShare.csproj -c Release
 if ($LASTEXITCODE) { throw 'ScreenShare test build failed.' }
-./build/test-compact-ffmpeg.ps1 -CompactDir "$out/stage/ffmpeg" -ResultsDir "$out/results"
+./build/test-compact-ffmpeg.ps1 -CompactDir artifacts/portable/nLink/win-x64/ffmpeg
 ```
 
 The [pins](../build/ffmpeg-h264-win-x64.psd1) cover four DLLs and both notices.
@@ -61,22 +49,22 @@ The [decoder gate](../build/test-compact-ffmpeg.ps1) runs the normal app librari
 and staged compact libraries in separate test hosts on the same machine. Both
 replays must pass without skips and produce the same seven BGRA hashes in order.
 The test checks the loaded modules and replays again after decoder reset.
-The opt-in Go CI job requires this comparison before the upgrade and retains
+The `go_release` job requires this comparison before the upgrade and retains
 both TRX reports in `go-bridge-results/decoder`.
 The [128 MiB dictionary](https://jrsoftware.org/ishelp/topic_setup_compression.htm)
 costs memory during setup, not during app use. Before distribution, provide matching
 [source and notices](https://ffmpeg.org/legal.html) and qualify the new artifacts;
-the previous Go CI result does not cover this profile.
+an earlier candidate's results do not qualify a new package.
 
 The [builder](../installer/Build-GoBridgeBundle.ps1) checks the committed SDK tree, Go modules and licenses. The win-x64 bridge directory contains the Go executable, a v2 manifest, dependency evidence and notices, with no Node runtime or script. The application embeds the expected SHA-256 at publish time, separately from the manifest. The [supervisor](../src/nLink.Infra.Nkn/BridgeSupervisor.cs) verifies the package and holds the verified file through launch. No runtime switch, Node override or PATH lookup selects Go. Normal .NET outputs are separate from `artifacts/go-candidate/dotnet`.
 
-The [portable check](../build/test-go-bridge-portable.ps1) compares the extracted ZIP with staging, requires automatic NKN selection with no transport override, runs hello/ping/shutdown without connecting and rejects a substituted image even with a rewritten manifest. Outputs under `artifacts/go-candidate/portable` and `artifacts/go-candidate/installer` are **not release assets**. Do not install on the development host to test an upgrade.
+The [portable check](../build/test-go-bridge-portable.ps1) compares the extracted ZIP with staging, requires automatic NKN selection with no transport override, runs hello/ping/shutdown without connecting and rejects a substituted image even with a rewritten manifest. Use `-LocalOnly` for isolated development packages; only local Go builds may omit the pinned decoder and use the stock DLLs. Local outputs under `artifacts/go-candidate/portable` and `artifacts/go-candidate/installer` are **not release assets**. Do not install on the development host to test an upgrade.
 
-The [manual CI option](../.github/workflows/ci.yml) `run_go_bridge_candidate` defaults to false. It requires the Node gates, then checks the exact packaged Go child with a pinned loopback relay. The [offline gate](../build/test-go-bridge-executable.ps1) requires nine top-level Go tests and 22 .NET checks with no skips. The relay waits for the framing children to finish hello/ping before starting the five-second SDK registration wait. The supervised test also verifies control loss, reconnect and encrypted traffic on all three lanes. This is not a public NKN or mixed-peer test.
+The [CI release job](../.github/workflows/ci.yml) follows the reference and smoke gates, then checks the exact packaged Go child with a pinned loopback relay. The [offline gate](../build/test-go-bridge-executable.ps1) requires nine top-level Go tests and 22 .NET checks with no skips. The relay waits for the framing children to finish hello/ping before starting the five-second SDK registration wait. The supervised test also verifies control loss, reconnect and encrypted traffic on all three lanes. This is not a public NKN or mixed-peer test.
 
-Before retaining `go-bridge-candidate`, the job must [upgrade and uninstall](../build/validate-upgrade-uninstall.ps1) on an isolated Windows runner using the [published 0.7.1 installer](ReleaseRunbook.md#published-071-2026-11-22). Check removal of Node, the installed Go bridge and Tuna sidecar against staging, and preservation of user state. An offline layout check is not an installation result.
+Before retaining `release-assets`, the job must [upgrade and uninstall](../build/validate-upgrade-uninstall.ps1) on an isolated Windows runner using the [published v0.7.1 installer](ReleaseRunbook.md#published-071-2026-11-22). Check removal of Node, the installed Go bridge and Tuna sidecar against staging, and preservation of user state. An offline layout check is not an installation result.
 
-For an approved peer check use that same CI ZIP, not a local rebuild. Verify the ZIP and installer against `SHA256SUMS.txt`. Verify the extracted bridge against the separate `BRIDGE-SHA256.txt` from that artifact. In the **Go acceptance shell only**, set `NLINK_ACCEPTANCE_GO_BRIDGE_SHA256` to that expected digest for package preparation and evidence verification. Never derive the expected value from the installation being checked. That variable authorizes no runtime choice or route. Evidence binds the executable and manifest, not a Node script; Node/V8-only measurements are unavailable on Go, not zero. Neither SDK acceptance nor a package hash proves delivery. The peer gate below remains mandatory before switching the default.
+For an approved peer check use that same CI ZIP, not a local rebuild. Verify the ZIP and installer against `SHA256SUMS.txt`. Verify the extracted bridge against the separate `BRIDGE-SHA256.txt` from `go-bridge-results` in the same run. In the **Go acceptance shell only**, set `NLINK_ACCEPTANCE_GO_BRIDGE_SHA256` to that expected digest for package preparation and evidence verification. Never derive the expected value from the installation being checked. That variable authorizes no runtime choice or route. Evidence binds the executable and manifest, not a Node script; Node/V8-only measurements are unavailable on Go, not zero. Neither SDK acceptance nor a package hash proves delivery. The peer gate below remains mandatory before publication.
 
 ### Standalone Go executable (earlier offline integration)
 
@@ -536,6 +524,6 @@ Go runs control SDK entry on the FIFO worker. Stdin gives the head up to 100 ms 
 
 A returned SDK wait can also hold the stdout record lock after entry has finished. Reconnect closes the old control lane before waiting for that lock when completion is outstanding. The offline regression verified that the in-progress record finished before the replacement ACK, the queued follower never entered the old SDK, and the replacement echoed its own bytes once.
 
-**Peer gate (separate approval):** on isolated Windows peers outside the restricted sandbox, exercise 0.7.1 Node ↔ Go in both Helper/Helpee arrangements, then Go ↔ Go. Verify authenticated invite/chat; screen share without a prior file transfer (changing image on the Helper and clean stop); and file transfer with matching final SHA-256 and terminal status on both peers. For a paid Tuna/fallback check obtain explicit approval and require coordinator-published `regular_nkn_v4_fast`, `file_tuna_v4` and `post_tuna_fallback_v6` evidence for their respective paths. A ready listener, colored fish or successful SDK send is not payload proof.
+**Peer gate (separate approval):** on isolated Windows peers outside the restricted sandbox, exercise Go ↔ Go. For 0.8.0 only, live v0.7.1 Node ↔ 0.8.0 Go tests in both role arrangements were skipped, not passed. The offline mixed exchange and real installer upgrade are separate checks. Verify authenticated invite/chat; screen share without a prior file transfer (changing image on the Helper and clean stop); and file transfer with matching final SHA-256 and terminal status on both peers. For a paid Tuna/fallback check obtain explicit approval and require coordinator-published `regular_nkn_v4_fast`, `file_tuna_v4` and `post_tuna_fallback_v6` evidence for their respective paths. A ready listener, colored fish or successful SDK send is not payload proof.
 
-**Cutover and rollback:** keep Node in the shipping configuration until the gated Go candidate passes. If parity, mixed-peer operation, provenance or upgrade fails, keep shipping the qualified Node package and fix the first failed boundary. After cutover, roll back by deliberate release/package selection, never by silently launching a second bridge in a session. Make no speed or size claim without measurements. Case 10323 remains unpassed and outside this migration; the 0.7.1 release decision is not a waiver for 0.8.0.
+**Cutover and rollback:** If packaging, provenance, upgrade or required peer checks fail, stop the release. Roll back by deliberate release/package selection, never by silently launching a second bridge in a session. Make no speed or size claim without measurements. Case 10323 remains unpassed and outside this migration; the v0.7.1 release decision is not a waiver for 0.8.0.

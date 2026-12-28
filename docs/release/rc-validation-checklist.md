@@ -4,7 +4,7 @@ This is a sign-off template; an unchecked box is not a test result. Use the prev
 
 ## Build & Packaging
 
-- [ ] CI is green for smoke, reliability gate, packaging, and `installer_smoke`.
+- [ ] CI is green for smoke, reliability, `go_release` (including the published v0.7.1 upgrade/uninstall) and clean `installer_smoke`.
 - [ ] `tools\Test-Lanes.ps1 -Lane Smoke -Configuration Release` passes, or the CI smoke lane passed from the same commit.
 - [ ] Any changed domain has its ownership lane green: `Core`, `Gui`, `ScreenShare`, `RemoteControl`, or `Contracts`.
 - [ ] `artifacts/releases/<version>/` contains `nLink-Portable-win-x64-<version>.zip`.
@@ -27,6 +27,9 @@ This is a sign-off template; an unchecked box is not a test result. Use the prev
 
 ## UI Sanity
 
+- [ ] Confirm Go ↔ Go authenticated chat, screen sharing before a file transfer (Helper frame updates and clean stop), and a file transfer with matching hashes and terminal states. Bind evidence to the selected package.
+- **0.8.0 only:** live v0.7.1 ↔ 0.8.0 compatibility was skipped in both role arrangements, not passed. The installer upgrade and offline reference checks remain required.
+
 - [ ] Session header status text is never empty.
 - [ ] Connection pill text matches the allowed set.
 
@@ -41,12 +44,10 @@ This is a sign-off template; an unchecked box is not a test result. Use the prev
 - [ ] The separate performance verdict, warnings, and measurement contamination are recorded without relabeling failures as passes. Existing Phase 5 policy separates performance from release correctness; numeric baselines and limits remain unchanged, and no Tuna or fallback throughput is guaranteed. Bridge tuning requires a separate decision.
 - [ ] Any `post_completion_late_frame_ignored_count` evidence is reviewed as benign authenticated NKN late delivery after successful terminal completion, not as a protocol reject.
 - [ ] Any `post_terminal_late_sender_frame_*` evidence after declined, canceled, or failed transfers is treated as a protocol/integrity gate failure.
-- [ ] Packaged app uses bundled `bridge/win-x64/node.exe` and `bridge/win-x64/index.js`; public release does not depend on bridge path overrides.
-- [ ] Bridge bundle was built from `tools/nkn-bridge/package-lock.json` with clean `npm ci --ignore-scripts --no-audit --no-fund`; there is no `npm install` fallback.
-- [ ] Bridge build verified the pinned Node archive SHA-256 before extraction.
-- [ ] Packaged bridge includes `package-lock.json`, `bridge-manifest.json`, and `bridge-dependencies.json`.
-- [ ] Packaged bridge has no shipped `node_modules`, and `bridge-manifest.json` records `nodeModulesShipped=false`.
-- [ ] Optional online `npm audit --omit=dev` evidence is recorded when network is available; absence of online advisory evidence is not a local/offline build blocker.
+- [ ] Packaged app uses bundled `bridge/win-x64/nkn-bridge.exe` without overrides. Only the Go bridge ships; no Node executable, script or shipped `node_modules`.
+- [ ] Verify Go 1.25.14, the SDK tree and module checksums, source commit, the v2 manifest, `bridge-dependencies.json` and `THIRD-PARTY-NOTICES.txt`. Match the app pin and packaged image to the same run's `go-bridge-results/BRIDGE-SHA256.txt`.
+- [ ] Compact FFmpeg DLLs and notices match the pins. Stock/compact decoder replay matches all seven frame hashes. Provide matching source and notices.
+- [ ] Offline Node reference only: verify pinned Node archive SHA-256, `package-lock.json`, clean `npm ci --ignore-scripts --no-audit --no-fund` and no shipped `node_modules`. Do not package the reference runtime.
 - [ ] Release evidence confirms file-transfer queue limits (`512` frames / `32 MiB`) and bridge binary caps (`64 KiB` payload, `196,606` body bytes before allocation).
 - [ ] Unsigned public Windows artifacts are recorded as an accepted release exception if Authenticode signature status is not `Valid`.
 

@@ -15,7 +15,7 @@ param(
     [switch]$CopyHelperAlias,
     [switch]$CopyHelpeeAlias,
     [switch]$LocalOnly,
-    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Go',
     [string]$CompactFfmpegDir = ''
 )
 
@@ -177,9 +177,7 @@ function Publish-ReleaseAssets {
 
     $copiedAssets = @()
     foreach ($assetPath in $AssetPaths) {
-        if ([string]::IsNullOrWhiteSpace($assetPath) -or -not (Test-Path $assetPath)) {
-            continue
-        }
+        if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) { throw "Missing release asset: $assetPath" }
 
         $destPath = Join-Path $releaseDir (Split-Path -Leaf $assetPath)
         Copy-Item -Force $assetPath $destPath
@@ -187,10 +185,8 @@ function Publish-ReleaseAssets {
     }
 
     $checksumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
-    $checksumTargets = @(Get-ChildItem -Path $releaseDir -File | Where-Object {
-            $_.Name -ne "SHA256SUMS.txt" -and
-            ($_.Name -like "nLink-Portable-*.zip" -or $_.Name -like "nLink-Setup-*.exe")
-        } | Sort-Object Name)
+    # A portable-only build must not certify an older installer in this directory.
+    $checksumTargets = Get-Item -LiteralPath $copiedAssets | Sort-Object Name
 
     $lines = @()
     foreach ($file in $checksumTargets) {
@@ -409,11 +405,15 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $projectPath = Join-Path $repoRoot "src\nLink.App\nLink.App.csproj"
 $resolvedVersion = Get-ReleaseVersion -RepoRoot $repoRoot -OverrideVersion $Version
 if ($BridgeEngine -eq 'Go') {
-    if (!$LocalOnly -or $Runtime -ne 'win-x64' -or $SkipBridgeBundle -or $SkipTunaSidecarBundle) {
-        throw 'Go candidates require -LocalOnly, win-x64 and both the bridge and Tuna bundles.'
+    if ($Runtime -ne 'win-x64' -or $SkipBridgeBundle -or $SkipTunaSidecarBundle) {
+        throw 'Go packages require win-x64 and both the bridge and Tuna bundles.'
     }
-    if (!$PSBoundParameters.ContainsKey('CanonicalOutDir')) { $CanonicalOutDir = 'artifacts/go-candidate/portable/nLink/win-x64' }
+    if (!$CompactFfmpegDir) { $CompactFfmpegDir = $env:COMPACT_FFMPEG_DIR }
+    if (!$LocalOnly -and !$CompactFfmpegDir) { throw 'Go releases require the pinned decoder from build/Build-CompactFfmpeg.ps1. Set COMPACT_FFMPEG_DIR or pass -CompactFfmpegDir.' }
     if (!$PSBoundParameters.ContainsKey('BridgeBundleDir')) { $BridgeBundleDir = 'artifacts/bridge-go/bundle/win-x64' }
+}
+if ($BridgeEngine -eq 'Go' -and $LocalOnly) {
+    if (!$PSBoundParameters.ContainsKey('CanonicalOutDir')) { $CanonicalOutDir = 'artifacts/go-candidate/portable/nLink/win-x64' }
     if (!$PSBoundParameters.ContainsKey('HelperAliasOutDir')) { $HelperAliasOutDir = 'artifacts/go-candidate/portable/helper/win-x64' }
     if (!$PSBoundParameters.ContainsKey('HelpeeAliasOutDir')) { $HelpeeAliasOutDir = 'artifacts/go-candidate/portable/helpee/win-x64' }
     if (!$ZipOutPath) { $ZipOutPath = "artifacts/go-candidate/portable/nLink-Portable-$Runtime-$resolvedVersion.zip" }
@@ -423,7 +423,7 @@ if ([string]::IsNullOrWhiteSpace($ZipOutPath)) {
 }
 $canonicalOutAbs = Join-Path $repoRoot $CanonicalOutDir
 if ($CompactFfmpegDir) {
-    if ($BridgeEngine -ne 'Go') { throw 'Compact FFmpeg is for local Go candidates only.' }
+    if ($BridgeEngine -ne 'Go') { throw 'Compact FFmpeg requires the Go package.' }
     $CompactFfmpegDir = (Resolve-Path -LiteralPath $CompactFfmpegDir).Path
     $stagePrefix = [IO.Path]::GetFullPath($canonicalOutAbs).TrimEnd('\') + '\'
     if (("$CompactFfmpegDir\").StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
@@ -489,7 +489,7 @@ $publishArgs = @(
 )
 
 if ($BridgeEngine -eq 'Go') {
-    # Keep the pinned assembly and its build intermediates out of ordinary Node builds.
+    # Keep the pinned assembly and intermediates separate from development builds.
     $publishArgs += @('--artifacts-path', (Join-Path $repoRoot 'artifacts/go-candidate/dotnet'))
 }
 $publishArgs += @("-o", $canonicalOutAbs)
@@ -538,7 +538,8 @@ if ($CompactFfmpegDir) {
 # Safe size reduction in final artifact only (keep bin/obj untouched).
 Remove-StagedDebugFiles -RootDir $canonicalOutAbs
 Assert-PortableStagePayload -StageDir $canonicalOutAbs -Runtime $Runtime -ExpectedAppVersion $resolvedVersion -RequireBridge:(-not $SkipBridgeBundle)
-& $verifyPackageManifestPath -StageDir $canonicalOutAbs -ManifestPath $packageManifestPath -ExpectedAppVersion $resolvedVersion @bridgeSelection
+& $verifyPackageManifestPath -StageDir $canonicalOutAbs -ManifestPath $packageManifestPath -ExpectedAppVersion $resolvedVersion @bridgeSelection `
+    -RequireCompactFfmpeg:([bool]$CompactFfmpegDir)
 
 if (Test-Path $zipOutAbs) {
     Invoke-WithRetry -OperationName "remove portable zip" -Action {

@@ -1,16 +1,18 @@
 param(
     [Parameter(Mandatory = $true)][string]$StageDir,
-    [string]$ManifestPath = "installer/package-manifest.win-x64.txt",
+    [string]$ManifestPath = "",
     [string]$ExpectedAppVersion = "",
-    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Node',
+    [ValidateSet('Node','Go')][string]$BridgeEngine = 'Go',
+    [switch]$RequireCompactFfmpeg,
     [string]$ExpectedGoBridgeSha256 = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'BridgeBundle.ps1')
-if ($BridgeEngine -eq 'Go' -and !$PSBoundParameters.ContainsKey('ManifestPath')) {
-    $ManifestPath = Join-Path $PSScriptRoot '../installer/package-manifest.go.win-x64.txt'
+if (!$ManifestPath) {
+    $name = if ($BridgeEngine -eq 'Go') { 'package-manifest.go.win-x64.txt' } else { 'package-manifest.win-x64.txt' }
+    $ManifestPath = Join-Path $PSScriptRoot "../installer/$name"
 }
 
 if ([string]::IsNullOrWhiteSpace($ExpectedAppVersion)) {
@@ -196,6 +198,18 @@ function Assert-TunaSidecarManifestMatchesBundle {
 
 $resolvedStageDir = (Resolve-Path $StageDir).Path
 $resolvedManifestPath = (Resolve-Path $ManifestPath).Path
+if ($RequireCompactFfmpeg) {
+    $pins = Import-PowerShellDataFile "$PSScriptRoot/ffmpeg-h264-win-x64.psd1"
+    $ffmpeg = Join-Path $resolvedStageDir 'ffmpeg'
+    if (@(Get-ChildItem -LiteralPath $ffmpeg -Force).Count -ne $pins.Count) {
+        throw 'Expected exactly the pinned compact FFmpeg files.'
+    }
+    foreach ($name in $pins.Keys) {
+        if ((Get-Sha256FileHash "$ffmpeg/$name") -ne $pins[$name]) {
+            throw "Unexpected compact FFmpeg payload: $name"
+        }
+    }
+}
 
 $manifestEntries = @(
     Get-Content -Path $resolvedManifestPath |
@@ -270,7 +284,7 @@ $bridgeRoot = Join-Path $resolvedStageDir 'bridge'
 if ($BridgeEngine -eq 'Go') {
     $entries = @(Get-ChildItem -LiteralPath $bridgeRoot -Force)
     if ($entries.Count -ne 1 -or $entries[0].Name -cne 'win-x64' -or !$entries[0].PSIsContainer) {
-        throw 'Expected only bridge/win-x64 for the Go candidate.'
+        throw 'Expected only bridge/win-x64 for the Go package.'
     }
 }
 if (Test-Path -Path $bridgeRoot -PathType Container) {
