@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Media.Imaging;
@@ -1171,7 +1172,7 @@ public sealed class ScreenShareViewerHelperRemoteRecoveryTests : ScreenShareView
     {
         await fixture.Session.Dispatch(async () =>
         {
-            var pendingUiActions = new Queue<Action>();
+            var pendingUiActions = new ConcurrentQueue<Action>();
             using var vm = new ScreenShareViewerViewModel(
                 decodeFrame: _ => throw new InvalidOperationException("jpeg should not be used"),
                 postToUiAsync: action =>
@@ -1192,7 +1193,8 @@ public sealed class ScreenShareViewerHelperRemoteRecoveryTests : ScreenShareView
             };
 
             vm.OnOwnedEncodedFrame("h264", new byte[] { 23 }, capturedTsUtcMs: 0, isKeyFrame: true, streamEpoch: 32, streamConfig: config, frameId: 23, recoveryDeliveryClass: ScreenShareRecoveryDeliveryClass.RecoveryOwner);
-            await WaitUntilAsync(() => pendingUiActions.Count > 0, TimeSpan.FromSeconds(2));
+            // The caller posts status and the worker posts the frame. Status alone isn't a queued frame.
+            await WaitUntilAsync(() => vm.IsIdleForDiagnostics && !pendingUiActions.IsEmpty, TimeSpan.FromSeconds(2));
 
             await Task.Delay(TimeSpan.FromMilliseconds(500));
             var metricsBeforeRelease = vm.GetMetricsSnapshot();
@@ -1200,9 +1202,9 @@ public sealed class ScreenShareViewerHelperRemoteRecoveryTests : ScreenShareView
             Assert.Equal(0, metricsBeforeRelease.RecoveryProgressCorridorAbortCount);
             Assert.Null(vm.CurrentFrame);
 
-            while (pendingUiActions.Count > 0)
+            while (pendingUiActions.TryDequeue(out var action))
             {
-                pendingUiActions.Dequeue().Invoke();
+                action();
                 await Task.Yield();
             }
 
