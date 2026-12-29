@@ -642,6 +642,118 @@ public sealed partial class NknAccelerationTransportTests
         });
 
     [Fact]
+    public Task OfferDelivery_PendingOfferRetryKeepsOneDecisionAndCompletesAfterConsent()
+        => WithPreparationHandshakePairAsync(false, async pair =>
+        {
+            int offers = 0, decisions = 0;
+            pair.Dialer.FileTransferOfferReceived += (_, _) => Interlocked.Increment(ref offers);
+            pair.DialerClient.BeforeSendCoreAsync = (_, bytes, _, _) =>
+            {
+                if (EnvelopeCodec.TryDeserialize(bytes, out var e) && e.Type is MsgType.FileTransferAccept or MsgType.FileTransferDecline)
+                    Interlocked.Increment(ref decisions);
+                return Task.CompletedTask;
+            };
+            var start = GetOperationalLogLength();
+            await StartLifetimeOffer(pair, "pending.bin");
+            await WaitUntilAsync(() => pair.DialerService.Snapshot.Inbound?.State == FileTransferTransferState.PendingDecision,
+                TimeSpan.FromSeconds(3));
+            var token = pair.DialerService.Snapshot.Inbound!.InboundOfferToken;
+            await WaitUntilAsync(() => ReadOperationalLogTail(start).Contains("event=filetransfer_offer_retry_sent;", StringComparison.Ordinal),
+                TimeSpan.FromSeconds(5));
+
+            var log = ReadOperationalLogTail(start);
+            Assert.DoesNotContain("event=filetransfer_message_rejected;", log, StringComparison.Ordinal);
+            Assert.Contains("event=filetransfer_message_ignored; message_type=file_transfer_offer; reason=duplicate_offer;", log, StringComparison.Ordinal);
+            Assert.Equal(FileTransferTransferState.PendingDecision, pair.DialerService.Snapshot.Inbound!.State);
+            Assert.Equal(token, pair.DialerService.Snapshot.Inbound.InboundOfferToken);
+            Assert.Equal((1, 0), (offers, decisions));
+
+            using var output = new MemoryStream();
+            await pair.DialerService.AcceptIncomingTransferAsync("reused-id",
+                (FileTransferWriteStreamFactory)((_, _) => Task.FromResult<Stream>(output)), pair.Token);
+            await WaitUntilAsync(() => pair.PayerService.Snapshot.Outbound?.State == FileTransferTransferState.Completed &&
+                pair.DialerService.Snapshot.Inbound?.State == FileTransferTransferState.Completed, TimeSpan.FromSeconds(5));
+            Assert.Equal((1, 1), (offers, decisions));
+            Assert.Equal(new byte[4], output.ToArray());
+        });
+
+    [Fact]
+    public Task OfferDelivery_PendingOfferRetryRequiresFreshEnvelopeAndExactOffer()
+        => WithPreparationHandshakePairAsync(false, pair =>
+        {
+            pair.DialerService.DetachTransport();
+            var original = ReplacementTestOffer(pair.Permit.Scope.SessionId) with { OfferInstanceId = Guid.NewGuid() };
+            Envelope Packet(FileTransferOfferV2 offer) => SecureOfferDeliveryPacket(pair, MsgType.FileTransferOffer,
+                offer.TransferId, FileTransferPayloadCodec.Serialize(offer));
+            void Deliver(Envelope packet) => InvokePrivateMethod(pair.Dialer, "HandleFileTransferOffer", pair.PayerClient.Address, packet);
+            int deliveries = 0;
+            pair.Dialer.FileTransferOfferReceived += (_, _) => deliveries++;
+            var previous = NknRuntimeDiagnostics.Snapshot();
+            try
+            {
+                var first = Packet(original);
+                Deliver(first);
+                Assert.Equal(1, deliveries);
+                Deliver(first);
+                Assert.Equal("file_transfer_offer_replay_duplicate", NknRuntimeDiagnostics.Snapshot().LastEnvelopeDropReason);
+                foreach (var changed in new[]
+                {
+                    original with { OfferInstanceId = null },
+                    original with { OfferInstanceId = Guid.NewGuid() },
+                    original with { FileName = "changed.bin" },
+                    original with { FileSizeBytes = 5 },
+                    original with { FileTransferRoute = FileTransferRouteResolver.FileTunaV4Token },
+                    original with { PreferredDataProtocolVersion = 6, FileTransferRoute = FileTransferRouteResolver.PostTunaFallbackV6Token },
+                    original with { FallbackBootstrapCorrelationVersion = 1, FallbackBootstrapIssuerId = new string('a', 64) }
+                })
+                {
+                    NknRuntimeDiagnostics.SetLastEnvelopeDropReason("before_conflict");
+                    Deliver(Packet(changed));
+                    Assert.Equal("file_transfer_offer_duplicate_transfer_id", NknRuntimeDiagnostics.Snapshot().LastEnvelopeDropReason);
+                }
+
+                NknRuntimeDiagnostics.SetLastError("prior_error");
+                NknRuntimeDiagnostics.SetLastEnvelopeDropReason("prior_drop");
+                Deliver(Packet(original));
+                Assert.Equal("prior_error", NknRuntimeDiagnostics.Snapshot().LastError);
+                Assert.Equal("prior_drop", NknRuntimeDiagnostics.Snapshot().LastEnvelopeDropReason);
+                Assert.Equal(1, deliveries);
+                return Task.CompletedTask;
+            }
+            finally
+            {
+                NknRuntimeDiagnostics.SetLastError(previous.LastError);
+                NknRuntimeDiagnostics.SetLastEnvelopeDropReason(previous.LastEnvelopeDropReason);
+            }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task OfferDelivery_PendingOfferRetryCannotMatchWithoutUsableWireId(bool emptyId)
+        => WithPreparationHandshakePairAsync(false, pair =>
+        {
+            var previous = NknRuntimeDiagnostics.Snapshot();
+            try
+            {
+                var legacy = ReplacementTestOffer(pair.Permit.Scope.SessionId) with { OfferInstanceId = emptyId ? Guid.Empty : null };
+                bool Prepare() => Assert.IsType<bool>(InvokePrivateMethod(pair.Dialer, "TryPrepareFileTransferOfferDispatch",
+                    pair.PayerClient.Address, SecureOfferDeliveryPacket(pair, MsgType.FileTransferOffer, legacy.TransferId,
+                        FileTransferPayloadCodec.Serialize(legacy)), null));
+                Assert.True(Prepare());
+                NknRuntimeDiagnostics.SetLastEnvelopeDropReason("before_retry");
+                Assert.False(Prepare());
+                Assert.Equal("file_transfer_offer_duplicate_transfer_id", NknRuntimeDiagnostics.Snapshot().LastEnvelopeDropReason);
+                return Task.CompletedTask;
+            }
+            finally
+            {
+                NknRuntimeDiagnostics.SetLastError(previous.LastError);
+                NknRuntimeDiagnostics.SetLastEnvelopeDropReason(previous.LastEnvelopeDropReason);
+            }
+        });
+
+    [Fact]
     public Task OfferDelivery_LostAcceptReplaysOriginalConsentOnceWithoutRedisplay()
         => WithPreparationHandshakePairAsync(false, async pair =>
         {

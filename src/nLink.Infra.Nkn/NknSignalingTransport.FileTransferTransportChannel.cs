@@ -4119,6 +4119,17 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
         Guid? localId;
         lock (controlSecureStateGate)
         {
+            if (message.OfferInstanceId is { } wireId && wireId != Guid.Empty &&
+                fileTransferStates.TryGetValue(message.TransferId, out var pending) &&
+                pending is { InitiatedLocally: false, Phase: FileTransferTransportPhase.Offered } &&
+                pending.InboundOffer == message)
+            {
+                // The original offer still owns the pending decision. There is no response to replay.
+                offer = null!;
+                LocalOperationalLog.Info("SessionSecurity",
+                    $"event=filetransfer_message_ignored; message_type=file_transfer_offer; reason=duplicate_offer; transfer_id={message.TransferId}; source={source}; msg_id={messageId}");
+                return false;
+            }
             if (message.OfferInstanceId.HasValue && remoteEndpoint is { Length: > 0 } destination &&
                 fileTransferStates.TryGetValue(message.TransferId, out var existing) &&
                 existing is { InitiatedLocally: false, Phase: FileTransferTransportPhase.Accepted, AcceptWriteCompleted: true, RecordedAccept: { } accepted } &&
