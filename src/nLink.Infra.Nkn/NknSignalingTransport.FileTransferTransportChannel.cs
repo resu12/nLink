@@ -4227,7 +4227,7 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
         if (!TryValidateFileTransferSecureMetadata("file_transfer_accept", securePayload.Metadata, message.TransferId, env.MessageId) ||
             !TryValidateFileTransferMessageSession("file_transfer_accept", message.SessionId, message.TransferId, env.MessageId, source) ||
             !TryTrackReceivedFileOfferResponse(MsgType.FileTransferAccept, message.TransferId, env.MessageId, source,
-                message.OfferInstanceId, out var serviceOfferId))
+                message.OfferInstanceId, out var serviceOfferId, accept: message))
         {
             return;
         }
@@ -4468,7 +4468,7 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
         if (!TryValidateFileTransferSecureMetadata("file_transfer_accept", securePayload.Metadata, message.TransferId, env.MessageId) ||
             !TryValidateFileTransferMessageSession("file_transfer_accept", message.SessionId, message.TransferId, env.MessageId, source) ||
             !TryTrackReceivedFileOfferResponse(MsgType.FileTransferAccept, message.TransferId, env.MessageId, source,
-                message.OfferInstanceId, out var serviceOfferId))
+                message.OfferInstanceId, out var serviceOfferId, accept: message))
         {
             return false;
         }
@@ -5260,7 +5260,7 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
     }
 
     private bool TryTrackReceivedFileOfferResponse(MsgType type, string transferId, string messageId, string source,
-        Guid? wireOfferId, out Guid? serviceOfferId, string? cancelSessionId = null)
+        Guid? wireOfferId, out Guid? serviceOfferId, string? cancelSessionId = null, FileTransferAcceptV1? accept = null)
     {
         serviceOfferId = null;
         lock (controlSecureStateGate)
@@ -5281,9 +5281,18 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
                 if ((type is MsgType.FileTransferAccept or MsgType.FileTransferDecline && !owner.InitiatedLocally) ||
                     (wireOfferId.HasValue ? owner.WireOfferId != wireOfferId : owner.RequireOfferId))
                     return false;
+                // An offer retry can cross the first Accept. Compare the entire decision before translating the wire ID.
+                if (type == MsgType.FileTransferAccept && wireOfferId.HasValue && accept is not null &&
+                    owner.Phase is FileTransferTransportPhase.Accepted or FileTransferTransportPhase.Started or FileTransferTransportPhase.Transferring &&
+                    owner.RecordedAccept == accept)
+                {
+                    LocalOperationalLog.Info("SessionSecurity",
+                        $"event=filetransfer_message_ignored; message_type=file_transfer_accept; reason=duplicate_accept; transfer_id={transferId}; source={source}; msg_id={messageId}");
+                    return false;
+                }
                 serviceOfferId = owner.ServiceOfferId;
             }
-            return TryValidateFileTransferDispatchState(MapSecureFileTransferMessageType(type), type, transferId, messageId, source);
+            return TryValidateFileTransferDispatchState(MapSecureFileTransferMessageType(type), type, transferId, messageId, source, inboundAccept: accept);
         }
     }
 
@@ -5293,10 +5302,11 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
         string transferId,
         string messageId,
         string? source,
-        FileTransferOfferV2? inboundOffer = null)
+        FileTransferOfferV2? inboundOffer = null,
+        FileTransferAcceptV1? inboundAccept = null)
     {
         if (TryTrackFileTransferMessage(transportMessageType, transferId, inbound: true, applyStateChange: true,
-                out var failureReason, terminalContentOwner: null, inboundOffer))
+                out var failureReason, terminalContentOwner: null, inboundOffer, inboundAccept))
         {
             return true;
         }
@@ -7104,7 +7114,8 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
         => TryTrackFileTransferMessage(messageType, transferId, inbound, applyStateChange, out failureReason, terminalContentOwner, null);
 
     private bool TryTrackFileTransferMessage(MsgType messageType, string transferId, bool inbound, bool applyStateChange,
-        out string failureReason, FileTransferContentTerminalCapture? terminalContentOwner, FileTransferOfferV2? inboundOffer)
+        out string failureReason, FileTransferContentTerminalCapture? terminalContentOwner, FileTransferOfferV2? inboundOffer,
+        FileTransferAcceptV1? inboundAccept = null)
     {
         var normalizedTransferId = NormalizeRequiredFileTransferId(transferId);
 
@@ -7129,6 +7140,8 @@ public sealed partial class NknSignalingTransport : IFileTransferControlPlanePhy
                     nextState = nextState with { InboundOffer = inboundOffer, WireOfferId = inboundOffer.OfferInstanceId,
                         ServiceOfferId = inboundOffer.OfferInstanceId ?? Guid.NewGuid(), RequireOfferId = reused };
                 }
+                if (inboundAccept is { OfferInstanceId: not null })
+                    nextState = nextState with { RecordedAccept = inboundAccept };
                 CommitFileTransferStateLocked(normalizedTransferId, nextState, terminalContentOwner);
             }
 
