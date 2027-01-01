@@ -340,6 +340,12 @@ public sealed partial class TunaSidecarLiveManualTests
             remove => inner.FileTransferRepairProofReceived -= value;
         }
 
+        public event EventHandler<FileTransferFallbackTailYieldProofReceivedEventArgs>? FileTransferFallbackTailYieldProofReceived
+        {
+            add => inner.FileTransferFallbackTailYieldProofReceived += value;
+            remove => inner.FileTransferFallbackTailYieldProofReceived -= value;
+        }
+
         public int ResolveSafeOutboundChunkSize(FileTransferChunkBudgetRequest request)
             => inner is IFileTransferChunkBudgetProvider provider
                 ? provider.ResolveSafeOutboundChunkSize(request)
