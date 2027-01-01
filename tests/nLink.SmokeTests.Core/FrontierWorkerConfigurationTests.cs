@@ -9,6 +9,48 @@ namespace NLink.SmokeTests;
 public sealed class FrontierWorkerConfigurationTests(ITestOutputHelper output) : FileTransferOpsScriptsTestBase
 {
     [Theory]
+    [InlineData("FrontierAppLifetimeApp.ps1", "[void][NLink.SmokeTests.FrontierAppLifetimeTests]::RunAppAsync")]
+    [InlineData("FrontierCleanupAdoptionApp.ps1", "[void][NLink.SmokeTests.FrontierCleanupAdoptionTests]::RunAppAsync")]
+    [InlineData("FrontierFileRendezvousApp.ps1", "$lease=$null")]
+    [InlineData("FrontierAppStartWorker.ps1", ". (Join-Path $RepoRoot 'tools/FileTransferOps/LocalFrontierAppRequest.ps1')")]
+    public async Task Worker_LoadsOnlyCallerAssemblies(string entryPoint, string boundary)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = FindRepoRoot();
+        var worker = await File.ReadAllTextAsync(Path.Combine(root, "tests", "nLink.SmokeTests.Core", "Support", entryPoint));
+        var end = worker.IndexOf(boundary, StringComparison.Ordinal);
+        Assert.True(end > 0, "Worker bootstrap boundary changed");
+        // Stop before any app entry point, request attachment or channel setup.
+        var result = await RunPowerShellScriptTextAsync(worker[..end] + """
+
+            foreach($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
+                if($assembly.GetName().Name -in @('nLink.Core','NLink.SmokeTests.Core')) { $assembly.Location }
+            }
+            """, [root, "unused", "core-start"], "pwsh");
+        Assert.True(result.ExitCode == 0, result.Stdout + result.Stderr);
+        var configuration = typeof(FrontierWorkerConfigurationTests).Assembly
+            .GetCustomAttribute<AssemblyConfigurationAttribute>()!.Configuration;
+        var expected = new List<string> { Path.Combine(root, "src", "nLink.Core", "bin", configuration, "net10.0", "nLink.Core.dll") };
+        if (entryPoint != "FrontierAppStartWorker.ps1")
+            expected.Add(typeof(FrontierWorkerConfigurationTests).Assembly.Location);
+        Assert.Equal(expected.Order(), result.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Order());
+    }
+
+    [Fact]
+    public async Task Worker_RejectsIncompatibleHostBeforeLoading()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string script = """
+            param([string]$RepoRoot)
+            $ErrorActionPreference='Stop'
+            & (Join-Path $RepoRoot 'tests/nLink.SmokeTests.Core/Support/FrontierAppLifetimeApp.ps1') -RepoRoot $RepoRoot
+            """;
+        var result = await RunPowerShellScriptTextAsync(script, [FindRepoRoot()], "powershell");
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("PowerShell 7.6+", result.Stderr);
+    }
+
+    [Theory]
     [InlineData("powershell", false)] [InlineData("powershell", true)]
     [InlineData("pwsh", false)] [InlineData("pwsh", true)]
     public async Task Dispatcher_PropagatesCallerConfigurationToNestedWorker(string host, bool explicitConfiguration)

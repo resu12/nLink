@@ -2,6 +2,8 @@
 
 `tools\Test-Lanes.ps1` is the stable entry point for local and CI test selection after the Track C project split.
 
+On Windows, Frontier workers that load the built .NET 10 assemblies need PowerShell 7.6 or later (`pwsh` on PATH). The outer harness can still run in Windows PowerShell. Workers use the calling test's Debug or Release configuration; no separate Debug build is needed for Release workers.
+
 ## Common Commands
 
 Run all domain ownership lanes:
