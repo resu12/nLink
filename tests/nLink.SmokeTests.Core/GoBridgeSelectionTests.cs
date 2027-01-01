@@ -42,18 +42,64 @@ internal sealed class GoBridgeTestBundle : IDisposable
 
     public void Dispose()
     {
-        // Windows can briefly retain the image mapping after the child has exited.
-        // Wait only on our copy, and surface any persistent cleanup failure.
-        if (OperatingSystem.IsWindows())
+        // Windows can retain the image after exit. Retry the whole private bundle:
+        // a partial delete is not success, and persistent failures must still surface.
+        if (OperatingSystem.IsWindows() && SpinWait.SpinUntil(() =>
         {
-            SpinWait.SpinUntil(() =>
-            {
-                try { File.Delete(Image); return true; }
-                catch (UnauthorizedAccessException) { return false; }
-                catch (IOException) { return false; }
-            }, TimeSpan.FromSeconds(2));
-        }
+            try { dir.Delete(recursive: true); return true; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (IOException) { return false; }
+        }, TimeSpan.FromSeconds(5)))
+            return;
+
         dir.Delete(recursive: true);
+    }
+}
+
+[Trait("Area", "Core")]
+[Trait("Category", "Smoke")]
+public sealed class GoBridgeTestBundleTests : CoreSmokeTestsBase
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Dispose_RetriesPartialCleanupUntilImageIsReleased(bool accessDenied)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var test = new GoBridgeTestBundle();
+        using var held = accessDenied ? null : File.OpenRead(test.Image);
+        if (accessDenied) File.SetAttributes(test.Image, FileAttributes.ReadOnly);
+        var cleanup = Task.Run(test.Dispose);
+        try
+        {
+            // The manifest can be removed, but Windows still denies deletion of the image.
+            await WaitUntilAsync(() => !File.Exists(test.Manifest), TimeSpan.FromSeconds(3));
+            Assert.True(File.Exists(test.Image));
+            Assert.False(cleanup.IsCompleted);
+        }
+        finally
+        {
+            if (accessDenied) File.SetAttributes(test.Image, FileAttributes.Normal);
+            held?.Dispose();
+            await cleanup;
+        }
+        Assert.False(Directory.Exists(test.Bundle.DirectoryPath));
+    }
+
+    [Fact]
+    public void Dispose_ReportsPersistentAccessDenial()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var test = new GoBridgeTestBundle();
+        File.SetAttributes(test.Image, FileAttributes.ReadOnly);
+        try
+        {
+            Assert.Throws<UnauthorizedAccessException>(test.Dispose);
+        }
+        finally
+        {
+            File.SetAttributes(test.Image, FileAttributes.Normal);
+        }
     }
 }
 
