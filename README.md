@@ -74,7 +74,7 @@ The portable ZIP is self-contained. Extract it and keep its files together; you 
 
 ## Build from source
 
-Use the .NET 8 SDK on Windows:
+Use the .NET 10 SDK on Windows:
 
 ```powershell
 dotnet build

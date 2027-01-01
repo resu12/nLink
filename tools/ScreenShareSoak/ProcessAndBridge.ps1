@@ -119,23 +119,23 @@ function Resolve-ExePath {
     }
 
     $candidates = @(
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\nLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\nlink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\nnLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\nLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\Link.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\win-x64\nnLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\win-x64\nLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net8.0\win-x64\Link.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\nLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\nlink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\nnLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\nLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\Link.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\win-x64\nnLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\win-x64\nLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Debug\net10.0\win-x64\Link.exe"),
         (Join-Path $RepoRoot "artifacts\portable\nLink\win-x64\nnLink.exe"),
         (Join-Path $RepoRoot "artifacts\portable\nLink\win-x64\nLink.exe"),
         (Join-Path $RepoRoot "artifacts\portable\nLink\win-x64\Link.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net8.0\nnLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net8.0\nLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net8.0\Link.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net8.0\win-x64\nnLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net8.0\win-x64\nLink.exe"),
-        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net8.0\win-x64\Link.exe")
+        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net10.0\nnLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net10.0\nLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net10.0\Link.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net10.0\win-x64\nnLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net10.0\win-x64\nLink.exe"),
+        (Join-Path $RepoRoot "src\nLink.App\bin\Release\net10.0\win-x64\Link.exe")
     )
 
     foreach ($candidate in $candidates) {

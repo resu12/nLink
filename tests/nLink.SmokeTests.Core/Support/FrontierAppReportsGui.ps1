@@ -102,7 +102,7 @@ try {
             } finally {$probe.Dispose()}
         }
         # Match the existing raw-output fixture: the app for explicit native
-        # handle closure runs on .NET 8. Windows PowerShell keeps other host
+        # handle closure runs on pwsh. Windows PowerShell keeps other host
         # pipe references alive after its standard handles are closed.
         $exe=if($Case -ceq 'start-failure') {Join-Path $Directory 'missing-app.exe'}
             elseif($Case -ceq 'early-eof') {(Get-Command pwsh).Source}

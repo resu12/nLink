@@ -1,5 +1,5 @@
 # Same original attempt/scenario dispatch, with real Core writer-only children.
-# The app executable is pwsh on both GUI hosts because Core targets .NET 8.
+# The app executable is pwsh on both GUI hosts because Core targets .NET 10.
 foreach($role in @('helpee','helper')) {
     $script:signals[$role+'.writer-ready']=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,
         $env:NLINK_GUI_WRITER_REQUEST+'.'+$role+'.writer-ready')

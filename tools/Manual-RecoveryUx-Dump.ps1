@@ -1,4 +1,4 @@
-param([string]$ExePath = '.\\src\\nLink.App\\bin\\Release\\net8.0\\nLink.exe')
+param([string]$ExePath = '.\\src\\nLink.App\\bin\\Release\\net10.0\\nLink.exe')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient

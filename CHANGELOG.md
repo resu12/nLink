@@ -2,6 +2,7 @@
 
 ## [0.8.0] - Unreleased
 
+- Both Windows packages include the .NET 10 LTS runtime. No separate .NET installation is needed.
 - Windows x64 packages now use a standalone Go bridge for regular NKN. Optional paid Tuna remains a separate component.
 - The installer uses a smaller H.264 decoder package and solid LZMA2 compression. Screen sharing still uses Windows Media Foundation to encode.
 - **Compatibility:** live 0.7.1 ↔ 0.8.0 sessions were not tested. The in-place upgrade from 0.7.1 remains a separate release check. See the [candidate notes](docs/releases/0.8.0.md).

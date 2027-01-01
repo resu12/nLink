@@ -2,8 +2,8 @@ param([string]$RepoRoot,[string]$Directory,[string]$Role,[string]$Signal,[string
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 $configuration=$env:NLINK_TEST_FRONTIER_WORKER_CONFIGURATION
 if($configuration -cnotin @('Debug','Release')) {throw 'Unsupported frontier worker configuration'}
-$corePath=Join-Path $RepoRoot "src/nLink.Core/bin/$configuration/net8.0/nLink.Core.dll"
-$testsPath=Join-Path $RepoRoot "tests/nLink.SmokeTests.Core/bin/$configuration/net8.0/NLink.SmokeTests.Core.dll"
+$corePath=Join-Path $RepoRoot "src/nLink.Core/bin/$configuration/net10.0/nLink.Core.dll"
+$testsPath=Join-Path $RepoRoot "tests/nLink.SmokeTests.Core/bin/$configuration/net10.0/NLink.SmokeTests.Core.dll"
 $core=[Reflection.Assembly]::LoadFrom($corePath)
 $tests=[Reflection.Assembly]::LoadFrom($testsPath)
 foreach($assembly in @($core,$tests)) {

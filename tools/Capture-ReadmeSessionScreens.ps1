@@ -1,5 +1,5 @@
 param(
-    [string]$ExePath = ".\src\nLink.App\bin\Release\net8.0\nLink.exe",
+    [string]$ExePath = ".\src\nLink.App\bin\Release\net10.0\nLink.exe",
     [string]$OutDir = ".\docs\images",
     [string]$Version = "0.4.5"
 )

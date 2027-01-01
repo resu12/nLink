@@ -1,7 +1,7 @@
 # Compare the normal app decoder with the verified Go portable, each in a fresh test host.
 param(
-    [string]$TestDir = 'tests/nLink.SmokeTests.ScreenShare/bin/Release/net8.0',
-    [string]$StockDir = 'src/nLink.App/bin/Release/net8.0/ffmpeg',
+    [string]$TestDir = 'tests/nLink.SmokeTests.ScreenShare/bin/Release/net10.0',
+    [string]$StockDir = 'src/nLink.App/bin/Release/net10.0/ffmpeg',
     [string]$CompactDir = 'artifacts/go-candidate/portable/nLink/win-x64/ffmpeg',
     [string]$ResultsDir = 'artifacts/go-candidate/results/decoder'
 )
@@ -45,7 +45,17 @@ try {
 finally {
     if ($temp.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
         $temp.Name.StartsWith('nlink-decoder-') -and (Resolve-Path -LiteralPath $work).Path -eq $work) {
-        Remove-Item -LiteralPath $work -Recurse -Force
+        # Windows can retain a test-host DLL briefly after VSTest returns.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+                break
+            }
+            catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                if ($attempt -ge 20) { throw }
+                Start-Sleep -Milliseconds 250
+            }
+        }
     }
 }
 Write-Host 'Decoder parity: seven ordered BGRA frame hashes match, including replay after reset.'

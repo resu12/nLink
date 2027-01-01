@@ -207,15 +207,15 @@ internal static class GuiSmokeHarness
     {
         var debugCandidates = new[]
         {
-            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Debug", "net8.0", "nLink.exe"),
-            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Debug", "net8.0", "win-x64", "nLink.exe"),
+            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Debug", "net10.0", "nLink.exe"),
+            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Debug", "net10.0", "win-x64", "nLink.exe"),
         };
 
         var releaseCandidates = new[]
         {
             Path.Combine(repoRoot, "artifacts", "portable", "nLink", "win-x64", "nLink.exe"),
-            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Release", "net8.0", "nLink.exe"),
-            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Release", "net8.0", "win-x64", "nLink.exe"),
+            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Release", "net10.0", "nLink.exe"),
+            Path.Combine(repoRoot, "src", "nLink.App", "bin", "Release", "net10.0", "win-x64", "nLink.exe"),
         };
 
         var candidates = string.Equals(transportOverride, "NKN", StringComparison.OrdinalIgnoreCase)

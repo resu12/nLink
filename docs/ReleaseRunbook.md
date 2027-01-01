@@ -239,7 +239,9 @@ File-transfer release gate:
 
 ## Packaging
 
-Use PowerShell 7, .NET 8, Go 1.25.14 and the [pinned decoder inputs](bridge-go-migration-0.8.0.md#verified-windows-candidate). Before packaging (including Beta Readiness), set `COMPACT_FFMPEG_DIR` to the verified compact output. Do not silently substitute the stock decoder. Build the portable payload before GUI qualification:
+Use PowerShell 7, the .NET 10 SDK, Go 1.25.14 and the [pinned decoder inputs](bridge-go-migration-0.8.0.md#verified-windows-candidate). Both Windows packages are self-contained: verify the bundled .NET 10 servicing version and republish to deliver runtime fixes. Updating the host runtime does not update nLink.
+
+Before packaging (including Beta Readiness), set `COMPACT_FFMPEG_DIR` to the verified compact output. Do not silently substitute the stock decoder. Build the portable payload before GUI qualification:
 
 ```powershell
 $env:COMPACT_FFMPEG_DIR = $ff  # directory returned by Build-CompactFfmpeg.ps1

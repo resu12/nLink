@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 $core=$Case.StartsWith('core-')
 if($core) {
     $Case=$Case.Substring(5)
-    [void][Reflection.Assembly]::LoadFrom((Join-Path $RepoRoot 'src/nLink.Core/bin/Debug/net8.0/nLink.Core.dll'))
+    [void][Reflection.Assembly]::LoadFrom((Join-Path $RepoRoot 'src/nLink.Core/bin/Debug/net10.0/nLink.Core.dll'))
 }
 . (Join-Path $RepoRoot 'tools/FileTransferOps/LocalFrontierAppRequest.ps1')
 if($core -and [NLink.Tools.LocalFrontierAppRequest].Assembly.GetName().Name -cne 'nLink.Core') {throw 'Built Core receiver was not loaded'}

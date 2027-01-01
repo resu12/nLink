@@ -1403,7 +1403,7 @@ public sealed class SessionRuntimeConnectionLifecycleTests : SessionRuntimeConne
         Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
         try
         {
-            // SemaphoreSlim has no public async waiter count. Observe the .NET 8 queue
+            // SemaphoreSlim has no public async waiter count. Observe the runtime queue
             // so the proof is injected after the real timeout tick is blocked, not just scheduled.
             Assert.Null(GetPrivateField(gate, "m_asyncHead"));
             now += options.SessionLivenessTimeout;
